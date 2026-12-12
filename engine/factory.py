@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""AI 研发工厂调度与状态机引擎（V0.2 核心执行与安全提交版）"""
+"""AI 研发工厂调度与状态机引擎（V1.0 无人值守批量执行、安全回滚与门禁闭环版）"""
 
+from __future__ import annotations
+
+import fnmatch
 import hashlib
 import json
 import os
@@ -10,6 +13,21 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+# 导入共享画像与 YAML 解析助手
+_SCRIPTS_CANDIDATES = [
+    Path.cwd() / ".ai-factory/scripts",
+    Path(__file__).resolve().parent.parent / "scripts",
+]
+for _p in _SCRIPTS_CANDIDATES:
+    if (_p / "profile_helper.py").is_file():
+        sys.path.insert(0, str(_p))
+        break
+
+from profile_helper import load_profile, parse_yaml_text  # noqa: E402
 
 
 def atomic_write(path: Path, content: str) -> None:
@@ -27,131 +45,266 @@ def atomic_write(path: Path, content: str) -> None:
         raise
 
 
-def load_tasks(backlog_path: Path) -> tuple[str, list[dict]]:
+def _ensure_str_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+    s = str(val).strip()
+    return [s] if s else []
+
+
+def load_backlog(backlog_path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if not backlog_path.exists():
-        return "INIT-V01", []
+        return {"version": "1.0", "batch_id": "INIT-V01"}, []
     raw = backlog_path.read_text(encoding="utf-8")
-    batch_match = re.search(r'^batch_id:\s*"?([^"\n]+)"?', raw, re.M)
-    batch_id = batch_match.group(1).strip() if batch_match else "BATCH-DEFAULT"
-    tasks: list[dict] = []
-    current: dict | None = None
-    for line in raw.splitlines():
-        m_id = re.match(r'^\s*-\s+id:\s*"?([^"\n]+)"?\s*$', line)
-        if m_id:
-            if current:
-                tasks.append(current)
-            current = {
-                "id": m_id.group(1).strip(),
-                "title": "",
-                "status": "pending",
-                "depends_on": [],
-                "allowed_paths": [],
-                "retry_count": 0,
-                "error_fingerprint": None,
-            }
-            continue
-        if current is None:
-            continue
-        m_kv = re.match(r'^\s+([a-zA-Z0-9_]+):\s*(.*)$', line)
-        if m_kv:
-            k, v = m_kv.group(1), m_kv.group(2).strip()
-            if k in ("title", "status"):
-                current[k] = v.strip('"')
-            elif k == "retry_count":
-                try:
-                    current[k] = int(v)
-                except ValueError:
-                    current[k] = 0
-            elif k == "error_fingerprint":
-                current[k] = None if v in ("null", "~", "") else v.strip('"')
-            elif k in ("depends_on", "allowed_paths"):
-                if v.startswith("[") and v.endswith("]"):
-                    inner = v[1:-1].strip()
-                    current[k] = [x.strip().strip('"').strip("'") for x in inner.split(",") if x.strip()]
-    if current:
-        tasks.append(current)
-    return batch_id, tasks
+    parsed = parse_yaml_text(raw)
+    if not isinstance(parsed, dict):
+        return {"version": "1.0", "batch_id": "BATCH-DEFAULT"}, []
+
+    meta = {k: v for k, v in parsed.items() if k != "tasks"}
+    meta.setdefault("version", "1.0")
+    meta.setdefault("batch_id", "BATCH-DEFAULT")
+
+    raw_tasks = parsed.get("tasks")
+    tasks: list[dict[str, Any]] = []
+    if isinstance(raw_tasks, list):
+        for item in raw_tasks:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            t = dict(item)
+            t["id"] = str(t["id"]).strip()
+            t["title"] = str(t.get("title") or "").strip()
+            t["status"] = str(t.get("status") or "pending").strip()
+            t["depends_on"] = _ensure_str_list(t.get("depends_on"))
+            t["allowed_paths"] = _ensure_str_list(t.get("allowed_paths"))
+            try:
+                t["retry_count"] = int(t.get("retry_count") or 0)
+            except (TypeError, ValueError):
+                t["retry_count"] = 0
+            fp = t.get("error_fingerprint")
+            t["error_fingerprint"] = None if fp in (None, "", "null", "~") else str(fp)
+            tasks.append(t)
+    return meta, tasks
 
 
-def save_tasks(backlog_path: Path, batch_id: str, tasks: list[dict]) -> None:
-    lines = [
-        'version: "1.0"',
-        f'batch_id: "{batch_id}"',
-        "tasks:",
-    ]
-    if not tasks:
-        lines.append("  []")
+def _yaml_scalar(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    return json.dumps(str(val), ensure_ascii=False)
+
+
+def _dump_kv(lines: list[str], key: str, val: Any, indent: int) -> None:
+    pad = " " * indent
+    if isinstance(val, list):
+        if not val:
+            lines.append(f"{pad}{key}: []")
+        elif all(not isinstance(x, (dict, list)) for x in val) and len(val) <= 6 and sum(len(str(x)) for x in val) <= 80:
+            inner = ", ".join(_yaml_scalar(x) for x in val)
+            lines.append(f"{pad}{key}: [{inner}]")
+        else:
+            lines.append(f"{pad}{key}:")
+            for item in val:
+                if isinstance(item, dict):
+                    first = True
+                    for ik, iv in item.items():
+                        if first:
+                            if isinstance(iv, (dict, list)):
+                                lines.append(f"{pad}  - {ik}:")
+                                _dump_nested(lines, iv, indent + 6)
+                            else:
+                                lines.append(f"{pad}  - {ik}: {_yaml_scalar(iv)}")
+                            first = False
+                        else:
+                            _dump_kv(lines, ik, iv, indent + 4)
+                else:
+                    lines.append(f"{pad}  - {_yaml_scalar(item)}")
+    elif isinstance(val, dict):
+        if not val:
+            lines.append(f"{pad}{key}: {{}}")
+        else:
+            lines.append(f"{pad}{key}:")
+            for dk, dv in val.items():
+                _dump_kv(lines, dk, dv, indent + 2)
     else:
+        lines.append(f"{pad}{key}: {_yaml_scalar(val)}")
+
+
+def _dump_nested(lines: list[str], val: Any, indent: int) -> None:
+    pad = " " * indent
+    if isinstance(val, dict):
+        for dk, dv in val.items():
+            _dump_kv(lines, dk, dv, indent)
+    elif isinstance(val, list):
+        for item in val:
+            lines.append(f"{pad}- {_yaml_scalar(item)}")
+
+
+def save_backlog(backlog_path: Path, meta: dict[str, Any], tasks: list[dict[str, Any]]) -> None:
+    lines: list[str] = []
+    meta_order = ["version", "batch_id"]
+    for k in meta_order:
+        if k in meta:
+            _dump_kv(lines, k, meta[k], 0)
+    for k, v in meta.items():
+        if k not in meta_order:
+            _dump_kv(lines, k, v, 0)
+
+    if not tasks:
+        lines.append("tasks: []")
+    else:
+        lines.append("tasks:")
+        preferred_order = [
+            "id",
+            "title",
+            "status",
+            "depends_on",
+            "allowed_paths",
+            "out_of_scope",
+            "acceptance",
+            "spec",
+            "retry_count",
+            "error_fingerprint",
+        ]
         for t in tasks:
-            fp = "null" if not t.get("error_fingerprint") else f'"{t["error_fingerprint"]}"'
-            deps = ", ".join(f'"{d}"' for d in t.get("depends_on", []))
-            paths = ", ".join(f'"{p}"' for p in t.get("allowed_paths", []))
-            lines.extend([
-                f'  - id: "{t["id"]}"',
-                f'    title: "{t.get("title", "")}"',
-                f'    status: "{t.get("status", "pending")}"',
-                f'    depends_on: [{deps}]',
-                f'    allowed_paths: [{paths}]',
-                f'    retry_count: {int(t.get("retry_count", 0))}',
-                f'    error_fingerprint: {fp}',
-            ])
+            keys = [k for k in preferred_order if k in t] + [k for k in t if k not in preferred_order]
+            first = True
+            for k in keys:
+                v = t[k]
+                if first:
+                    lines.append(f"  - {k}: {_yaml_scalar(v)}")
+                    first = False
+                else:
+                    _dump_kv(lines, k, v, 4)
+
     atomic_write(backlog_path, "\n".join(lines) + "\n")
 
 
-def update_task_state(state_path: Path, batch_id: str, tasks: list[dict], active_task: str, note: str) -> None:
+def update_task_state(state_path: Path, batch_id: str, tasks: list[dict[str, Any]], active_task: str, note: str) -> None:
     done_cnt = sum(1 for t in tasks if t.get("status") == "done")
     blocked_cnt = sum(1 for t in tasks if t.get("status") == "blocked")
+    pending_cnt = sum(1 for t in tasks if t.get("status") == "pending")
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     content = (
         "# .ai-factory/state/TASK_STATE.md\n"
         f"- **更新时间**：{now}\n"
         f"- **当前批次**：{batch_id}\n"
-        f"- **工单统计**：总计 {len(tasks)} | 完成 {done_cnt} | 阻塞 {blocked_cnt}\n"
+        f"- **工单统计**：总计 {len(tasks)} | 完成 {done_cnt} | 待执行 {pending_cnt} | 阻塞 {blocked_cnt}\n"
         f"- **当前活跃工单**：{active_task or '无'}\n"
         f"- **状态说明**：{note}\n"
     )
     atomic_write(state_path, content)
 
 
-def run_cmd(cmd: list[str], cwd: Path) -> tuple[int, str]:
-    proc = subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True)
-    out = (proc.stdout or "") + (proc.stderr or "")
-    return proc.returncode, out
+def run_cmd(cmd: list[str], cwd: Path, timeout: int | None = None) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, timeout=timeout)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        return proc.returncode, out
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or "") + (exc.stderr or "")
+        return 124, f"{out}\nCOMMAND_TIMEOUT: 命令超时（{timeout}s）: {' '.join(cmd)}"
+
+
+def _parse_porcelain_entries(out: str) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        status_code = line[:2]
+        path_part = line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if path_part.startswith('"') and path_part.endswith('"') and len(path_part) >= 2:
+            path_part = path_part[1:-1]
+        if path_part:
+            entries.append((status_code, path_part))
+    return entries
 
 
 def snapshot_dirty_files(root: Path) -> set[str]:
-    rc, out = run_cmd(["git", "status", "--porcelain"], root)
+    rc, out = run_cmd(["git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall"], root)
     if rc != 0:
         return set()
-    dirty: set[str] = set()
-    for line in out.splitlines():
-        if len(line) >= 4:
-            path_part = line[3:].strip()
-            if " -> " in path_part:
-                path_part = path_part.split(" -> ", 1)[1].strip()
-            dirty.add(path_part)
-    return dirty
+    return {path for _, path in _parse_porcelain_entries(out)}
 
 
-def commit_task_changes(root: Path, task: dict, preexisting_dirty: set[str]) -> tuple[bool, str]:
-    rc, out = run_cmd(["git", "status", "--porcelain"], root)
+def _path_in_allow_list(path_part: str, allow_paths: list[str]) -> bool:
+    if not allow_paths:
+        return True
+    for p in allow_paths:
+        norm = p.rstrip("/")
+        if not norm:
+            continue
+        if path_part == norm or path_part.startswith(norm + "/"):
+            return True
+    return False
+
+
+def rollback_task_changes(root: Path, preexisting_dirty: set[str]) -> list[str]:
+    """安全回滚本工单产生的工作区变更，绝不动 preexisting_dirty 与 .ai-factory/{state,runtime}"""
+    rc, out = run_cmd(["git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall"], root)
+    if rc != 0:
+        return []
+
+    reverted: list[str] = []
+    for status_code, path_part in _parse_porcelain_entries(out):
+        if path_part in preexisting_dirty:
+            continue
+        if path_part.startswith(".ai-factory/runtime/") or path_part.startswith(".ai-factory/state/"):
+            continue
+        if status_code == "??":
+            target = root / path_part
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+                reverted.append(path_part)
+            elif target.is_dir():
+                for child in sorted(target.rglob("*"), reverse=True):
+                    if child.is_file() or child.is_symlink():
+                        child.unlink()
+                    elif child.is_dir():
+                        child.rmdir()
+                target.rmdir()
+                reverted.append(path_part)
+        else:
+            run_cmd(["git", "reset", "-q", "HEAD", "--", path_part], root)
+            run_cmd(["git", "checkout", "--", path_part], root)
+            reverted.append(path_part)
+    return reverted
+
+
+def get_git_config(root: Path) -> dict[str, Any]:
+    profile = load_profile(root)
+    git_cfg = profile.get("git") if isinstance(profile.get("git"), dict) else {}
+    top_protected = profile.get("protected_branches")
+    protected = git_cfg.get("protected_branches") or top_protected or ["main", "master", "release/*"]
+    return {
+        "auto_commit_on_green_gate": bool(git_cfg.get("auto_commit_on_green_gate", True)),
+        "exclude_preexisting_dirty_files": bool(git_cfg.get("exclude_preexisting_dirty_files", True)),
+        "auto_push_on_batch_done": bool(git_cfg.get("auto_push_on_batch_done", True)),
+        "allowed_push_branches": _ensure_str_list(git_cfg.get("allowed_push_branches") or ["dev", "feat/*"]),
+        "protected_branches": _ensure_str_list(protected),
+        "forbid_force_push": bool(git_cfg.get("forbid_force_push", True)),
+    }
+
+
+def commit_task_changes(root: Path, task: dict[str, Any], preexisting_dirty: set[str], exclude_preexisting: bool) -> tuple[bool, str]:
+    rc, out = run_cmd(["git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall"], root)
     if rc != 0:
         return True, "非 Git 仓库，跳过本地提交"
 
     allow_paths = task.get("allowed_paths", [])
     to_stage: list[str] = []
-    for line in out.splitlines():
-        if len(line) < 4:
-            continue
-        path_part = line[3:].strip()
-        if " -> " in path_part:
-            path_part = path_part.split(" -> ", 1)[1].strip()
-        # 严格排除工单开始前就存在的用户未提交改动
-        if path_part in preexisting_dirty:
+    for _, path_part in _parse_porcelain_entries(out):
+        if exclude_preexisting and path_part in preexisting_dirty:
             continue
         if path_part.startswith(".ai-factory/runtime/"):
             continue
-        if allow_paths and not any(path_part.startswith(p) for p in allow_paths):
+        if not _path_in_allow_list(path_part, allow_paths):
             continue
         to_stage.append(path_part)
 
@@ -169,16 +322,26 @@ def commit_task_changes(root: Path, task: dict, preexisting_dirty: set[str]) -> 
     return True, f"已提交 {len(to_stage)} 个文件: {msg}"
 
 
-def maybe_push_batch(root: Path, tasks: list[dict]) -> str:
+def _matches_any_pattern(branch: str, patterns: list[str]) -> bool:
+    return any(fnmatch.fnmatch(branch, pat) for pat in patterns)
+
+
+def maybe_push_batch(root: Path, tasks: list[dict[str, Any]], git_cfg: dict[str, Any]) -> str:
     if not tasks or not all(t.get("status") == "done" for t in tasks):
         return "批次尚未全部完成，暂不推送"
+    if not git_cfg.get("auto_push_on_batch_done", True):
+        return "配置已关闭自动推送（auto_push_on_batch_done=false）"
 
     rc_branch, branch_out = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], root)
     if rc_branch != 0:
         return "无法获取当前 Git 分支，跳过推送"
     branch = branch_out.strip()
-    if branch in ("main", "master", "HEAD"):
+    if branch == "HEAD" or _matches_any_pattern(branch, git_cfg.get("protected_branches", [])):
         return f"当前分支 [{branch}] 受保护，禁止自动推送"
+
+    allowed = git_cfg.get("allowed_push_branches", [])
+    if allowed and not _matches_any_pattern(branch, allowed):
+        return f"当前分支 [{branch}] 未命中 allowed_push_branches {allowed}，跳过推送"
 
     rc_push, out_push = run_cmd(["git", "push", "origin", branch], root)
     if rc_push != 0:
@@ -186,124 +349,246 @@ def maybe_push_batch(root: Path, tasks: list[dict]) -> str:
     return f"批次全绿，已推送分支 [{branch}]"
 
 
-def invoke_claude_code(root: Path, task: dict, attempt: int, last_error: str) -> tuple[int, str]:
-    prompt = (
-        f"你正在无人值守流水线中直接执行工单 {task['id']}（{task.get('title', '')}）。"
-        f"请严格遵守 CLAUDE.md 与 .ai-factory/rules/，直接创建或修改文件完成交付，禁止反问或等待确认。"
-        f"仅允许修改路径: {task.get('allowed_paths', [])}。"
-        f"当前为第 {attempt} 次执行。"
-        + (f" 上一次门禁或执行错误摘要:\n{last_error[-1200:]}" if last_error else "")
-    )
+def _find_task_spec(root: Path, task: dict[str, Any]) -> str | None:
+    if task.get("spec"):
+        spec_p = root / str(task["spec"])
+        if spec_p.is_file():
+            return str(task["spec"])
+    tid = task["id"]
+    for rel in (
+        f".ai-factory/specs/SPEC-{tid}.md",
+        f".ai-factory/templates/SPEC-{tid}.md",
+        f"templates/SPEC-{tid}.md",
+    ):
+        if (root / rel).is_file():
+            return rel
+    return None
+
+
+def invoke_claude_code(root: Path, task: dict[str, Any], attempt: int, last_error: str) -> tuple[int, str]:
     rc_which, _ = run_cmd(["which", "claude"], root)
     if rc_which != 0:
         return 127, "CLAUDE_CLI_MISSING: 未检测到 claude 命令，请先安装并登录 Claude Code CLI"
-    return run_cmd(["claude", "-p", "--dangerously-skip-permissions", prompt], root)
+
+    spec_rel = _find_task_spec(root, task)
+    parts = [
+        f"你正在无人值守流水线中直接执行工单 {task['id']}（{task.get('title', '')}）。",
+        "请先阅读 CLAUDE.md、.ai-factory/project-profile.yaml、.ai-factory/rules/ 与 .ai-factory/contracts/ 下相关契约（若存在 .ai-factory/PROJECT_BASELINE.md 也请先阅读）。",
+    ]
+    if spec_rel:
+        parts.append(f"工单规格书路径: {spec_rel}，请严格按其中目标与验收标准实现。")
+    if task.get("acceptance"):
+        parts.append(f"验收标准: {json.dumps(task['acceptance'], ensure_ascii=False)}。")
+    if task.get("out_of_scope"):
+        parts.append(f"明确不做（Out of Scope）: {json.dumps(task['out_of_scope'], ensure_ascii=False)}。")
+    parts.append(f"仅允许修改路径白名单: {task.get('allowed_paths', [])}。直接创建或修改文件完成交付，禁止反问或等待确认。")
+    parts.append(f"当前为第 {attempt} 次执行。")
+    if last_error:
+        parts.append(f"上一次门禁或执行错误摘要:\n{last_error[-1500:]}")
+
+    timeout_sec = int(os.environ.get("CLAUDE_TIMEOUT_SECONDS", "1200"))
+    return run_cmd(["claude", "-p", "--dangerously-skip-permissions", "\n".join(parts)], root, timeout=timeout_sec)
 
 
 def extract_fingerprint(log_text: str) -> str:
     for line in log_text.splitlines():
-        if re.search(r"(ERROR|Exception|FAIL|FAILED|DIFF_GUARD_FAIL|cannot find symbol|Connection refused|CLAUDE_CLI_MISSING)", line):
+        if re.search(
+            r"(ERROR|Exception|FAIL|FAILED|DIFF_GUARD_FAIL|VERIFY_FAIL|ENV_CHECK_FAIL|SyntaxError|Compilation failure|cannot find symbol|Connection refused|Access denied|COMMAND_TIMEOUT|CLAUDE_CLI_MISSING)",
+            line,
+        ):
             digest = hashlib.md5(line.strip().encode("utf-8")).hexdigest()[:8]
             return f"fp-{digest}"
     return "fp-unknown"
 
 
-def main() -> int:
+def cascade_blocked(tasks: list[dict[str, Any]]) -> None:
+    blocked_ids = {t["id"] for t in tasks if t.get("status") == "blocked"}
+    changed = True
+    while changed:
+        changed = False
+        for t in tasks:
+            if t.get("status") == "pending" and any(dep in blocked_ids for dep in t.get("depends_on", [])):
+                t["status"] = "blocked"
+                blocked_ids.add(t["id"])
+                changed = True
+
+
+def _pick_next_task(tasks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    done_ids = {t["id"] for t in tasks if t.get("status") == "done"}
+    for t in tasks:
+        if t.get("status") == "pending" and all(dep in done_ids for dep in t.get("depends_on", [])):
+            return t
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = argv if argv is not None else sys.argv[1:]
+    once_mode = "--once" in args
+
     root = Path.cwd()
     backlog_path = root / ".ai-factory/state/BACKLOG.yaml"
     state_path = root / ".ai-factory/state/TASK_STATE.md"
     errors_path = root / ".ai-factory/state/ERRORS_ACTIVE.md"
     gate_script = root / ".ai-factory/scripts/gate.sh"
 
-    batch_id, tasks = load_tasks(backlog_path)
-    done_ids = {t["id"] for t in tasks if t.get("status") == "done"}
-    blocked_ids = {t["id"] for t in tasks if t.get("status") == "blocked"}
+    meta, tasks = load_backlog(backlog_path)
+    batch_id = str(meta.get("batch_id") or "BATCH-DEFAULT")
 
+    # 恢复因上次异常中断留在 running 状态的工单
+    recovered = []
     for t in tasks:
-        if t.get("status") == "pending" and any(dep in blocked_ids for dep in t.get("depends_on", [])):
-            t["status"] = "blocked"
-            blocked_ids.add(t["id"])
+        if t.get("status") == "running":
+            t["status"] = "pending"
+            recovered.append(t["id"])
+    if recovered:
+        print(f"WARN: 检测到未正常结束的 running 工单 {recovered}，已重置为 pending 继续调度。")
 
-    save_tasks(backlog_path, batch_id, tasks)
+    cascade_blocked(tasks)
+    save_backlog(backlog_path, meta, tasks)
 
-    next_task = None
-    for t in tasks:
-        if t.get("status") == "pending" and all(dep in done_ids for dep in t.get("depends_on", [])):
-            next_task = t
+    while True:
+        next_task = _pick_next_task(tasks)
+        if not next_task:
             break
 
-    if not next_task:
-        push_msg = maybe_push_batch(root, tasks)
-        all_done = len(tasks) > 0 and all(t.get("status") == "done" for t in tasks)
-        msg = f"批次 {batch_id} 全部完成。{push_msg}" if all_done else "当前没有可调度的 pending 工单。"
+        tid = next_task["id"]
+        allow_paths = " ".join(next_task.get("allowed_paths", []))
+        preexisting_dirty = snapshot_dirty_files(root)
+        pre_list_path = root / ".ai-factory/runtime/preexisting.list"
+        atomic_write(pre_list_path, "\n".join(sorted(preexisting_dirty)) + ("\n" if preexisting_dirty else ""))
+
+        next_task["status"] = "running"
+        save_backlog(backlog_path, meta, tasks)
+        update_task_state(state_path, batch_id, tasks, tid, f"执行工单 {tid}: {next_task.get('title', '')}")
+
+        last_error = ""
+        task_succeeded = False
+
+        # 初次执行（attempt=1） + 最多 2 次修复（attempt=2,3）
+        for attempt in range(1, 4):
+            rc_exec, out_exec = invoke_claude_code(root, next_task, attempt, last_error)
+            if rc_exec == 127:
+                next_task["status"] = "pending"
+                save_backlog(backlog_path, meta, tasks)
+                update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 暂停：未检测到 claude CLI")
+                print(out_exec)
+                return 1
+
+            rc_gate, out_gate = run_cmd(["bash", str(gate_script), "quick", allow_paths], root)
+            combined = out_exec + "\n" + out_gate
+
+            # 退出码 10 为环境故障（缺依赖/缺工具/缺配置），严禁修改业务代码重修
+            if rc_gate == 10:
+                reverted = rollback_task_changes(root, preexisting_dirty)
+                next_task["status"] = "pending"
+                save_backlog(backlog_path, meta, tasks)
+                err_doc = (
+                    "# .ai-factory/state/ERRORS_ACTIVE.md\n"
+                    f"- **环境阻塞工单**：{tid}\n"
+                    "- **原因类型**：环境探活或依赖缺失（exit=10，已保留工单为 pending 未触发代码重修）\n"
+                    f"- **已回滚工单文件**：{reverted or '无'}\n"
+                    f"- **诊断摘要**：\n```\n{combined[-1500:]}\n```\n"
+                )
+                atomic_write(errors_path, err_doc)
+                update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 因环境检查失败暂停（exit=10），请修复环境后重跑。")
+                print(f"ENV_BLOCKED: {tid}")
+                return 1
+
+            if rc_exec == 0 and rc_gate == 0:
+                git_cfg = get_git_config(root)
+                next_task["status"] = "done"
+                next_task["error_fingerprint"] = None
+                save_backlog(backlog_path, meta, tasks)
+                update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 门禁通过")
+
+                if git_cfg["auto_commit_on_green_gate"]:
+                    ok_commit, commit_msg = commit_task_changes(
+                        root,
+                        next_task,
+                        preexisting_dirty,
+                        git_cfg["exclude_preexisting_dirty_files"],
+                    )
+                    if not ok_commit:
+                        next_task["status"] = "blocked"
+                        save_backlog(backlog_path, meta, tasks)
+                        cascade_blocked(tasks)
+                        save_backlog(backlog_path, meta, tasks)
+                        update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 提交失败: {commit_msg}")
+                        print(f"COMMIT_FAILED: {commit_msg}")
+                        return 1
+                else:
+                    commit_msg = "配置已关闭自动提交（auto_commit_on_green_gate=false）"
+
+                update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 完成（{commit_msg}）")
+                print(f"TASK_DONE: {tid} | {commit_msg}")
+                task_succeeded = True
+                break
+
+            last_error = combined
+            fp = extract_fingerprint(combined)
+            prev_fp = next_task.get("error_fingerprint")
+            if attempt == 1:
+                next_task["error_fingerprint"] = fp
+                next_task["retry_count"] = 0
+            else:
+                if fp == prev_fp:
+                    next_task["retry_count"] = int(next_task.get("retry_count", 0)) + 1
+                else:
+                    next_task["error_fingerprint"] = fp
+                    next_task["retry_count"] = 0
+
+            # 达到同根因 2 次修复失败，或第 3 次尝试仍未通过，均立即熔断并安全回滚
+            if next_task["retry_count"] >= 2 or attempt == 3:
+                reverted = rollback_task_changes(root, preexisting_dirty)
+                next_task["status"] = "blocked"
+                cascade_blocked(tasks)
+                save_backlog(backlog_path, meta, tasks)
+                err_doc = (
+                    "# .ai-factory/state/ERRORS_ACTIVE.md\n"
+                    f"- **熔断工单**：{tid}\n"
+                    f"- **错误指纹**：{fp}\n"
+                    f"- **尝试次数**：{attempt}（同根因连续修复 {next_task['retry_count']} 次，已熔断）\n"
+                    f"- **已安全回滚本工单变更**：{reverted or '无'}\n"
+                    f"- **诊断摘要**：\n```\n{combined[-1500:]}\n```\n"
+                )
+                atomic_write(errors_path, err_doc)
+                update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 触发熔断置 blocked 并已安全回滚。")
+                print(f"TASK_BLOCKED: {tid} fingerprint={fp} reverted={len(reverted)}")
+                break
+
+            save_backlog(backlog_path, meta, tasks)
+
+        if once_mode:
+            return 0 if task_succeeded else 1
+
+    # 批次收尾：若全部工单 done，执行 full 门禁后再按配置决定是否推送
+    all_done = len(tasks) > 0 and all(t.get("status") == "done" for t in tasks)
+    has_blocked = any(t.get("status") == "blocked" for t in tasks)
+
+    if all_done:
+        rc_full, out_full = run_cmd(["bash", str(gate_script), "full", ""], root)
+        if rc_full != 0:
+            err_doc = (
+                "# .ai-factory/state/ERRORS_ACTIVE.md\n"
+                "- **批次总门禁失败**：gate.sh full 未通过，已阻止推送\n"
+                f"- **诊断摘要**：\n```\n{out_full[-1500:]}\n```\n"
+            )
+            atomic_write(errors_path, err_doc)
+            update_task_state(state_path, batch_id, tasks, "无", f"批次 {batch_id} 总门禁 full 失败，已停止推送。")
+            print(f"FULL_GATE_FAILED:\n{out_full[-1000:]}")
+            return 1
+
+        git_cfg = get_git_config(root)
+        push_msg = maybe_push_batch(root, tasks, git_cfg)
+        msg = f"批次 {batch_id} 全部完成。{push_msg}"
         update_task_state(state_path, batch_id, tasks, "无", msg)
         print(msg)
         return 0
 
-    tid = next_task["id"]
-    allow_paths = " ".join(next_task.get("allowed_paths", []))
-    preexisting_dirty = snapshot_dirty_files(root)
-    pre_list_path = root / ".ai-factory/runtime/preexisting.list"
-    atomic_write(pre_list_path, "\n".join(sorted(preexisting_dirty)) + ("\n" if preexisting_dirty else ""))
-
-    next_task["status"] = "running"
-    save_tasks(backlog_path, batch_id, tasks)
-    update_task_state(state_path, batch_id, tasks, tid, f"执行工单 {tid}: {next_task.get('title', '')}")
-
-    # 初次执行 + 最多 2 次同根因修复（共最多 3 次尝试）
-    last_error = ""
-    for attempt in range(1, 4):
-        rc_exec, out_exec = invoke_claude_code(root, next_task, attempt, last_error)
-        rc_gate, out_gate = run_cmd(["bash", str(gate_script), "quick", allow_paths], root)
-        combined = out_exec + "\n" + out_gate
-
-        if rc_exec == 0 and rc_gate == 0:
-            ok_commit, commit_msg = commit_task_changes(root, next_task, preexisting_dirty)
-            if not ok_commit:
-                next_task["status"] = "blocked"
-                save_tasks(backlog_path, batch_id, tasks)
-                update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 提交失败: {commit_msg}")
-                print(f"COMMIT_FAILED: {commit_msg}")
-                return 1
-            next_task["status"] = "done"
-            next_task["error_fingerprint"] = None
-            save_tasks(backlog_path, batch_id, tasks)
-            push_msg = maybe_push_batch(root, tasks)
-            update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 完成（{commit_msg}；{push_msg}）")
-            print(f"TASK_DONE: {tid} | {commit_msg} | {push_msg}")
-            return 0
-
-        last_error = combined
-        fp = extract_fingerprint(combined)
-        prev_fp = next_task.get("error_fingerprint")
-        if attempt == 1:
-            next_task["error_fingerprint"] = fp
-            next_task["retry_count"] = 0
-        else:
-            if fp == prev_fp:
-                next_task["retry_count"] = int(next_task.get("retry_count", 0)) + 1
-            else:
-                next_task["error_fingerprint"] = fp
-                next_task["retry_count"] = 0
-
-        if next_task["retry_count"] >= 2:
-            next_task["status"] = "blocked"
-            save_tasks(backlog_path, batch_id, tasks)
-            err_doc = (
-                "# .ai-factory/state/ERRORS_ACTIVE.md\n"
-                f"- **熔断工单**：{tid}\n"
-                f"- **错误指纹**：{fp}\n"
-                f"- **同根因修复次数**：{next_task['retry_count']}（已触发熔断）\n"
-                f"- **诊断摘要**：\n```\n{combined[-1500:]}\n```\n"
-            )
-            atomic_write(errors_path, err_doc)
-            update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 同根因连续修复 2 次失败，已熔断置 blocked。")
-            print(f"TASK_BLOCKED: {tid} fingerprint={fp}")
-            return 1
-
-        save_tasks(backlog_path, batch_id, tasks)
-
-    return 1
+    msg = "当前没有可调度的 pending 工单（存在阻塞或队列为空）。" if has_blocked or not tasks else "批次未完全完成。"
+    update_task_state(state_path, batch_id, tasks, "无", msg)
+    print(msg)
+    return 1 if has_blocked else 0
 
 
 if __name__ == "__main__":

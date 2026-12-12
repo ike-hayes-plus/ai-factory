@@ -15,11 +15,11 @@
 
 
 ## 补充：规则模板与初始化（init-profile.sh）
-- 绿田或自动识别：bash ~/code/ai-factory/init-profile.sh "$(pwd)"
-- 存量项目：有规则文件则提取并融合安全红线生成画像，无规则文件则直接套用 brownfield-safe.yaml 模板
+- 绿田或自动识别：bash ~/code/ai-factory/init-profile.sh "$(pwd)"（默认 Java/Spring + React 全栈模板并探测本机工具版本）
+- 存量项目（existing）：无论是否已有规则文件，优先调用 Claude 只读扫描仓库并总结生成统一格式的 `.ai-factory/project-profile.yaml` 与 `.ai-factory/PROJECT_BASELINE.md`；无 `claude` CLI 时回退套用 `brownfield-safe.yaml` 安全模板
 
 
 ## 3. Claude 交互起手提示词模板
 在目标项目同步并初始化后启动 `claude`，直接发送：
 
-> 请先读取 `CLAUDE.md`、`.ai-factory/project-profile.yaml` 与 `.ai-factory/state/BACKLOG.yaml`（存量项目先只读扫描核心目录生成 `.ai-factory/state/PROJECT_BASELINE.md`）。需求：【贴需求】。先查重与冲突，起草契约写入 `.ai-factory/contracts/` 供确认冻结；确认后再拆工单写入 `.ai-factory/state/BACKLOG.yaml`（含 `depends_on`、`allowed_paths`、`acceptance`），暂不直接改业务代码。
+> 请先读取 `CLAUDE.md`、`.ai-factory/project-profile.yaml` 与 `.ai-factory/state/BACKLOG.yaml`（存量项目先只读扫描核心目录生成 `.ai-factory/PROJECT_BASELINE.md`）。需求：【贴需求】。先查重与冲突，起草契约写入 `.ai-factory/contracts/` 供确认冻结；确认后再拆工单写入 `.ai-factory/state/BACKLOG.yaml`（含 `depends_on`、`allowed_paths`、`out_of_scope`、`acceptance`），暂不直接改业务代码。

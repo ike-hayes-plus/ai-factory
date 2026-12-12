@@ -17,14 +17,16 @@ fi
 echo "==> 同步工厂底座到目标项目: $TARGET_DIR"
 
 mkdir -p "$TARGET_DIR/.claude/skills"
-mkdir -p "$TARGET_DIR/.ai-factory"/{rules,skills,contracts,templates,state,hooks,scripts,engine,runtime/{locks,logs,worktrees}}
+mkdir -p "$TARGET_DIR/.ai-factory"/{rules,skills,contracts,templates/profiles,state,hooks,scripts,engine,runtime/{locks,logs,worktrees}}
 
 cp -f "$FACTORY_DIR/rules/"*.md "$TARGET_DIR/.ai-factory/rules/"
 cp -f "$FACTORY_DIR/contracts/CONTRACT.template.md" "$TARGET_DIR/.ai-factory/contracts/"
 cp -f "$FACTORY_DIR/templates/SPEC.template.md" "$TARGET_DIR/.ai-factory/templates/"
+[ -d "$FACTORY_DIR/templates/profiles" ] && cp -rf "$FACTORY_DIR/templates/profiles/"* "$TARGET_DIR/.ai-factory/templates/profiles/" || true
 
 [ -n "$(ls -A "$FACTORY_DIR/hooks" 2>/dev/null)" ] && cp -rf "$FACTORY_DIR/hooks/"* "$TARGET_DIR/.ai-factory/hooks/" && chmod +x "$TARGET_DIR/.ai-factory/hooks/"*.sh 2>/dev/null || true
-[ -n "$(ls -A "$FACTORY_DIR/scripts" 2>/dev/null)" ] && cp -rf "$FACTORY_DIR/scripts/"* "$TARGET_DIR/.ai-factory/scripts/" && chmod +x "$TARGET_DIR/.ai-factory/scripts/"*.sh 2>/dev/null || true
+[ -n "$(ls -A "$FACTORY_DIR/scripts" 2>/dev/null)" ] && cp -rf "$FACTORY_DIR/scripts/"* "$TARGET_DIR/.ai-factory/scripts/" && chmod +x "$TARGET_DIR/.ai-factory/scripts/"*.sh "$TARGET_DIR/.ai-factory/scripts/"*.py 2>/dev/null || true
+cp -f "$FACTORY_DIR/run-factory.sh" "$TARGET_DIR/.ai-factory/scripts/run-factory.sh" && chmod +x "$TARGET_DIR/.ai-factory/scripts/run-factory.sh"
 [ -n "$(ls -A "$FACTORY_DIR/engine" 2>/dev/null)" ] && cp -rf "$FACTORY_DIR/engine/"* "$TARGET_DIR/.ai-factory/engine/" || true
 
 for skill_dir in "$FACTORY_DIR/skills/"*; do

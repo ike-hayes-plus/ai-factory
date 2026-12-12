@@ -1,7 +1,13 @@
 project:
-  name: ""
-  mode: "existing" # 可选: greenfield（绿田冷启动，跳过旧代码扫描） | existing（既有项目接入，先只读扫描生成 PROJECT_BASELINE.md）
+  name: "{{PROJECT_NAME}}"
+  mode: "existing" # greenfield（绿田新项目） | existing（存量/做一半的项目，需先只读扫描生成 PROJECT_BASELINE.md）
   repo_layout: "monorepo" # monorepo | multi-repo
+
+tech_stack:
+  backend: "Java + Spring Boot + MyBatis-Flex + Maven"
+  frontend: "React + TypeScript + Vite"
+  database: "MySQL"
+  detected_from: "template"
 
 runtime:
   java_version:
@@ -29,7 +35,7 @@ paths:
 database:
   testing:
     name: "app_test"
-    isolation_mode: "unique_prefix_and_tx_rollback" # V0.1: 独立 app_test + 唯一前缀/事务回滚，非压测不清整张业务表
+    isolation_mode: "unique_prefix_and_tx_rollback" # 独立 app_test + 唯一前缀/事务回滚，非压测不清整张业务表
     allow_drop_database: false
     allow_truncate_business_tables: false
 
@@ -38,6 +44,7 @@ git:
   exclude_preexisting_dirty_files: true
   auto_push_on_batch_done: true
   allowed_push_branches: ["dev", "feat/*"] # 禁止对受保护主分支或 force push 自动执行
+  protected_branches: ["main", "master", "release/*"]
   forbid_force_push: true
 
 commands:
@@ -45,3 +52,7 @@ commands:
   backend_test: ""
   frontend_build: ""
   frontend_test: ""
+
+rules:
+  - "仅在工单 allowed_paths 范围内创建和修改文件，严格遵守 out_of_scope"
+  - "严禁删除或弱化已有测试断言以凑合过门禁"

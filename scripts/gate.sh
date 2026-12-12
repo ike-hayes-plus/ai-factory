@@ -13,6 +13,7 @@ LOG_FILE=".ai-factory/runtime/logs/gate-${LEVEL}.log"
   echo "[GATE] level=$LEVEL time=$(date '+%Y-%m-%d %H:%M:%S')"
   bash .ai-factory/scripts/env-check.sh
   bash .ai-factory/scripts/diff-guard.sh "$ALLOW_PATHS"
+  python3 .ai-factory/scripts/profile_helper.py verify "$LEVEL"
   if [ "$LEVEL" = "full" ]; then
     bash .ai-factory/scripts/env-reset.sh normal
   fi

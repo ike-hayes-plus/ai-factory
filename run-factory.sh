@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 工厂唯一主控入口：用法 bash .ai-factory/scripts/run-factory.sh [目标项目目录]
-TARGET_DIR="${1:-$(pwd)}"
+# 工厂唯一主控入口：
+# 用法 1: bash ~/code/ai-factory/run-factory.sh [目标项目目录] [--once]
+# 用法 2: bash .ai-factory/scripts/run-factory.sh [--once]
+if [ $# -ge 1 ] && [ -d "$1" ]; then
+  TARGET_DIR="$1"
+  shift
+else
+  TARGET_DIR="$(pwd)"
+fi
 cd "$TARGET_DIR"
 
 LOCK_DIR=".ai-factory/runtime/locks"
@@ -30,4 +37,4 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-python3 .ai-factory/engine/factory.py
+python3 .ai-factory/engine/factory.py "$@"
