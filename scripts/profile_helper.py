@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -288,13 +290,86 @@ def _resolve_stack_cwd(root: Path, configured_root: str, build_files: tuple[str,
     return None, None
 
 
+_SHELL_BUILTINS = {
+    "cd",
+    "echo",
+    "printf",
+    "true",
+    "false",
+    "export",
+    "unset",
+    "set",
+    "test",
+    "[",
+    "source",
+    ".",
+    "exit",
+    "return",
+    "pwd",
+}
+
+
+def _extract_cmd_bins(cmd_str: str) -> list[str]:
+    """从复合 shell 命令中提取每个子句主可执行文件名，跳过环境变量赋值与内建命令。"""
+    lexer = shlex.shlex(cmd_str, posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        tokens = cmd_str.split()
+
+    bins: list[str] = []
+    expect_cmd = True
+    for tok in tokens:
+        if tok in (";", "&", "|", "&&", "||"):
+            expect_cmd = True
+            continue
+        if not expect_cmd:
+            continue
+        if "=" in tok and not tok.startswith((".", "/")) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            continue
+        if tok in ("env", "command", "nohup"):
+            continue
+        bins.append(tok)
+        expect_cmd = False
+    return bins
+
+
+def _check_cmd_bins(cmd_str: str, cwd: Path, label: str) -> int:
+    """校验待执行命令的主二进制是否存在且可执行；缺失时返回 exit 10 归类为环境故障。"""
+    for bin_name in _extract_cmd_bins(cmd_str):
+        if bin_name in _SHELL_BUILTINS:
+            continue
+        if "/" in bin_name:
+            cand = Path(bin_name) if os.path.isabs(bin_name) else (cwd / bin_name)
+            if not (cand.is_file() and os.access(cand, os.X_OK)):
+                print(
+                    f"ENV_CHECK_FAIL: [{label}] 可执行文件不存在或不可执行: {bin_name} (cwd={cwd})",
+                    file=sys.stderr,
+                )
+                return 10
+        elif shutil.which(bin_name) is None:
+            print(
+                f"ENV_CHECK_FAIL: [{label}] 缺失可执行命令 '{bin_name}' (cwd={cwd})",
+                file=sys.stderr,
+            )
+            return 10
+    return 0
+
+
 def _run_verify_cmd(cmd_str: str, cwd: Path, label: str) -> int:
+    rc_pre = _check_cmd_bins(cmd_str, cwd, label)
+    if rc_pre != 0:
+        return rc_pre
     print(f"[VERIFY] {label} (cwd={cwd}): {cmd_str}")
     proc = subprocess.run(["bash", "-lc", cmd_str], cwd=str(cwd), text=True, capture_output=True)
     if proc.stdout:
         print(proc.stdout.rstrip())
     if proc.stderr:
         print(proc.stderr.rstrip(), file=sys.stderr)
+    if proc.returncode in (126, 127):
+        print(f"ENV_CHECK_FAIL: {label} 命令未找到或不可执行 (exit={proc.returncode})", file=sys.stderr)
+        return 10
     if proc.returncode != 0:
         print(f"VERIFY_FAIL: {label} 退出码={proc.returncode}", file=sys.stderr)
         return proc.returncode
@@ -312,6 +387,7 @@ def cmd_verify(root: Path, level: str) -> int:
     commands = profile.get("commands") or {}
     backend_root = str(paths.get("backend_root") or "backend")
     frontend_root = str(paths.get("frontend_root") or "frontend")
+    executed_count = 0
 
     # 1. 后端构建与测试校验
     b_build = str(commands.get("backend_build") or "").strip()
@@ -333,10 +409,12 @@ def cmd_verify(root: Path, level: str) -> int:
                 rc = _run_verify_cmd(b_build, b_cwd, "backend_build")
                 if rc != 0:
                     return rc
+                executed_count += 1
             if b_test:
                 rc = _run_verify_cmd(b_test, b_cwd, "backend_test")
                 if rc != 0:
                     return rc
+                executed_count += 1
 
     # 2. 前端构建与测试校验
     f_build = str(commands.get("frontend_build") or "").strip()
@@ -361,10 +439,12 @@ def cmd_verify(root: Path, level: str) -> int:
                 rc = _run_verify_cmd(f_build, f_cwd, "frontend_build")
                 if rc != 0:
                     return rc
+                executed_count += 1
             if f_test:
                 rc = _run_verify_cmd(f_test, f_cwd, "frontend_test")
                 if rc != 0:
                     return rc
+                executed_count += 1
 
     # 3. 兼容额外自定义的 verify_commands
     extra_cmds = profile.get("verify_commands") or []
@@ -375,6 +455,18 @@ def cmd_verify(root: Path, level: str) -> int:
                 rc = _run_verify_cmd(c, root, f"verify_commands[{idx}]")
                 if rc != 0:
                     return rc
+                executed_count += 1
+
+    if executed_count == 0:
+        if profile.get("allow_empty_verify") is True:
+            print("[VERIFY_SKIP] allow_empty_verify=true，显式允许空门禁通过")
+        else:
+            print(
+                "ENV_CHECK_FAIL: 未执行任何有效构建或测试命令，拒绝空门禁假绿。"
+                "请在 .ai-factory/project-profile.yaml 中配置 commands/verify_commands，或显式设置 allow_empty_verify: true。",
+                file=sys.stderr,
+            )
+            return 10
 
     print(f"[VERIFY_DONE] level={level}")
     return 0

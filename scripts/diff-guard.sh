@@ -27,15 +27,27 @@ while IFS= read -r file; do
   fi
 done <<< "$STAGED_AND_UNTRACKED"
 
-if [ $# -gt 0 ] && [ -n "$1" ]; then
-  IFS=' ' read -r -a ALLOW_LIST <<< "$1"
+ALLOW_RAW="${1:-}"
+LEVEL="${2:-quick}"
+
+is_control_plane_path() {
+  case "$1" in
+    .ai-factory/hooks/*|.ai-factory/scripts/*|.ai-factory/engine/*|.ai-factory/rules/*|.ai-factory/skills/*|.ai-factory/contracts/*|.ai-factory/templates/*|.ai-factory/project-profile.yaml|.ai-factory/PROJECT_BASELINE.md|.claude/*|CLAUDE.md)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+if [ -n "$ALLOW_RAW" ]; then
+  IFS=' ' read -r -a ALLOW_LIST <<< "$ALLOW_RAW"
   while IFS= read -r file; do
     [ -z "$file" ] && continue
     if [ -f "$PRE_FILE" ] && grep -qxF "$file" "$PRE_FILE"; then
       continue
     fi
     case "$file" in
-      .ai-factory/*|.claude/*|CLAUDE.md|.gitignore) continue ;;
+      .ai-factory/state/*|.ai-factory/runtime/*) continue ;;
     esac
     matched=0
     for prefix in "${ALLOW_LIST[@]}"; do
@@ -47,18 +59,32 @@ if [ $# -gt 0 ] && [ -n "$1" ]; then
       fi
     done
     if [ "$matched" -eq 0 ]; then
-      echo "DIFF_GUARD_FAIL: 文件 [$file] 超出工单允许修改白名单 [$1]" >&2
+      echo "DIFF_GUARD_FAIL: 文件 [$file] 超出工单允许修改白名单 [$ALLOW_RAW]" >&2
       exit 1
     fi
   done <<< "$STAGED_AND_UNTRACKED"
-elif command -v python3 >/dev/null 2>&1 && [ -f ".ai-factory/scripts/profile_helper.py" ]; then
-  PROTECTED="$(python3 .ai-factory/scripts/profile_helper.py protected-paths 2>/dev/null || true)"
-  if [ -n "$PROTECTED" ]; then
-    while IFS= read -r file; do
-      [ -z "$file" ] && continue
-      if [ -f "$PRE_FILE" ] && grep -qxF "$file" "$PRE_FILE"; then
-        continue
-      fi
+else
+  PROTECTED=""
+  if command -v python3 >/dev/null 2>&1 && [ -f ".ai-factory/scripts/profile_helper.py" ]; then
+    PROTECTED="$(python3 .ai-factory/scripts/profile_helper.py protected-paths 2>/dev/null || true)"
+  fi
+  while IFS= read -r file; do
+    [ -z "$file" ] && continue
+    if [ -f "$PRE_FILE" ] && grep -qxF "$file" "$PRE_FILE"; then
+      continue
+    fi
+    case "$file" in
+      .ai-factory/state/*|.ai-factory/runtime/*) continue ;;
+    esac
+    if [ "$LEVEL" != "full" ]; then
+      echo "DIFF_GUARD_FAIL: quick 门禁缺少 allowed_paths 白名单，拒绝放行变更 [$file]" >&2
+      exit 1
+    fi
+    if is_control_plane_path "$file"; then
+      echo "DIFF_GUARD_FAIL: 文件 [$file] 属于受保护控制面路径，禁止未经授权修改" >&2
+      exit 1
+    fi
+    if [ -n "$PROTECTED" ]; then
       while IFS= read -r pp; do
         [ -z "$pp" ] && continue
         norm_pp="${pp%/}"
@@ -67,8 +93,8 @@ elif command -v python3 >/dev/null 2>&1 && [ -f ".ai-factory/scripts/profile_hel
           exit 1
         fi
       done <<< "$PROTECTED"
-    done <<< "$STAGED_AND_UNTRACKED"
-  fi
+    fi
+  done <<< "$STAGED_AND_UNTRACKED"
 fi
 
 echo "DIFF_GUARD_OK"

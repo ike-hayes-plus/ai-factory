@@ -28,6 +28,7 @@ cp -f "$FACTORY_DIR/templates/SPEC.template.md" "$TARGET_DIR/.ai-factory/templat
 [ -n "$(ls -A "$FACTORY_DIR/scripts" 2>/dev/null)" ] && cp -rf "$FACTORY_DIR/scripts/"* "$TARGET_DIR/.ai-factory/scripts/" && chmod +x "$TARGET_DIR/.ai-factory/scripts/"*.sh "$TARGET_DIR/.ai-factory/scripts/"*.py 2>/dev/null || true
 cp -f "$FACTORY_DIR/run-factory.sh" "$TARGET_DIR/.ai-factory/scripts/run-factory.sh" && chmod +x "$TARGET_DIR/.ai-factory/scripts/run-factory.sh"
 [ -n "$(ls -A "$FACTORY_DIR/engine" 2>/dev/null)" ] && cp -rf "$FACTORY_DIR/engine/"* "$TARGET_DIR/.ai-factory/engine/" || true
+rm -rf "$TARGET_DIR/.ai-factory/engine/__pycache__" "$TARGET_DIR/.ai-factory/scripts/__pycache__"
 
 for skill_dir in "$FACTORY_DIR/skills/"*; do
   if [ -d "$skill_dir" ] && [ -f "$skill_dir/SKILL.md" ]; then

@@ -235,7 +235,7 @@ def snapshot_dirty_files(root: Path) -> set[str]:
 
 def _path_in_allow_list(path_part: str, allow_paths: list[str]) -> bool:
     if not allow_paths:
-        return True
+        return False
     for p in allow_paths:
         norm = p.rstrip("/")
         if not norm:
@@ -452,6 +452,22 @@ def main(argv: list[str] | None = None) -> int:
             break
 
         tid = next_task["id"]
+        if not next_task.get("allowed_paths"):
+            next_task["status"] = "blocked"
+            cascade_blocked(tasks)
+            save_backlog(backlog_path, meta, tasks)
+            err_doc = (
+                "# .ai-factory/state/ERRORS_ACTIVE.md\n"
+                f"- **阻塞工单**：{tid}\n"
+                "- **原因类型**：工单缺少 allowed_paths 白名单（Fail-Closed 拒绝派发）\n"
+            )
+            atomic_write(errors_path, err_doc)
+            update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 缺少 allowed_paths，已置 blocked。")
+            print(f"TASK_BLOCKED: {tid} missing allowed_paths")
+            if once_mode:
+                return 1
+            continue
+
         allow_paths = " ".join(next_task.get("allowed_paths", []))
         preexisting_dirty = snapshot_dirty_files(root)
         pre_list_path = root / ".ai-factory/runtime/preexisting.list"
