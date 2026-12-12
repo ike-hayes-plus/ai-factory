@@ -1,0 +1,14 @@
+project_name: "{{PROJECT_NAME}}"
+stage: "brownfield"
+tech_stack:
+  detected_from: "default-safe-template"
+rules:
+  - "最小改动原则：只实现当前工单明确要求的功能，严禁顺手重构或批量格式化无关存量代码"
+  - "风格对齐：新增代码必须严格模仿同包下已有邻近文件的命名、异常包装和日志格式"
+  - "冻结保护：除非工单显式授权，严禁修改公共基建、鉴权拦截器、核心配置及历史 SQL 脚本"
+  - "严格遵守 allowed_paths 白名单，严禁越界修改"
+verify_commands: []
+protected_branches:
+  - "main"
+  - "master"
+  - "release/*"

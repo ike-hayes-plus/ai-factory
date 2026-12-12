@@ -1,0 +1,10 @@
+version: "1.0"
+batch_id: "BATCH-DEMO-001"
+tasks:
+  - id: "TASK-001"
+    title: "工厂最小闭环样例验证（健康检查契约与门禁闭环）"
+    status: "pending"
+    depends_on: []
+    allowed_paths: [".ai-factory/state/", "backend/", "frontend/", "src/"]
+    retry_count: 0
+    error_fingerprint: null

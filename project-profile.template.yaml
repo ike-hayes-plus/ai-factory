@@ -1,0 +1,47 @@
+project:
+  name: ""
+  mode: "existing" # 可选: greenfield（绿田冷启动，跳过旧代码扫描） | existing（既有项目接入，先只读扫描生成 PROJECT_BASELINE.md）
+  repo_layout: "monorepo" # monorepo | multi-repo
+
+runtime:
+  java_version:
+    value: null
+    source: "pending_detection" # environment_detection | project_config | user_confirmed
+    verified: false
+  maven_version:
+    value: null
+    source: "pending_detection"
+    verified: false
+  node_version:
+    value: null
+    source: "pending_detection"
+    verified: false
+  mysql_version:
+    value: null
+    source: "pending_detection"
+    verified: false
+
+paths:
+  backend_root: "backend"
+  frontend_root: "frontend"
+  protected_paths: [] # existing 模式下扫描出的禁止随意改动区域
+
+database:
+  testing:
+    name: "app_test"
+    isolation_mode: "unique_prefix_and_tx_rollback" # V0.1: 独立 app_test + 唯一前缀/事务回滚，非压测不清整张业务表
+    allow_drop_database: false
+    allow_truncate_business_tables: false
+
+git:
+  auto_commit_on_green_gate: true
+  exclude_preexisting_dirty_files: true
+  auto_push_on_batch_done: true
+  allowed_push_branches: ["dev", "feat/*"] # 禁止对受保护主分支或 force push 自动执行
+  forbid_force_push: true
+
+commands:
+  backend_build: ""
+  backend_test: ""
+  frontend_build: ""
+  frontend_test: ""

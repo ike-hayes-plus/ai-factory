@@ -1,0 +1,17 @@
+project_name: "{{PROJECT_NAME}}"
+stage: "greenfield"
+tech_stack:
+  language: "Java 25"
+  framework: "Spring Boot 4 / Spring Framework 7"
+  orm: "MyBatis-Flex"
+  build_tool: "Maven 4"
+rules:
+  - "严格遵循包分层：controller -> service -> mapper，禁止 Controller 直接调 Mapper"
+  - "保持依赖精简，禁止引入重型过时组件或无意义的向后兼容层"
+  - "所有对外接口使用明确的请求/响应对象，禁止直接暴露数据库实体"
+  - "仅在工单 allowed_paths 范围内创建和修改文件"
+verify_commands:
+  - "mvn test-compile"
+protected_branches:
+  - "main"
+  - "master"
