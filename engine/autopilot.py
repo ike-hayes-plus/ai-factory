@@ -103,6 +103,30 @@ class Autopilot:
             self.log(f"命令失败（{rc}）：{' '.join(cmd)[:200]}\n```\n{out[-1500:]}\n```")
         return rc, out
 
+    # 工厂输出里要实时报给用户的行：每张工单开始、修复、跑门禁、完成、阻塞，整批 full 门禁
+    FACTORY_PROGRESS = ("PROGRESS:", "TASK_", "RESUME:", "ENV_BLOCKED:", "FULL_GATE_FAILED", "WARN:", "REFUSED:", "COMMIT_FAILED:")
+
+    FACTORY_WORDS = {"PROGRESS:": "", "TASK_DONE:": "完成 ", "TASK_STOPPED:": "执行者声明做不了，阻塞 ",
+                     "TASK_BLOCKED:": "修不过，阻塞 ", "RESUME:": "续做 ", "ENV_BLOCKED:": "环境问题，暂停 ",
+                     "FULL_GATE_FAILED:": "整批 full 门禁没过", "COMMIT_FAILED:": "提交失败 ", "WARN:": "", "REFUSED:": "拒绝运行："}
+
+    def run_factory(self, batch: str) -> tuple[int, str]:
+        """跑工厂，边跑边把进度行写进终端和 LOG.md；返回退出码和完整输出。"""
+        proc = subprocess.Popen(["bash", ".ai-factory/scripts/run-factory.sh"], cwd=self.wt, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+        lines = []
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line)
+            text = line.strip()
+            if text.startswith(self.FACTORY_PROGRESS):
+                for tag, word in self.FACTORY_WORDS.items():
+                    if text.startswith(tag):
+                        text = word + text[len(tag):].strip()
+                        break
+                self.log(f"{batch} {text}")
+        return proc.wait(), "".join(lines)
+
     def log(self, msg: str) -> None:
         line = f"- {_dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
         print(line, flush=True)
@@ -300,7 +324,7 @@ class Autopilot:
             raise Stop("这个工作间里已有工厂在跑，等它结束再启动自动驾驶")
         for run in (1, 2):
             self.log(f"{batch} 工厂开始" if run == 1 else f"{batch} 工厂中途退出，留下做了一半的工单，自动重启一次")
-            rc, out = self.sh(["bash", ".ai-factory/scripts/run-factory.sh"], log=False)
+            rc, out = self.run_factory(batch)
             meta, tasks = self.tasks()
             blocked = [t["id"] for t in tasks if t.get("status") == "blocked"]
             pending = [t["id"] for t in tasks if t.get("status") in ("pending", "running")]

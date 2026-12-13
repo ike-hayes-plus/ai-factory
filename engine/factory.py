@@ -486,6 +486,8 @@ def _pick_next_task(tasks: list[dict[str, Any]]) -> dict[str, Any] | None:
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     once_mode = "--once" in args
+    # 进度行要实时出现在终端和队列模式里，输出接到管道时也逐行刷新
+    sys.stdout.reconfigure(line_buffering=True)
 
     root = Path.cwd()
     backlog_path = root / ".ai-factory/state/BACKLOG.yaml"
@@ -564,6 +566,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # 初次执行（attempt=1） + 最多 2 次修复（attempt=2,3）
         for attempt in range(1, 4):
+            print(f"PROGRESS: {tid} " + ("开始执行" if attempt == 1 else f"第 {attempt - 1} 次修复") + f"：{next_task.get('title', '')}")
             rc_exec, out_exec = invoke_claude_code(root, next_task, attempt, last_error)
             out_exec = clean_exec_output(out_exec)
             exec_log = root / f".ai-factory/runtime/logs/task-{tid}-attempt{attempt}.log"
@@ -606,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"（执行输出见 {exec_log.relative_to(root)}）"
                 )
             else:
+                print(f"PROGRESS: {tid} 执行完，跑 quick 门禁")
                 rc_gate, out_gate = run_gate_once(root, gate_script, allow_paths)
             combined = out_exec + "\n" + out_gate
 
@@ -705,6 +709,7 @@ def main(argv: list[str] | None = None) -> int:
     has_blocked = any(t.get("status") == "blocked" for t in tasks)
 
     if all_done:
+        print(f"PROGRESS: 工单全部完成，跑整批 full 门禁")
         rc_full, out_full = run_cmd(["bash", str(gate_script), "full", ""], root)
         if rc_full != 0:
             err_doc = (
