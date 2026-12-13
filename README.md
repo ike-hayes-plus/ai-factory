@@ -9,7 +9,7 @@
 
 ## 2. 核心控制机制
 - 门禁与护栏：PreToolUse / PostToolUse Hooks + env-check.sh / env-reset.sh / diff-guard.sh / gate.sh
-- 熔断与阻塞：同根因修不过、执行者声明做不了、超时与中断续做，见 `rules/workflow.md` 第 3 条；工单粒度见第 5 条
+- 熔断与阻塞：同根因修不过、执行者声明做不了、超时与中断续做，见 `rules/workflow.md` 第 3 条；工单粒度见第 5 条；门禁范围和不重复构建见第 6 条；操作工厂的会话见第 7 条
 - 队列模式（自动驾驶）：`python3 .ai-factory/engine/autopilot.py [工作间]`，按 `.ai-factory/state/autopilot/QUEUE` 一批接一批地规划、跑工厂、评审、合入；项目专属内容写在画像的 `autopilot` 一节
 - Git 策略：单工单门禁绿后仅提交本工单变更（不误提交用户原有未暂存改动）；受保护分支禁止自动推送
 - 换会话续接：状态持久化在 .ai-factory/state/TASK_STATE.md 与 BACKLOG.yaml，随时可接续

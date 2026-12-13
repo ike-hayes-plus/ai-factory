@@ -53,6 +53,8 @@ commands:
   frontend_build: ""
   frontend_test: ""
 
+verify_commands: [] # 项目门禁脚本，按 rules/workflow.md 第 6 条写（范围、上游构件、增量缓存、结果复用、排队）
+
 rules:
   - "仅在工单 allowed_paths 范围内创建和修改文件，严格遵守 out_of_scope"
   - "严禁删除或弱化已有测试断言以凑合过门禁"
