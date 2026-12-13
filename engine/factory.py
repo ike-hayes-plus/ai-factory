@@ -200,13 +200,22 @@ def update_task_state(state_path: Path, batch_id: str, tasks: list[dict[str, Any
     atomic_write(state_path, content)
 
 
+def _as_text(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8", errors="replace")
+    return str(val)
+
+
 def run_cmd(cmd: list[str], cwd: Path, timeout: int | None = None) -> tuple[int, str]:
     try:
         proc = subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True, timeout=timeout)
         out = (proc.stdout or "") + (proc.stderr or "")
         return proc.returncode, out
     except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") + (exc.stderr or "")
+        # 超时时 text=True 也可能拿到 bytes（子进程被杀时没解码），统一转成文本
+        out = _as_text(exc.stdout) + _as_text(exc.stderr)
         return 124, f"{out}\nCOMMAND_TIMEOUT: 命令超时（{timeout}s）: {' '.join(cmd)}"
 
 
@@ -396,6 +405,8 @@ def invoke_claude_code(root: Path, task: dict[str, Any], attempt: int, last_erro
         "能做的就做完，不要用这一行逃避可以解决的错误。"
     )
     parts.append(f"当前为第 {attempt} 次执行。")
+    if attempt > 1 or last_error:
+        parts.append("工作区里可能已有本工单上一次留下的改动：先看 `git status`、`git diff`，在它的基础上接着改，不要从头重写。")
     if last_error:
         parts.append(f"上一次门禁或执行错误摘要:\n{last_error[-1500:]}")
 
@@ -532,6 +543,17 @@ def main(argv: list[str] | None = None) -> int:
 
         allow_paths = " ".join(next_task.get("allowed_paths", []))
         preexisting_dirty = snapshot_dirty_files(root)
+        resumed_note = ""
+        if tid in recovered:
+            # 上次执行中断（超时、进程退出）留下的半成品：白名单内的改动算本工单的，接着做；熔断时一并回滚
+            own = {f for f in preexisting_dirty if _path_in_allow_list(f, next_task.get("allowed_paths", []))}
+            if own:
+                preexisting_dirty -= own
+                resumed_note = (
+                    f"RESUMED: 本工单上次执行中断，白名单内留有 {len(own)} 个文件的半成品改动"
+                    f"（{', '.join(sorted(own)[:10])}）。先看 git diff，接着做完并修到门禁通过。"
+                )
+                print(f"RESUME: {tid} 接着上次中断留下的 {len(own)} 个文件做")
         pre_list_path = root / ".ai-factory/runtime/preexisting.list"
         atomic_write(pre_list_path, "\n".join(sorted(preexisting_dirty)) + ("\n" if preexisting_dirty else ""))
 
@@ -539,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
         save_backlog(backlog_path, meta, tasks)
         update_task_state(state_path, batch_id, tasks, tid, f"执行工单 {tid}: {next_task.get('title', '')}")
 
-        last_error = ""
+        last_error = resumed_note
         task_succeeded = False
 
         # 初次执行（attempt=1） + 最多 2 次修复（attempt=2,3）
