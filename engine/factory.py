@@ -389,6 +389,12 @@ def invoke_claude_code(root: Path, task: dict[str, Any], attempt: int, last_erro
         "门禁失败按输出末尾的错误摘要修改；退出码 10 是环境问题或需要全量构建，不改代码，直接结束并写明原因。"
         "互不依赖的读取和检查放在同一轮里一起调用。"
     )
+    parts.append(
+        "本工单在白名单和明确不做的范围内确实完成不了（例如必须改白名单外的文件、需要全量构建、契约或规格互相矛盾、"
+        "依赖里缺必需的构件），就别改文件、别反复尝试：写清卡在哪和建议的解法，最后单独一行写 "
+        f"`{STOP_MARKER} <一句话原因>` 后结束。引擎看到这一行会直接把工单置为阻塞交给人处理，不再重试。"
+        "能做的就做完，不要用这一行逃避可以解决的错误。"
+    )
     parts.append(f"当前为第 {attempt} 次执行。")
     if last_error:
         parts.append(f"上一次门禁或执行错误摘要:\n{last_error[-1500:]}")
@@ -419,6 +425,22 @@ def run_gate_once(root: Path, gate_script: Path, allow_paths: str) -> tuple[int,
         if rc_state == 0 and state.strip() and state.strip() == recorded:
             return 0, "[GATE_PASS] 执行者已对当前改动跑过 quick 门禁并通过，沿用结果"
     return run_cmd(["bash", str(gate_script), "quick", allow_paths], root)
+
+
+STOP_MARKER = "AIF_STOP:"
+_STOP_RE = re.compile(r"^\W*AIF_STOP[:：]\s*(.+?)\W*$", re.MULTILINE)
+# claude CLI 每次启动都会把设置里的权限规则提示打到输出里，与工单无关，喂回模型和写进诊断前去掉
+_NOISE_RE = re.compile(r"^Permission (deny|allow|ask) rule \(.*$\n?", re.MULTILINE)
+
+
+def clean_exec_output(text: str) -> str:
+    return _NOISE_RE.sub("", text)
+
+
+def stop_reason(exec_output: str) -> str | None:
+    """执行者按约定声明做不了时返回原因（取最后一处），否则返回 None。"""
+    found = _STOP_RE.findall(exec_output)
+    return found[-1].strip() if found else None
 
 
 def extract_fingerprint(log_text: str) -> str:
@@ -523,6 +545,7 @@ def main(argv: list[str] | None = None) -> int:
         # 初次执行（attempt=1） + 最多 2 次修复（attempt=2,3）
         for attempt in range(1, 4):
             rc_exec, out_exec = invoke_claude_code(root, next_task, attempt, last_error)
+            out_exec = clean_exec_output(out_exec)
             exec_log = root / f".ai-factory/runtime/logs/task-{tid}-attempt{attempt}.log"
             exec_log.parent.mkdir(parents=True, exist_ok=True)
             exec_log.write_text(f"[EXIT] {rc_exec}\n{out_exec}", encoding="utf-8")
@@ -533,11 +556,33 @@ def main(argv: list[str] | None = None) -> int:
                 print(out_exec)
                 return 1
 
+            reason = stop_reason(out_exec)
+            if reason:
+                reverted = rollback_task_changes(root, preexisting_dirty)
+                next_task["status"] = "blocked"
+                next_task["error_fingerprint"] = "stop-" + hashlib.md5(reason.encode("utf-8")).hexdigest()[:8]
+                cascade_blocked(tasks)
+                save_backlog(backlog_path, meta, tasks)
+                err_doc = (
+                    "# .ai-factory/state/ERRORS_ACTIVE.md\n"
+                    f"- **阻塞工单**：{tid}\n"
+                    "- **原因类型**：执行者声明本工单在白名单和约束内做不了，未重试\n"
+                    f"- **执行者给的原因**：{reason}\n"
+                    f"- **尝试次数**：{attempt}\n"
+                    f"- **已回滚工单文件**：{reverted or '无'}\n"
+                    f"- **执行输出**：{exec_log.relative_to(root)}\n"
+                    f"- **执行者的说明（末尾）**：\n```\n{out_exec[-1500:]}\n```\n"
+                )
+                atomic_write(errors_path, err_doc)
+                update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 执行者声明做不了：{reason}")
+                print(f"TASK_STOPPED: {tid} {reason}")
+                break
+
             changed_now = snapshot_dirty_files(root) - preexisting_dirty
             if not changed_now:
                 rc_gate, out_gate = 1, (
                     "NO_CHANGES: 执行者结束时没有改动任何文件，未跑门禁。"
-                    "如果是查不到依赖里的类或接口，用 javap、unzip -l 查依赖包；仍做不了就在输出里写明卡在哪。"
+                    "如果是查不到依赖里的类或接口，用 javap、unzip -l 查依赖包；仍做不了就写明卡在哪，最后单独一行写 AIF_STOP: 原因。"
                     f"（执行输出见 {exec_log.relative_to(root)}）"
                 )
             else:
