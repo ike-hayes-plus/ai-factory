@@ -32,6 +32,10 @@ from pathlib import Path
 DEFAULT_TIMEOUT = 2400
 DEFAULT_LOCK_DIR = "~/.ai-factory/locks"
 
+# 工厂控制面：由 ai-factory 同步进来、以主分支为准的文件
+FRAMEWORK_PATHS = tuple(f".ai-factory/{d}/" for d in ("rules", "skills", "templates", "hooks", "scripts", "engine")) + (
+    ".ai-factory/contracts/CONTRACT.template.md",)
+
 STATUSES = ("planned", "built", "reviewed", "merged", "needs-user")
 
 
@@ -252,11 +256,27 @@ class Autopilot:
         if base_before.strip() == main_head.strip():
             return False
         self.rebased_from = base_before.strip()
-        rc, out = self.sh(["git", "rebase", self.main_branch])
-        if rc != 0:
-            self.sh(["git", "rebase", "--abort"], log=False)
-            self.needs_user(batch, f"变基到 {self.main_branch} 有冲突，已放弃变基", f"```\n{out[-2000:]}\n```")
-            raise Stop(f"{batch} 变基冲突")
+        rc, out = self.sh(["git", "rebase", self.main_branch], log=False)
+        resolved: set[str] = set()
+        # 工厂控制面（同步进来的 ai-factory 文件）以主分支为准：工作分支上同步过旧版本、主分支又同步了新版本时，
+        # 变基会在这些文件上冲突，取主分支的版本接着变基；别处有冲突照旧停下交用户
+        while rc != 0:
+            _, conflicted = self.sh(["git", "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U"], log=False)
+            files = [f for f in conflicted.splitlines() if f.strip()]
+            if not files or not all(f.startswith(FRAMEWORK_PATHS) for f in files):
+                self.sh(["git", "rebase", "--abort"], log=False)
+                self.needs_user(batch, f"变基到 {self.main_branch} 有冲突，已放弃变基", f"```\n{out[-2000:]}\n```")
+                raise Stop(f"{batch} 变基冲突")
+            if self.sh(["git", "checkout", "--ours", "--", *files])[0] != 0 or self.sh(["git", "add", "--", *files])[0] != 0:
+                self.sh(["git", "rebase", "--abort"], log=False)
+                raise Stop(f"{batch} 变基时取主分支的工厂文件失败")
+            resolved.update(files)
+            staged, _ = self.sh(["git", "diff", "--cached", "--quiet"], log=False)
+            # 取主分支版本后这个提交没剩改动（纯同步提交）就跳过它
+            step = ["rebase", "--skip"] if staged == 0 else ["-c", "core.editor=true", "rebase", "--continue"]
+            rc, out = self.sh(["git", *step], log=False)
+        if resolved:
+            self.log(f"{batch} 变基时 {len(resolved)} 个工厂文件冲突，按 {self.main_branch} 的版本处理")
         self.log(f"{batch} 已变基到 {self.main_branch} {main_head.strip()[:8]}")
         return True
 
