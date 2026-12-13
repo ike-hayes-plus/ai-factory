@@ -5,6 +5,7 @@
 
 用法（在终端里跑；在工作分支的工作间里，工厂在受保护分支上拒绝运行）：
     python3 .ai-factory/engine/autopilot.py [工作间目录，缺省当前目录]
+    python3 .ai-factory/engine/autopilot.py --status [工作间目录]   只读地看进度：在不在跑、队列、当前工单做了多久、要用户处理的事
 
 队列：<工作间>/.ai-factory/state/autopilot/QUEUE，一行一个批次编号，编号后可写一句说明，# 开头是注释。
 每批依次走四步，状态记在 .ai-factory/state/autopilot/status/<批次>：
@@ -589,6 +590,121 @@ REVIEW_PROMPT = """你是 ai-factory 队列模式的评审步骤，批次 {batch
 """
 
 
+# ---------- 只读看进度（--status） ----------
+STATUS_NAME = {"planned": "已规划", "built": "工单做完", "reviewed": "已评审", "merged": "已合入", "needs-user": "等你处理"}
+# 工单粒度约 10 分钟（rules/workflow.md 第 5 条），做到 1.5 倍还没完就提示
+TICKET_WARN_MINUTES = 15
+_LOG_RE = re.compile(r"^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (.*)$")
+
+
+def _git(wt: Path, *args: str) -> str:
+    p = subprocess.run(["git", "-C", str(wt), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def _running_here(wt: Path) -> tuple[bool, bool]:
+    """(队列模式在跑, 工厂在跑)：按进程命令行和当前目录判断。"""
+    p = subprocess.run(["pgrep", "-fl", "engine/autopilot.py|engine/factory.py"], stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, text=True)
+    ap_on = fac_on = False
+    for line in p.stdout.splitlines():
+        pid, _, cmdline = line.partition(" ")
+        if "--status" in cmdline:
+            continue
+        q = subprocess.run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+        cwd = next((l[1:] for l in q.stdout.splitlines() if l.startswith("n")), "")
+        if cwd != str(wt):
+            continue
+        ap_on = ap_on or "autopilot.py" in cmdline
+        fac_on = fac_on or "factory.py" in cmdline
+    return ap_on, fac_on
+
+
+def _minutes(since: _dt.datetime) -> int:
+    return int((_dt.datetime.now() - since).total_seconds() // 60)
+
+
+def print_status(wt: Path) -> int:
+    wt = wt.resolve()
+    ap = wt / ".ai-factory/state/autopilot"
+    branch = _git(wt, "branch", "--show-current")
+    dirty = len(_git(wt, "status", "--porcelain").splitlines())
+    ap_on, fac_on = _running_here(wt)
+    print(f"## {wt.name}（分支 {branch}，未提交改动 {dirty} 个）")
+    print(f"- 队列模式：{'在跑' if ap_on else '没在跑'}；工厂：{'在跑' if fac_on else '没在跑'}")
+
+    queue = []
+    if (ap / "QUEUE").is_file():
+        for line in (ap / "QUEUE").read_text(encoding="utf-8").splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                b = line.split()[0]
+                st = (ap / "status" / b).read_text().strip() if (ap / "status" / b).is_file() else ""
+                queue.append((b, st))
+    if queue:
+        merged = sum(1 for _, st in queue if st == "merged")
+        active = [f"{b}（{STATUS_NAME.get(st, st)}）" for b, st in queue if st and st not in ("merged", "needs-user")]
+        nxt = next((b for b, st in queue if not st), "无")
+        print(f"- 队列：共 {len(queue)} 批，已合入 {merged} 批；进行中 {'、'.join(active) or '无'}；下一批 {nxt}")
+    else:
+        print("- 队列：没有（这个工作间不走队列模式）")
+
+    log_lines = []
+    if (ap / "LOG.md").is_file():
+        for line in (ap / "LOG.md").read_text(encoding="utf-8").splitlines():
+            m = _LOG_RE.match(line)
+            if m:
+                log_lines.append((_dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"), m.group(2)))
+
+    backlog = wt / ".ai-factory/state/BACKLOG.yaml"
+    tasks: list[dict] = []
+    meta: dict = {}
+    if backlog.is_file():
+        sys.path.insert(0, str(wt / ".ai-factory/scripts"))
+        spec = importlib.util.spec_from_file_location("aif_engine_status", wt / ".ai-factory/engine/factory.py")
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        meta, tasks = mod.load_backlog(backlog)
+    if tasks:
+        cnt: dict[str, int] = {}
+        for t in tasks:
+            cnt[t.get("status", "?")] = cnt.get(t.get("status", "?"), 0) + 1
+        blocked = [t["id"] for t in tasks if t.get("status") == "blocked"]
+        print(f"- 当前批次 {meta.get('batch_id', '')}：工单 {len(tasks)} 张，完成 {cnt.get('done', 0)}，待做 {cnt.get('pending', 0)}"
+              + (f"，阻塞 {'、'.join(blocked)}" if blocked else ""))
+        exec_limit = int(os.environ.get("CLAUDE_TIMEOUT_SECONDS", "1200")) // 60
+        for t in (t for t in tasks if t.get("status") == "running"):
+            tid = t["id"]
+            mine = [(ts, msg) for ts, msg in log_lines if f" {tid} " in f" {msg} "]
+            starts = [ts for ts, msg in mine if f"{tid} 开始执行" in msg]
+            if not (fac_on and starts and mine):
+                print(f"- 正在做：{tid} {t.get('title', '')}" + ("" if fac_on else "（工厂没在跑，下次启动接着做）"))
+                continue
+            total = _minutes(starts[-1])
+            phase_at, phase_msg = mine[-1]
+            phase = phase_msg.split(tid, 1)[1].lstrip("：: ")
+            phase = "跑 quick 门禁" if "门禁" in phase else (phase.split("：")[0] if "修复" in phase else "执行中")
+            print(f"- 正在做：{tid} {t.get('title', '')}")
+            print(f"  已做 {total} 分钟；当前{phase}，{_minutes(phase_at)} 分钟")
+            warns = []
+            if total >= TICKET_WARN_MINUTES:
+                warns.append(f"超过 {TICKET_WARN_MINUTES} 分钟（工单粒度约 10 分钟）")
+            if phase != "跑 quick 门禁" and _minutes(phase_at) >= exec_limit:
+                warns.append(f"这一次执行已到 {exec_limit} 分钟时限，引擎会按超时处理")
+            if phase == "跑 quick 门禁" and _minutes(phase_at) >= 10:
+                warns.append("门禁跑了 10 分钟以上，可能在排队等构建锁或构建变慢")
+            if warns:
+                print(f"  **注意：{'；'.join(warns)}**")
+    if log_lines:
+        ts, msg = log_lines[-1]
+        print(f"- 最近一条（{_minutes(ts)} 分钟前）：{ts:%H:%M:%S} {msg}")
+    waiting = [b for b, st in queue if st == "needs-user"]
+    if waiting:
+        print(f"- **要你处理：{'、'.join(waiting)}**，详情见 {ap / 'NEEDS_USER.md'}")
+    return 0
+
+
 def ensure_claude_on_path() -> bool:
     """终端的 PATH 里不一定有 claude（例如从应用的终端面板启动）；找到后放进 PATH，工厂引擎也靠它。"""
     import shutil
@@ -602,6 +718,8 @@ def ensure_claude_on_path() -> bool:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--status":
+        return print_status(Path(sys.argv[2] if len(sys.argv) > 2 else "."))
     if len(sys.argv) > 2 or (len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help")):
         print(__doc__)
         return 1
