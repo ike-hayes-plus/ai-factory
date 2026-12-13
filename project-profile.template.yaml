@@ -56,3 +56,22 @@ commands:
 rules:
   - "仅在工单 allowed_paths 范围内创建和修改文件，严格遵守 out_of_scope"
   - "严禁删除或弱化已有测试断言以凑合过门禁"
+
+# 队列模式（自动驾驶，engine/autopilot.py）：按 .ai-factory/state/autopilot/QUEUE 一批接一批地规划、做工单、评审、合入。
+# 不用队列模式的项目可以不写这一节。说明和命令里可用 {main_repo} {branch} {worktree} 占位。
+autopilot:
+  model: "" # 规划和评审用的模型，空则用 claude 命令的默认模型
+  claude_timeout_seconds: 2400 # 规划、评审每次调用的时限
+  lock_dir: "~/.ai-factory/locks" # 合入锁目录；同一仓库的几个工作间、在主目录上直接提交的工具共用
+  rules_files: [] # 规划、评审都要先读的项目规则，例如 "工作区 /path/CLAUDE.md 的开发方式一节"
+  plan_inputs: [] # 规划还要读的：计划文件、需求登记、文档索引
+  needs_user: [] # 哪些情况要停下问用户（规划、评审共用口径）
+  self_decide: "" # 哪些小事自己定、写进契约的自定事项
+  plan_tools: [] # 规划步骤额外放行的命令，例如文档检查脚本
+  review_focus: [] # 评审额外要看的重点
+  docs_dirs: ["docs"] # 合入前判断片区用：这些顶层目录算文档
+  docs_check_command: "" # 变基后只和主分支撞到文档时跑的检查；空则跑 quick 门禁
+  after_merge: [] # 合入主目录后执行的命令（失败只通知，不挡流水线），例如重装本机快照
+  merge_approval: # 改到关键目录时合入前停下等用户确认；不需要就删掉这一项
+    paths_file: "" # 主目录下列关键目录前缀的文件，一行一个，# 开头是注释
+    register_hint: "" # 停下时提示用户的登记命令
