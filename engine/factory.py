@@ -523,6 +523,9 @@ def main(argv: list[str] | None = None) -> int:
         # 初次执行（attempt=1） + 最多 2 次修复（attempt=2,3）
         for attempt in range(1, 4):
             rc_exec, out_exec = invoke_claude_code(root, next_task, attempt, last_error)
+            exec_log = root / f".ai-factory/runtime/logs/task-{tid}-attempt{attempt}.log"
+            exec_log.parent.mkdir(parents=True, exist_ok=True)
+            exec_log.write_text(f"[EXIT] {rc_exec}\n{out_exec}", encoding="utf-8")
             if rc_exec == 127:
                 next_task["status"] = "pending"
                 save_backlog(backlog_path, meta, tasks)
@@ -530,7 +533,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(out_exec)
                 return 1
 
-            rc_gate, out_gate = run_gate_once(root, gate_script, allow_paths)
+            changed_now = snapshot_dirty_files(root) - preexisting_dirty
+            if not changed_now:
+                rc_gate, out_gate = 1, (
+                    "NO_CHANGES: 执行者结束时没有改动任何文件，未跑门禁。"
+                    "如果是查不到依赖里的类或接口，用 javap、unzip -l 查依赖包；仍做不了就在输出里写明卡在哪。"
+                    f"（执行输出见 {exec_log.relative_to(root)}）"
+                )
+            else:
+                rc_gate, out_gate = run_gate_once(root, gate_script, allow_paths)
             combined = out_exec + "\n" + out_gate
 
             # 退出码 10 为环境故障（缺依赖/缺工具/缺配置），严禁修改业务代码重修
@@ -569,6 +580,12 @@ def main(argv: list[str] | None = None) -> int:
                         save_backlog(backlog_path, meta, tasks)
                         cascade_blocked(tasks)
                         save_backlog(backlog_path, meta, tasks)
+                        atomic_write(errors_path, (
+                            "# .ai-factory/state/ERRORS_ACTIVE.md\n"
+                            f"- **提交失败工单**：{tid}\n"
+                            f"- **原因**：{commit_msg}\n"
+                            f"- **执行输出**：{exec_log.relative_to(root)}\n"
+                        ))
                         update_task_state(state_path, batch_id, tasks, "无", f"工单 {tid} 提交失败: {commit_msg}")
                         print(f"COMMIT_FAILED: {commit_msg}")
                         return 1
@@ -605,6 +622,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"- **错误指纹**：{fp}\n"
                     f"- **尝试次数**：{attempt}（同根因连续修复 {next_task['retry_count']} 次，已熔断）\n"
                     f"- **已安全回滚本工单变更**：{reverted or '无'}\n"
+                    f"- **执行输出**：.ai-factory/runtime/logs/task-{tid}-attempt*.log\n"
                     f"- **诊断摘要**：\n```\n{combined[-1500:]}\n```\n"
                 )
                 atomic_write(errors_path, err_doc)
