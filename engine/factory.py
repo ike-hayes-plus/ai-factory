@@ -387,7 +387,16 @@ def invoke_claude_code(root: Path, task: dict[str, Any], attempt: int, last_erro
         parts.append(f"上一次门禁或执行错误摘要:\n{last_error[-1500:]}")
 
     timeout_sec = int(os.environ.get("CLAUDE_TIMEOUT_SECONDS", "1200"))
-    return run_cmd(["claude", "-p", "--dangerously-skip-permissions", "\n".join(parts)], root, timeout=timeout_sec)
+    cmd = ["claude", "-p", "\n".join(parts), "--permission-mode", "acceptEdits"]
+    claude_cfg = load_profile(root).get("claude")
+    claude_cfg = claude_cfg if isinstance(claude_cfg, dict) else {}
+    allowed_tools = _ensure_str_list(claude_cfg.get("allowed_tools"))
+    if allowed_tools:
+        cmd += ["--allowedTools", ",".join(allowed_tools)]
+    model = str(claude_cfg.get("model") or "").strip()
+    if model:
+        cmd += ["--model", model]
+    return run_cmd(cmd, root, timeout=timeout_sec)
 
 
 def extract_fingerprint(log_text: str) -> str:
@@ -430,6 +439,15 @@ def main(argv: list[str] | None = None) -> int:
     state_path = root / ".ai-factory/state/TASK_STATE.md"
     errors_path = root / ".ai-factory/state/ERRORS_ACTIVE.md"
     gate_script = root / ".ai-factory/scripts/gate.sh"
+
+    # 受保护分支上不跑：工单门禁通过就自动提交，不能直接落到 main 这类分支上
+    rc_branch, branch_out = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], root)
+    if rc_branch == 0:
+        branch = branch_out.strip()
+        protected = get_git_config(root).get("protected_branches", [])
+        if branch == "HEAD" or _matches_any_pattern(branch, protected):
+            print(f"REFUSED: 当前分支 [{branch}] 受保护或处于游离状态，工厂会自动提交，请切到工作分支后再跑。")
+            return 1
 
     meta, tasks = load_backlog(backlog_path)
     batch_id = str(meta.get("batch_id") or "BATCH-DEFAULT")

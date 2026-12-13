@@ -53,7 +53,7 @@ if command -v claude >/dev/null 2>&1; then
   if [[ ${#EXISTING_RULES[@]} -gt 0 ]]; then
     RULE_HINT="现有规则文件: ${EXISTING_RULES[*]}。"
   fi
-  claude -p --dangerously-skip-permissions "请只读扫描当前仓库（${RULE_HINT}以及 pom.xml、build.gradle、package.json、目录结构、已有测试命令等），完成两件事且禁止反问：
+  claude --permission-mode acceptEdits --allowedTools "Read,Grep,Glob,Write,Edit,Bash(ls:*),Bash(find:*)" -p "请只读扫描当前仓库（${RULE_HINT}以及 pom.xml、build.gradle、package.json、目录结构、已有测试命令等），完成两件事且禁止反问：
 1) 生成或更新 .ai-factory/PROJECT_BASELINE.md（记录目录树、技术栈、核心模块、已有接口/表结构、禁止随意改动的区域、构建与测试方式）；
 2) 严格按照 $FACTORY_DIR/project-profile.template.yaml 的 YAML 字段结构写入 .ai-factory/project-profile.yaml（必须保留 project.name/project.mode/repo_layout、tech_stack、runtime、paths、database.testing、git、commands、rules；其中 project.name 设为 \"$PROJECT_NAME\"，project.mode 设为 \"existing\"；真实探测或从构建文件读取到的版本和命令才填入，未知的版本保持 value: null 且 source: \"pending_detection\"，禁止猜测）。"
   if [[ -f "$OUT_FILE" ]] && command -v python3 >/dev/null 2>&1 && [[ -f "$HELPER_PY" ]]; then

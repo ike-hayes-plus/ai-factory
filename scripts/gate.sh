@@ -5,6 +5,10 @@ set -euo pipefail
 LEVEL="${1:-quick}"
 ALLOW_PATHS="${2:-}"
 
+# 门禁级别和白名单传给 verify_commands，项目脚本据此决定跑多大范围
+export AIF_GATE_LEVEL="$LEVEL"
+export AIF_ALLOW_PATHS="$ALLOW_PATHS"
+
 mkdir -p .ai-factory/runtime/logs
 LOG_FILE=".ai-factory/runtime/logs/gate-${LEVEL}.log"
 : > "$LOG_FILE"
