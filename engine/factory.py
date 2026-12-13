@@ -382,6 +382,13 @@ def invoke_claude_code(root: Path, task: dict[str, Any], attempt: int, last_erro
     if task.get("out_of_scope"):
         parts.append(f"明确不做（Out of Scope）: {json.dumps(task['out_of_scope'], ensure_ascii=False)}。")
     parts.append(f"仅允许修改路径白名单: {task.get('allowed_paths', [])}。直接创建或修改文件完成交付，禁止反问或等待确认。")
+    allow_arg = " ".join(task.get("allowed_paths", []))
+    parts.append(
+        "交付前先自己跑门禁并在本次会话里修到通过："
+        f"`bash .ai-factory/scripts/gate.sh quick \"{allow_arg}\"`。"
+        "门禁失败按输出末尾的错误摘要修改；退出码 10 是环境问题或需要全量构建，不改代码，直接结束并写明原因。"
+        "互不依赖的读取和检查放在同一轮里一起调用。"
+    )
     parts.append(f"当前为第 {attempt} 次执行。")
     if last_error:
         parts.append(f"上一次门禁或执行错误摘要:\n{last_error[-1500:]}")
@@ -392,11 +399,26 @@ def invoke_claude_code(root: Path, task: dict[str, Any], attempt: int, last_erro
     claude_cfg = claude_cfg if isinstance(claude_cfg, dict) else {}
     allowed_tools = _ensure_str_list(claude_cfg.get("allowed_tools"))
     if allowed_tools:
+        # 自跑门禁是提示词要求的步骤，白名单里总是放行它
+        gate_tool = "Bash(bash .ai-factory/scripts/gate.sh:*)"
+        if gate_tool not in allowed_tools:
+            allowed_tools.append(gate_tool)
         cmd += ["--allowedTools", ",".join(allowed_tools)]
     model = str(claude_cfg.get("model") or "").strip()
     if model:
         cmd += ["--model", model]
     return run_cmd(cmd, root, timeout=timeout_sec)
+
+
+def run_gate_once(root: Path, gate_script: Path, allow_paths: str) -> tuple[int, str]:
+    """跑 quick 门禁；执行者在会话里已对同一份代码跑过并通过的，直接认可，不重复构建。"""
+    pass_file = root / ".ai-factory/runtime/gate-quick.pass"
+    if pass_file.is_file():
+        rc_state, state = run_cmd(["bash", str(gate_script), "state", allow_paths], root)
+        recorded = pass_file.read_text(encoding="utf-8").strip()
+        if rc_state == 0 and state.strip() and state.strip() == recorded:
+            return 0, "[GATE_PASS] 执行者已对当前改动跑过 quick 门禁并通过，沿用结果"
+    return run_cmd(["bash", str(gate_script), "quick", allow_paths], root)
 
 
 def extract_fingerprint(log_text: str) -> str:
@@ -508,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(out_exec)
                 return 1
 
-            rc_gate, out_gate = run_cmd(["bash", str(gate_script), "quick", allow_paths], root)
+            rc_gate, out_gate = run_gate_once(root, gate_script, allow_paths)
             combined = out_exec + "\n" + out_gate
 
             # 退出码 10 为环境故障（缺依赖/缺工具/缺配置），严禁修改业务代码重修
