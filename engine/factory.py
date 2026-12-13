@@ -399,10 +399,8 @@ def invoke_claude_code(root: Path, task: dict[str, Any], attempt: int, last_erro
         "互不依赖的读取和检查放在同一轮里一起调用。"
     )
     parts.append(
-        "本工单在白名单和明确不做的范围内确实完成不了（例如必须改白名单外的文件、需要全量构建、契约或规格互相矛盾、"
-        "依赖里缺必需的构件），就别改文件、别反复尝试：写清卡在哪和建议的解法，最后单独一行写 "
-        f"`{STOP_MARKER} <一句话原因>` 后结束。引擎看到这一行会直接把工单置为阻塞交给人处理，不再重试。"
-        "能做的就做完，不要用这一行逃避可以解决的错误。"
+        "本工单在白名单和约束内确实做不了的（情形见 .ai-factory/rules/workflow.md 第 3 条），别改文件、别反复尝试："
+        f"写清卡在哪和建议的解法，最后单独一行写 `{STOP_MARKER} <一句话原因>` 后结束。能做的就做完，不要用它逃避可以解决的错误。"
     )
     parts.append(f"当前为第 {attempt} 次执行。")
     if attempt > 1 or last_error:

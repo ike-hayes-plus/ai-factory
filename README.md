@@ -9,8 +9,7 @@
 
 ## 2. 核心控制机制
 - 门禁与护栏：PreToolUse / PostToolUse Hooks + env-check.sh / env-reset.sh / diff-guard.sh / gate.sh
-- 熔断机制：初次失败 + 同根因连续修复 2 次仍失败则置 blocked、写 ERRORS_ACTIVE.md 并跳过下游依赖
-- 执行者声明做不了（输出里单独一行 `AIF_STOP: 原因`）：直接置 blocked、不重试，原因写进 ERRORS_ACTIVE.md
+- 熔断与阻塞：同根因修不过、执行者声明做不了、超时与中断续做，见 `rules/workflow.md` 第 3 条；工单粒度见第 5 条
 - Git 策略：单工单门禁绿后仅提交本工单变更（不误提交用户原有未暂存改动）；受保护分支禁止自动推送
 - 换会话续接：状态持久化在 .ai-factory/state/TASK_STATE.md 与 BACKLOG.yaml，随时可接续
 
