@@ -286,6 +286,56 @@ def rollback_task_changes(root: Path, preexisting_dirty: set[str]) -> list[str]:
     return reverted
 
 
+# 用户要求暂停的标记：引擎做完当前工单就停，剩下的下次启动接着做
+PAUSE_FILE = ".ai-factory/state/PAUSE"
+
+
+def stopped_patch_path(root: Path, tid: str) -> Path:
+    return root / ".ai-factory/runtime/stopped" / f"{tid}.patch"
+
+
+def save_task_patch(root: Path, preexisting_dirty: set[str], tid: str) -> list[str]:
+    """执行者声明做不了时，回滚前把本工单的半成品存成补丁；用户处理完重跑时恢复，不从头重写。返回存进去的文件。"""
+    rc, out = run_cmd(["git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall"], root)
+    if rc != 0:
+        return []
+    paths, untracked = [], []
+    for status_code, path_part in _parse_porcelain_entries(out):
+        if path_part in preexisting_dirty or path_part.startswith((".ai-factory/runtime/", ".ai-factory/state/")):
+            continue
+        paths.append(path_part)
+        if status_code == "??":
+            untracked.append(path_part)
+    if not paths:
+        return []
+    if untracked:
+        run_cmd(["git", "add", "-N", "--", *untracked], root)
+    rc, diff = run_cmd(["git", "diff", "--binary", "HEAD", "--", *paths], root)
+    if untracked:
+        run_cmd(["git", "reset", "-q", "--", *untracked], root)
+    if rc != 0 or not diff.strip():
+        return []
+    patch = stopped_patch_path(root, tid)
+    patch.parent.mkdir(parents=True, exist_ok=True)
+    patch.write_text(diff if diff.endswith("\n") else diff + "\n", encoding="utf-8")
+    return paths
+
+
+def restore_task_patch(root: Path, tid: str) -> list[str]:
+    """把上次停下时存的半成品打回工作区；打不上就留着补丁改名备查，工单从头做。返回恢复的文件。"""
+    patch = stopped_patch_path(root, tid)
+    if not patch.is_file():
+        return []
+    rc, files = run_cmd(["git", "apply", "--numstat", str(patch)], root)
+    rc_apply, out = run_cmd(["git", "apply", "--binary", str(patch)], root)
+    if rc_apply != 0:
+        patch.rename(patch.with_suffix(".rejected"))
+        print(f"WARN: {tid} 上次停下时的半成品打不回去（{out.strip()[:200]}），从头做；补丁留在 {patch.with_suffix('.rejected').relative_to(root)}")
+        return []
+    patch.unlink()
+    return [line.split("\t", 2)[-1] for line in files.splitlines() if line.count("\t") >= 2]
+
+
 def get_git_config(root: Path) -> dict[str, Any]:
     profile = load_profile(root)
     git_cfg = profile.get("git") if isinstance(profile.get("git"), dict) else {}
@@ -520,6 +570,10 @@ def main(argv: list[str] | None = None) -> int:
     save_backlog(backlog_path, meta, tasks)
 
     while True:
+        if (root / PAUSE_FILE).exists():
+            update_task_state(state_path, batch_id, tasks, "无", "按要求暂停，剩下的工单下次启动接着做")
+            print("PAUSED: 按要求暂停，剩下的工单下次启动接着做")
+            return 0
         next_task = _pick_next_task(tasks)
         if not next_task:
             break
@@ -542,8 +596,16 @@ def main(argv: list[str] | None = None) -> int:
             continue
 
         allow_paths = " ".join(next_task.get("allowed_paths", []))
+        restored = restore_task_patch(root, tid)
         preexisting_dirty = snapshot_dirty_files(root)
         resumed_note = ""
+        if restored:
+            preexisting_dirty -= set(restored)
+            resumed_note = (
+                f"RESUMED: 本工单上次执行者声明做不了而停下，当时的半成品已恢复（{', '.join(sorted(restored)[:10])}）。"
+                "停下的原因已由用户处理（白名单、验收可能改过，以本工单当前内容为准）。先看 git diff，接着做完并修到门禁通过，不从头重写。"
+            )
+            print(f"RESUME: {tid} 恢复上次停下时的 {len(restored)} 个文件接着做")
         if tid in recovered:
             # 上次执行中断（超时、进程退出）留下的半成品：白名单内的改动算本工单的，接着做；熔断时一并回滚
             own = {f for f in preexisting_dirty if _path_in_allow_list(f, next_task.get("allowed_paths", []))}
@@ -581,6 +643,7 @@ def main(argv: list[str] | None = None) -> int:
 
             reason = stop_reason(out_exec)
             if reason:
+                saved = save_task_patch(root, preexisting_dirty, tid)
                 reverted = rollback_task_changes(root, preexisting_dirty)
                 next_task["status"] = "blocked"
                 next_task["error_fingerprint"] = "stop-" + hashlib.md5(reason.encode("utf-8")).hexdigest()[:8]
@@ -593,7 +656,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"- **执行者给的原因**：{reason}\n"
                     f"- **尝试次数**：{attempt}\n"
                     f"- **已回滚工单文件**：{reverted or '无'}\n"
-                    f"- **执行输出**：{exec_log.relative_to(root)}\n"
+                    + (f"- **半成品已存**：{stopped_patch_path(root, tid).relative_to(root)}，工单改回 pending 重跑时自动恢复\n" if saved else "")
+                    + f"- **执行输出**：{exec_log.relative_to(root)}\n"
                     f"- **执行者的说明（末尾）**：\n```\n{out_exec[-1500:]}\n```\n"
                 )
                 atomic_write(errors_path, err_doc)
@@ -708,6 +772,9 @@ def main(argv: list[str] | None = None) -> int:
     all_done = len(tasks) > 0 and all(t.get("status") == "done" for t in tasks)
     has_blocked = any(t.get("status") == "blocked" for t in tasks)
 
+    if all_done and (root / PAUSE_FILE).exists():
+        print("PAUSED: 工单全部完成，按要求暂停，整批 full 门禁下次启动再跑")
+        return 0
     if all_done:
         print(f"PROGRESS: 工单全部完成，跑整批 full 门禁")
         rc_full, out_full = run_cmd(["bash", str(gate_script), "full", ""], root)

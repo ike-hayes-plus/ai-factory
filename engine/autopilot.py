@@ -13,6 +13,7 @@
   built     工厂：逐张做工单，整批收尾跑 full 门禁；工厂中途退出且没有阻塞的工单时自动重启一次
   reviewed  评审：审一轮，只修阻断项，改了代码再过 full 门禁
   merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令
+暂停：touch .ai-factory/state/PAUSE，工厂做完当前工单、队列模式走完当前一步就停（不要直接杀进程）；删掉它再启动，接着往下跑。
 要用户定的事：批次置 needs-user，详情写进 needs/<批次>.md，汇总在 NEEDS_USER.md。规划阶段卡住的批次跳过、接着跑别的批次；
 工厂、评审、合入阶段卡住就整条停下。用户处理完删掉该批的状态文件再启动。进度写在 LOG.md 和 STATUS.md；需要用户时发系统通知。
 
@@ -41,6 +42,10 @@ STATUSES = ("planned", "built", "reviewed", "merged", "needs-user")
 
 class Stop(Exception):
     """整条流水线停下，等用户处理。"""
+
+
+class Paused(Exception):
+    """用户要求暂停，走完当前一步停下，不算出问题。"""
 
 
 class Autopilot:
@@ -109,9 +114,9 @@ class Autopilot:
         return rc, out
 
     # 工厂输出里要实时报给用户的行：每张工单开始、修复、跑门禁、完成、阻塞，整批 full 门禁
-    FACTORY_PROGRESS = ("PROGRESS:", "TASK_", "RESUME:", "ENV_BLOCKED:", "FULL_GATE_FAILED", "WARN:", "REFUSED:", "COMMIT_FAILED:")
+    FACTORY_PROGRESS = ("PAUSED:", "PROGRESS:", "TASK_", "RESUME:", "ENV_BLOCKED:", "FULL_GATE_FAILED", "WARN:", "REFUSED:", "COMMIT_FAILED:")
 
-    FACTORY_WORDS = {"PROGRESS:": "", "TASK_DONE:": "完成 ", "TASK_STOPPED:": "执行者声明做不了，阻塞 ",
+    FACTORY_WORDS = {"PAUSED:": "", "PROGRESS:": "", "TASK_DONE:": "完成 ", "TASK_STOPPED:": "执行者声明做不了，阻塞 ",
                      "TASK_BLOCKED:": "修不过，阻塞 ", "RESUME:": "续做 ", "ENV_BLOCKED:": "环境问题，暂停 ",
                      "FULL_GATE_FAILED:": "整批 full 门禁没过", "COMMIT_FAILED:": "提交失败 ", "WARN:": "", "REFUSED:": "拒绝运行："}
 
@@ -353,6 +358,8 @@ class Autopilot:
             # 阻塞、环境问题（工单留在 pending）照常找人。
             if not any(t.get("status") == "running" for t in tasks):
                 break
+        if "PAUSED:" in out and not blocked:
+            raise Paused(f"{batch} 工厂做完当前工单")
         errors = (self.wt / ".ai-factory/state/ERRORS_ACTIVE.md")
         err_text = errors.read_text(encoding="utf-8") if errors.is_file() else ""
         if blocked or pending:
@@ -518,22 +525,31 @@ class Autopilot:
                     st = self.status(batch)
                     if st in ("merged", "needs-user"):
                         continue
+                    self.check_pause()
                     if st == "":
                         r = self.step_plan(batch, note)
                         if r != "READY":
                             continue
                         st = "planned"
+                        self.check_pause()
                     if st == "planned":
                         self.step_build(batch)
                         st = "built"
+                        self.check_pause()
                     if st == "built":
                         self.step_review(batch)
                         st = "reviewed"
+                        self.check_pause()
                     if st == "reviewed":
                         self.step_merge(batch)
                         progressed = True
                 if not progressed:
                     break
+        except Paused as e:
+            self.log(f"按要求暂停（{e}）；删掉 .ai-factory/state/PAUSE 再启动就接着跑")
+            self.write_status()
+            self.notify("自动驾驶已暂停", str(e))
+            return 0
         except Stop as e:
             self.log(f"停下：{e}")
             self.write_status()
@@ -545,6 +561,13 @@ class Autopilot:
         self.log(msg)
         self.notify("自动驾驶跑完一轮", msg)
         return 0
+
+    def paused(self) -> bool:
+        return (self.wt / ".ai-factory/state/PAUSE").exists()
+
+    def check_pause(self) -> None:
+        if self.paused():
+            raise Paused("在两步之间")
 
     def write_status(self) -> None:
         lines = [f"# 自动驾驶状态（{_dt.datetime.now():%Y-%m-%d %H:%M}）", "", f"工作间 `{self.wt}`，分支 `{self.branch}`。", "",
@@ -652,7 +675,9 @@ def print_status(wt: Path) -> int:
     dirty = len(_git(wt, "status", "--porcelain").splitlines())
     ap_on, fac_on = _running_here(wt)
     print(f"## {wt.name}（分支 {branch}，未提交改动 {dirty} 个）")
-    print(f"- 队列模式：{'在跑' if ap_on else '没在跑'}；工厂：{'在跑' if fac_on else '没在跑'}")
+    paused = (wt / ".ai-factory/state/PAUSE").exists()
+    print(f"- 队列模式：{'在跑' if ap_on else '没在跑'}；工厂：{'在跑' if fac_on else '没在跑'}"
+          + ("；**已要求暂停**（走完当前一步就停；删掉 .ai-factory/state/PAUSE 再启动接着跑）" if paused else ""))
 
     queue = []
     if (ap / "QUEUE").is_file():
