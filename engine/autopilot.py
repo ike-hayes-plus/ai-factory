@@ -563,7 +563,7 @@ PLAN_PROMPT = """你是 ai-factory 队列模式的规划步骤，本次只处理
          acceptance: ["要读：<文件列表>；要改：<文件列表>", "<验收条目>", ..., "quick 门禁通过"]
          retry_count: 0
          error_fingerprint: null
-     粒度按 .ai-factory/rules/workflow.md 第 5 条；先拆契约测试骨架工单，实现工单 depends_on 它；acceptance 第一条写清要读、要改的文件，让执行者少翻代码；要同步的文档随功能放进对应工单。
+     粒度、白名单（含受影响的旧测试）、依赖按 .ai-factory/rules/workflow.md 第 5 条；先拆契约测试骨架工单，实现工单 depends_on 它；acceptance 第一条写清要读、要改的文件，让执行者少翻代码；要同步的文档随功能放进对应工单。
    - 只写这两类文件（契约和 BACKLOG.yaml），不改代码、不提交。
    - 最后一行输出 `AUTOPILOT_PLAN: READY`。
 """

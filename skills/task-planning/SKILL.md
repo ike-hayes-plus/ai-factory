@@ -12,4 +12,4 @@ description: 分析工单依赖、执行冲突与资源预检、判定串行或�
 3. **原子落盘**：更新 `.ai-factory/state/BACKLOG.yaml` 与 `.ai-factory/state/TASK_STATE.md` 时使用临时文件校验后替换，防止写中断损坏账本。
 
 ### 工单边界与 out_of_scope
-- 拆解工单时除 `depends_on`、`allowed_paths`、`acceptance` 外，必须明确 `out_of_scope`（本次不做的范围），减少实现阶段越界与过度设计。
+- 拆解工单时除 `depends_on`、`allowed_paths`、`acceptance` 外，必须明确 `out_of_scope`（本次不做的范围），减少实现阶段越界与过度设计。粒度、白名单要含受影响的旧测试、依赖要写全，按 `rules/workflow.md` 第 5 条。
