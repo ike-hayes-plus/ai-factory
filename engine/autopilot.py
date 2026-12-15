@@ -233,7 +233,7 @@ class Autopilot:
         (self.status_dir / batch).write_text(st + "\n", encoding="utf-8")
         self.log(f"{batch} → {st}")
 
-    def needs_user(self, batch: str, reason: str, detail: str = "", kind: str = "decision") -> None:
+    def needs_user(self, batch: str, reason: str, detail: str = "", kind: str = "decision", redo: str = "") -> None:
         """写下详情和带选项的问题，批次置 needs-user。kind=approval 是合入前确认，选项固定。"""
         f = self.needs_dir / f"{batch}.md"
         head = f"# {batch} 等用户处理\n\n- 时间：{_dt.datetime.now():%Y-%m-%d %H:%M}\n- 原因：{reason}\n"
@@ -252,7 +252,7 @@ class Autopilot:
         for q in qs.waiting(self.wt):
             if q["batch"] == batch:
                 qs.set_state(self.wt, q["id"], "closed", "同一批有了新问题")
-        qs.create(self.wt, batch, self.stage, kind, title or reason, asks, f"needs/{batch}.md")
+        qs.create(self.wt, batch, self.stage, kind, title or reason, asks, f"needs/{batch}.md", redo)
         self.asked = True
         self.set_status(batch, "needs-user")
         self.banner(f"{batch} 等你定", title or reason)
@@ -389,6 +389,10 @@ class Autopilot:
             return
         if q["kind"] == "approval":
             (self.ap / f"approved-{batch}").write_text(self.approval_digest(), encoding="utf-8")
+        if q.get("redo") and plain and all(a == "retry" for a in actions):
+            qs.set_state(self.wt, q["redo"], "open", "重新落实")     # 原来的决定还没写进文件，不能当作已处理接着跑
+            qs.set_state(self.wt, q["id"], "applied")
+            return
         if q["kind"] == "approval" or (plain and all(a == "retry" for a in actions)):
             if q["stage"] == "build":
                 self.unblock_tasks()
@@ -440,7 +444,7 @@ class Autopilot:
         qs.set_state(self.wt, q["id"], "applied" if stage else "closed", why)
         if not stage:
             factory.discard(self.wt, mine)
-            self.needs_user(batch, f"按你的决定（{qs.answer_text(q)[:80]}）改文件没成功：{(why or fail).strip()[:300]}")
+            self.needs_user(batch, f"按你的决定（{qs.answer_text(q)[:80]}）改文件没成功：{(why or fail).strip()[:300]}", redo=q["id"])
             return
         if mine:
             self.sh(["git", "add", "--", *sorted(mine)])

@@ -224,6 +224,20 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(rc, 124)
         self.assertEqual(subprocess.run(["pgrep", "-f", f"{BOX}/bin/claude"]).returncode, 1)
 
+    def test_retry_keeps_decision(self):
+        """用户的决定没落实成，选重试后重新落实它，不丢掉直接往下跑。"""
+        _, wt = self.project("B")
+        ap = autopilot.Autopilot(wt)
+        ask = lambda label, action="", **more: qs.create(wt, "B", "plan", "decision", "问", [{"question": "问", "options": [
+            {"label": label, "action": action}]}], **more)["id"]
+        first = ask("加")
+        qs.answer(wt, first, [{"option": 0}], "测试")
+        qs.set_state(wt, first, "closed")
+        again = ask("重试", "retry", redo=first)
+        qs.answer(wt, again, [{"option": 0}], "测试")
+        ap.apply_answer(qs.answered(wt)[0])
+        self.assertEqual([(q["id"], qs.answer_text(q)) for q in qs.answered(wt)], [(first, "加")])
+
     def test_waits_until_reachable(self):
         """连不上 Claude 不算失败：等恢复后接着那次对话做；登录失效这类等也没用的照常报错。"""
         _, wt = self.project()

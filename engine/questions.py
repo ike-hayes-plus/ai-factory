@@ -65,7 +65,8 @@ def clean_asks(data) -> list[dict]:
     return asks
 
 
-def create(wt: Path, batch: str, stage: str, kind: str, title: str, asks: list[dict], detail: str = "") -> dict:
+def create(wt: Path, batch: str, stage: str, kind: str, title: str, asks: list[dict], detail: str = "", redo: str = "") -> dict:
+    """redo：用户的哪个回答没落实成才问的；选重试就重新落实它。"""
     asks = clean_asks({"asks": asks})   # 补齐选项字段
     assert kind in KINDS and asks
     base = f"{batch}-{_dt.datetime.now():%m%d-%H%M%S}"
@@ -74,7 +75,7 @@ def create(wt: Path, batch: str, stage: str, kind: str, title: str, asks: list[d
         n += 1
         qid = f"{base}-{n}"
     q = {"id": qid, "batch": batch, "stage": stage, "kind": kind, "title": title, "asks": asks, "detail": detail,
-         "created": now(), "state": "open"}
+         "created": now(), "state": "open", "redo": redo}
     write_json(qdir(wt) / f"{qid}.json", q)
     return q
 
