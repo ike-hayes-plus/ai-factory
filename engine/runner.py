@@ -3,7 +3,9 @@
 - 实时动态：正在做什么写进 .ai-factory/runtime/live.json，待办页和 --status 读它。
 - 运行记录：每一步完成后往 .ai-factory/state/runs.jsonl 追加一行（用时、排队、用量、是否通过），--stats 汇总它。
 - 常犯的错：门禁没过的规则记进运行记录，同一仓库各条线汇总，犯过两张工单以上的写进后面工单的提示；
-  计划写错、自己改好的记进 state/plan-lessons.txt，给后面的规划看。
+  只收检查工具报的规则，规则名相同的只留一条；太久没再犯的自动退出。
+- 计划的教训：计划写错、诊断步骤自己改好的，记一句进 state/plan-lessons.txt，给后面的规划看最近几条。
+  规则里已经写了的、记过的不再记。
 - 时限：排队等构建锁的时间（scripts/with_lock.py 记下的）不算。
 """
 from __future__ import annotations
@@ -32,8 +34,7 @@ RECENT_GATES = 300      # 每条线只看最近这么多次门禁
 RULES = [re.compile(p) for p in (
     r"\.java:\[[\d,]+\] \(\w+\) (?P<rule>\w+): (?P<text>.+)",              # Checkstyle
     r"\.java:\[[\d,]+\] (?:\S+: )?\[(?P<rule>[\w-]+)\] (?P<text>.+)",       # javac、Error Prone
-    r"^\s*\d+:\d+\s+error\s+(?P<text>.+?)\s{2,}(?P<rule>\S+)\s*$",          # ESLint
-    r"error (?P<rule>TS\d+): (?P<text>.+)")]                                  # TypeScript
+    r"^\s*\d+:\d+\s+error\s+(?P<text>.+?)\s{2,}(?P<rule>\S+)\s*$")]         # ESLint
 
 
 def sh(cmd: list[str], cwd: Path) -> tuple[int, str]:
@@ -148,13 +149,15 @@ def lessons(root: Path) -> str:
 
 
 def add_plan_lesson(root: Path, text: str) -> None:
-    with open(root / PLAN_LESSONS, "a", encoding="utf-8") as f:
-        f.write(f"{now()} {text}\n")
+    if text and f"- {text}" not in plan_lessons(root).splitlines():
+        with open(root / PLAN_LESSONS, "a", encoding="utf-8") as f:
+            f.write(f"{now()}\t{text}\n")
 
 
 def plan_lessons(root: Path) -> str:
     rows = [l for wt in siblings(root) if (wt / PLAN_LESSONS).is_file() for l in (wt / PLAN_LESSONS).read_text(encoding="utf-8").splitlines() if l]
-    return "\n".join(f"- {l}" for l in sorted(rows)[-10:])
+    texts = [l.split("\t", 1)[-1] for l in sorted(rows)]
+    return "\n".join(f"- {t}" for t in list(dict.fromkeys(texts))[-10:])
 
 
 # ---------- 门禁 ----------

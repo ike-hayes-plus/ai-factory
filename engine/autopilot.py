@@ -266,7 +266,7 @@ class Autopilot:
                  "Bash(git status:*)", "Bash(git grep:*)", "Bash(ls:*)"]
         _, out = self.claude("diagnose", batch, SELF_FIX_PROMPT.format(
             batch=batch, reason=reason, detail=detail, contract=contract or "（无）", asks=self.rel(self.asks_file(batch)), asks_format=ASKS_FORMAT,
-            needs_user=self.bullets(self.cfg_list("needs_user"), indent="  "), self_decide=self.fill(str(self.cfg.get("self_decide") or ""))), tools)
+            lessons="；".join(l[2:] for l in runner.plan_lessons(self.wt).splitlines()) or "（没有）", needs_user=self.bullets(self.cfg_list("needs_user"), indent="  "), self_decide=self.fill(str(self.cfg.get("self_decide") or ""))), tools)
         verdict, why = self.marker(out, "AUTOPILOT_DIAGNOSE")
         mine = set(self.dirty()) - before
         factory.discard(self.wt, mine - {contract})
@@ -284,7 +284,8 @@ class Autopilot:
                 raise Stop(f"{batch} 契约修正后提交失败")
         self.unblock_tasks(keep=roots - fixed)      # 没改的留着；依赖它们的，工厂启动时会再置阻塞
         self.asks_file(batch).unlink(missing_ok=True)
-        runner.add_plan_lesson(self.wt, f"{batch} {why[:300]}")
+        lesson = next((m[1].strip() for l in out.splitlines() if (m := re.match(r"^\W*AUTOPILOT_LESSON:(.*)$", l.strip()))), "")
+        runner.add_plan_lesson(self.wt, "" if lesson.startswith("无") else lesson[:300])
         self.log(f"{batch} 计划写错的已自己改好，接着做：{why[:200]}")
         return True
 
@@ -1108,7 +1109,9 @@ SELF_FIX_PROMPT = """你是 ai-factory 队列模式的诊断步骤。批次 {bat
    - 同一个错在没做的工单里也有的，一并改。
 3. 下面这些不许自己定，留给用户；改起来要动全部模块的构建配置、要跑全量的，也算：
 {needs_user}
-4. 有改好的，最后一行输出 `AUTOPILOT_DIAGNOSE: FIXED <改好的工单编号，空格隔开>：<计划错在哪、以后规划要注意什么，一句话>`。同时还有要用户定的，这次不用管它：改好的先接着做，做完会再来问。
+4. 有改好的，最后一行输出 `AUTOPILOT_DIAGNOSE: FIXED <改好的工单编号，空格隔开>：<改了什么>`，它的上一行输出 `AUTOPILOT_LESSON: <以后规划要注意什么，一句话，不写本批的细节>`；.ai-factory/rules/planning.md 已经写了的、下面记过的，这一行写"无"。
+   记过的：{lessons}
+   同时还有要用户定的，这次不用管它：改好的先接着做，做完会再来问。
    一张都不能自己改的，别的文件什么都不动，按格式把问题和选项写进 {asks}，最后一行输出 `AUTOPILOT_DIAGNOSE: ASK`。用户看不到日志，要靠你写的问题做决定。
 
 {asks_format}

@@ -117,9 +117,10 @@ class EngineTest(unittest.TestCase):
         self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
         self.assertTrue((repo / "src/Typo2.txt").exists() and not (repo / "src/stray.txt").exists())
         self.assertEqual(qs.load_all(wt), [])
-        self.assertIn("白名单漏了 Typo2.txt", runner.plan_lessons(repo))
-        rules = runner.broken_rules("[WARNING] src/A.java:[15,9] (metrics) Cyclo: 圈复杂度 12\n  471:9  error  Bad name  @ts/naming\nb.ts(1,2): error TS2322: 不匹配")
-        self.assertEqual(rules, {"Cyclo": "圈复杂度 12", "@ts/naming": "Bad name", "TS2322": "不匹配"})
+        runner.add_plan_lesson(wt, "白名单写全")
+        self.assertEqual(runner.plan_lessons(repo), "- 白名单写全")      # 记过的不再记
+        rules = runner.broken_rules("[WARNING] src/A.java:[15,9] (metrics) Cyclo: 圈复杂度 12\n  471:9  error  Bad name  @ts/naming")
+        self.assertEqual(rules, {"Cyclo": "圈复杂度 12", "@ts/naming": "Bad name"})
         gate = lambda item, seconds, **more: runner.record(wt, time.time() - seconds, step="gate", batch="B", item=item, level="quick", ok=False, **more)
         gate("B-1", 1, rules=rules)
         self.assertEqual((runner.lessons(wt), hub.slow_gates(wt)), ("", []))
