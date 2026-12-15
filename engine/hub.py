@@ -15,7 +15,7 @@
 
 待办页只监听本机 127.0.0.1，设置在 ~/.ai-factory/hub/config.json：port 端口（缺省 8765），dialog 填 false 就不弹对话框。工作间由队列模式启动时自动登记。
 看门狗每隔几秒看一遍：队列模式进程意外没了就自动重启，接着断的地方跑（一条线一天最多 3 次，再断就列为异常；要停用暂停，别杀进程）；
-很久没有进展也列为异常。新问题和异常在电脑上弹一次对话框，同一件事只弹一次。
+很久没有进展也列为异常。有线在跑时不让电脑空闲休眠（合上盖子仍会休眠）。新问题和异常在电脑上弹一次对话框，同一件事只弹一次。
 """
 from __future__ import annotations
 
@@ -208,6 +208,16 @@ class Hub:
         self.token = secrets.token_urlsafe(24)
         self.lock = threading.Lock()
         self.data = scan()
+        self.awake: subprocess.Popen | None = None
+
+    def keep_awake(self, on: bool) -> None:
+        """有线在跑就不让电脑空闲休眠；合上盖子仍会休眠。"""
+        if on and sys.platform == "darwin" and (self.awake is None or self.awake.poll() is not None):
+            self.awake = subprocess.Popen(["/usr/bin/caffeinate", "-is", "-w", str(os.getpid())])
+        elif not on and self.awake is not None:
+            self.awake.terminate()
+            self.awake.wait()
+            self.awake = None
 
     def refresh(self) -> dict:
         with self.lock:
@@ -222,6 +232,7 @@ class Hub:
                 if back := revive(data):
                     print(f"{qs.now()} 意外退出，已自动重启：{'、'.join(back)}", flush=True)
                     data = self.refresh()
+                self.keep_awake(any(st["autopilot"] for st in data["lines"]))
                 new = fresh(data)
                 if new and sys.platform == "darwin" and config().get("dialog", True):
                     threading.Thread(target=dialog, args=(new,), daemon=True).start()
