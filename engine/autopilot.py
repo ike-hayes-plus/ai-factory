@@ -825,7 +825,7 @@ PLAN_PROMPT = """你是 ai-factory 队列模式的规划步骤，本次只处理
 {needs_user}
    → 把每个问题写进 {needs}：问题、推荐（放第一位）、理由、代价、能不能撤回；同时按下面的格式写 {asks}；不写契约和工单；最后一行输出 `AUTOPILOT_PLAN: NEEDS_USER <一句话>`。{self_decide}
 3. 否则起草并拆单：
-   - 查重：已经实现的不重做，契约写明现状。
+   - 查重和复用按 planning.md 第 1 条。
    - 契约写进 .ai-factory/contracts/CONTRACT-{batch}-<英文短名>.md，冻结日期写 {today}，写清依据的文档章节和登记编号、自定事项。
    - 工单写进 .ai-factory/state/BACKLOG.yaml（整份覆盖），格式：
      batch_id: "{batch}"
@@ -855,7 +855,7 @@ REVIEW_PROMPT = """你是 ai-factory 队列模式的评审步骤，批次 {batch
 - 大范围搜索派只读子代理，指定 sonnet 或 haiku 模型。
 
 处理：
-- 只修阻断项（会出错、不符合契约或项目文档、有安全口子、测试假通过）。不许删改已有测试断言来迁就代码。
+- 只修阻断项（会出错、不符合契约或项目文档、有安全口子、测试假通过、重复造了已有的能力）。抽象过头的写进建议。不许删改已有测试断言来迁就代码。
 - 只改这些路径：{union}。不要提交，提交由队列模式做。
 - 改完跑 `bash .ai-factory/scripts/gate.sh quick "{union}"` 修到通过。
 - 评审报告写进 {report}：阻断项和怎么修的、没修的建议（留给下一批）。
