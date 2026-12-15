@@ -5,14 +5,17 @@
     hub.py uninstall        停掉并卸载后台服务
     hub.py serve            在前台跑（没有 launchd 的系统，或调试用）
     hub.py open             在浏览器打开待办页
+    hub.py menu             终端菜单：看进度、答问题、启动暂停，按数字选；远程登录进来也能用，不经过模型、不花用量
+    hub.py status           看各条线的进度
+    hub.py start [线]       启动，不写哪条线就是全部
+    hub.py pause [线]       暂停：做完手上这一步停下
     hub.py list [--json]    列出等你定的事和异常
     hub.py answer           在终端里逐个回答
     hub.py answer <编号> <选项序号 或 "你的决定"> [第二个问题的 ...]   直接回答一个问题
-    hub.py watch            等到有新的待办或异常就打印并退出（给总控会话在后台跑，用来唤醒它）
 
 待办页只监听本机 127.0.0.1，设置在 ~/.ai-factory/hub/config.json：port 端口（缺省 8765），dialog 填 false 就不弹对话框。工作间由队列模式启动时自动登记。
-看门狗每隔几秒看一遍：队列模式进程意外没了、很久没有进展，都列为异常。有总控会话在 watch 时由会话告诉用户；
-没有时在电脑上弹一次对话框，同一件事只弹一次。
+看门狗每隔几秒看一遍：队列模式进程意外没了就自动重启，接着断的地方跑（一条线一天最多 3 次，再断就列为异常；要停用暂停，别杀进程）；
+很久没有进展也列为异常。新问题和异常在电脑上弹一次对话框，同一件事只弹一次。
 """
 from __future__ import annotations
 
@@ -26,6 +29,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -36,8 +41,7 @@ DEFAULT_PORT = 8765
 # 单步最长是规划、评审的 40 分钟时限；超过它日志还没动静，就是卡住了
 STALL_MINUTES = 45
 SCAN_SECONDS = 5
-# 会话被唤醒后要重新挂 watch，这段时间里仍算总控在
-WATCH_GRACE_SECONDS = 300
+REVIVE_PER_DAY = 3
 LABEL = "com.ai-factory.hub"
 PLIST = Path.home() / f"Library/LaunchAgents/{LABEL}.plist"
 
@@ -147,6 +151,29 @@ def pause_line(wt: Path) -> str:
     return "已要求暂停，做完手上这一步就停"
 
 
+def revive(data: dict) -> list[str]:
+    """意外退出的线自动重启，返回重启了哪些。已要求暂停的、一天断太多次的不动，留给人看。"""
+    f, day, done = qs.HUB_DIR / "revived.json", time.time() - 86400, []
+    log = qs.read_json(f)
+    log = log if isinstance(log, dict) else {}
+    by_name = {st["name"]: st for st in data["lines"]}
+    for a in data["alerts"]:
+        past = [t for t in log.get(a["line"], []) if t > day]
+        if a["kind"] != "crash" or by_name[a["line"]]["paused"] or len(past) >= REVIVE_PER_DAY:
+            continue
+        wt = Path(by_name[a["line"]]["worktree"])
+        if autopilot._running_here(wt.resolve())[1]:
+            continue        # 留下的工单还在收尾，等它做完
+        log[a["line"]] = past + [time.time()]
+        qs.write_json(f, log)
+        try:
+            start_line(wt)
+            done.append(a["line"])
+        except qs.AnswerError as e:
+            print(f"{qs.now()} {a['line']} 自动重启失败：{e}", file=sys.stderr, flush=True)
+    return done
+
+
 # ---------- 提醒 ----------
 def events(data: dict) -> list[dict]:
     """要告诉用户的事：新问题和异常。"""
@@ -154,9 +181,9 @@ def events(data: dict) -> list[dict]:
     return out + [{"id": q["id"], "line": q["line"], "text": f"{q['line']} {q['batch']}：{q['title']}"} for q in data["waiting"]]
 
 
-def fresh(data: dict, book: str) -> list[dict]:
-    """还没在这个渠道（book）报过的；报过的记下来，已经消失的清掉。"""
-    f = qs.HUB_DIR / f"{book}.json"
+def fresh(data: dict) -> list[dict]:
+    """还没弹过框的；弹过的记下来，已经消失的清掉。"""
+    f = qs.HUB_DIR / "dialog.json"
     seen = set(qs.read_json(f) or [])
     evs = events(data)
     new = [e for e in evs if e["id"] not in seen]
@@ -164,15 +191,6 @@ def fresh(data: dict, book: str) -> list[dict]:
     if new or seen - set(ids):
         qs.write_json(f, ids)
     return new
-
-
-def watcher_alive() -> bool:
-    d = qs.read_json(qs.HUB_DIR / "watcher.json")
-    if not isinstance(d, dict):
-        return False
-    if qs.pid_alive(d.get("pid"), "hub.py"):
-        return True
-    return time.time() - float(d.get("left") or 0) < WATCH_GRACE_SECONDS
 
 
 def dialog(evs: list[dict]) -> None:
@@ -201,15 +219,12 @@ class Hub:
             time.sleep(SCAN_SECONDS)
             try:
                 data = self.refresh()
-                # 总控会话在听的时候由它说；没人听才弹框
-                if data["alerts"] or data["waiting"]:
-                    if not watcher_alive():
-                        told = set(qs.read_json(qs.HUB_DIR / "chat.json") or [])
-                        new = [e for e in fresh(data, "dialog") if e["id"] not in told]
-                        if new and sys.platform == "darwin" and config().get("dialog", True):
-                            threading.Thread(target=dialog, args=(new,), daemon=True).start()
-                else:
-                    fresh(data, "dialog")
+                if back := revive(data):
+                    print(f"{qs.now()} 意外退出，已自动重启：{'、'.join(back)}", flush=True)
+                    data = self.refresh()
+                new = fresh(data)
+                if new and sys.platform == "darwin" and config().get("dialog", True):
+                    threading.Thread(target=dialog, args=(new,), daemon=True).start()
             except Exception as e:  # 看门狗自己不能因为一次读失败就停
                 print(f"{qs.now()} 扫描失败：{type(e).__name__} {e}", file=sys.stderr, flush=True)
 
@@ -411,25 +426,89 @@ def cmd_answer(args: list[str]) -> int:
     return 0
 
 
-def cmd_watch() -> int:
-    f = qs.HUB_DIR / "watcher.json"
-    qs.write_json(f, {"pid": os.getpid()})
+def cmd_status() -> int:
+    data = scan()
+    for st in data["lines"]:
+        if not st["queue"]:
+            continue
+        merged = sum(q["status"] == "merged" for q in st["queue"])
+        state = ("已要求暂停，正在收尾" if st["paused"] else "在跑") if st["autopilot"] else "没在跑"
+        if st["autopilot"] and st["engine"].get("state") == "waiting":
+            state = "停着等你定"
+        print(f"\n■ {st['name']}：{state}")
+        print(f"  批次：合入 {merged}/{len(st['queue'])}" + (f"，当前 {st['batch']}，工单完成 {st['tasks'].get('done', 0)}/{sum(st['tasks'].values())}" if st["batch"] else ""))
+        for r in st["running"]:
+            print(f"  在做：{r['title']}")
+        if st["live"]:
+            print(f"  此刻：{st['live']['text']}")
+        if st["last"]:
+            print(f"  最近（{st['last']['minutes']} 分钟前）：{st['last']['text'][:120]}")
+    print(f"\n等你定：{len(data['waiting'])} 件；异常：{len(data['alerts'])} 件")
+    for a in data["alerts"]:
+        print(f"  异常：{a['line']} {a['text']}")
+    if not qs.hub_alive():
+        print("  后台服务没在跑：运行 hub.py install")
+    return 0
+
+
+def post(path: str, body: dict) -> str:
+    """交给后台服务做：远程登录的终端里取不到 Claude 的登录信息，不能由它直接拉起队列模式。"""
+    if not qs.hub_alive():
+        raise qs.AnswerError("后台服务没在跑，先运行 hub.py install")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # 本机地址不走代理
+    try:
+        page = opener.open(url(), timeout=10).read().decode("utf-8")
+        token = re.search(r'TOKEN\s*=\s*"([^"]+)"', page)
+        req = urllib.request.Request(url() + path, json.dumps(body).encode(), {"X-AIF-Token": token[1] if token else ""})
+        return json.loads(opener.open(req, timeout=30).read())["ok"]
+    except urllib.error.HTTPError as e:
+        raise qs.AnswerError(json.loads(e.read()).get("error", str(e))) from None
+    except OSError as e:
+        raise qs.AnswerError(f"连不上后台服务：{e}") from None
+
+
+def cmd_line(action: str, names: list[str]) -> int:
+    bad = 0
+    for name in names or [st["name"] for st in scan()["lines"] if st["queue"]]:
+        try:
+            print(f"{name}：{post(f'api/{action}', {'line': name})}")
+        except qs.AnswerError as e:
+            bad = 1
+            print(f"{name}：{e}")
+    return bad
+
+
+def pick_line() -> list[str] | None:
+    names = [st["name"] for st in scan()["lines"] if st["queue"]]
+    print("  0. 全部\n" + "\n".join(f"  {i}. {n}" for i, n in enumerate(names, 1)))
+    raw = input("哪条线（直接回车取消）：").strip()
+    if raw == "0":
+        return []
+    return [names[int(raw) - 1]] if raw.isdigit() and 0 < int(raw) <= len(names) else None
+
+
+def cmd_menu() -> int:
+    cmd_status()
     try:
         while True:
-            if not qs.hub_alive():
-                print("待办页的后台服务没在跑，运行 hub.py install 装上")
-                return 1
-            data = scan()
-            new = fresh(data, "chat")
-            if new:
-                for e in new:
-                    print(f"新：{e['text']}")
-                for q in data["waiting"]:
-                    show(q)
+            raw = input("\n1 看进度  2 答问题  3 启动  4 暂停  5 看用量  0 退出：").strip()
+            if raw == "1":
+                cmd_status()
+            elif raw == "2":
+                cmd_answer([])
+            elif raw in ("3", "4"):
+                names = pick_line()
+                if names is not None:
+                    cmd_line("start" if raw == "3" else "pause", names)
+            elif raw == "5":
+                for wt in qs.lines():
+                    print(f"\n{wt.name}")
+                    autopilot.print_stats(wt)
+            elif raw in ("0", "q"):
                 return 0
-            time.sleep(SCAN_SECONDS)
-    finally:
-        qs.write_json(f, {"pid": 0, "left": time.time()})
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return 0
 
 
 def main(argv: list[str]) -> int:
@@ -446,12 +525,16 @@ def main(argv: list[str]) -> int:
             return 1
         print(url())
         return subprocess.run(["open" if sys.platform == "darwin" else "xdg-open", url()]).returncode
+    if cmd == "menu":
+        return cmd_menu()
+    if cmd == "status":
+        return cmd_status()
+    if cmd in ("start", "pause"):
+        return cmd_line(cmd, rest)
     if cmd == "list":
         return cmd_list("--json" in rest)
     if cmd == "answer":
         return cmd_answer(rest)
-    if cmd == "watch":
-        return cmd_watch()
     print(__doc__)
     return 1
 

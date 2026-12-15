@@ -111,7 +111,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((fix["tickets"], fix["first_pass"], fix["cost"]), (1, 0, 2.0))   # 规划、两次执行、评审各 0.5
 
     def test_killed_then_resumed(self):
-        """做到一半全被杀：报异常；重启后接着半成品做。"""
+        """做到一半全被杀：自动重启，接着半成品做。"""
         repo, wt = self.project("Kill")
         p = self.start(wt)
         wait_for(lambda: (wt / "src/Kill.txt").exists(), "工单做到一半")
@@ -123,7 +123,11 @@ class EngineTest(unittest.TestCase):
             os.kill(int(pid), signal.SIGKILL)
         p.wait()
         self.assertEqual([a["kind"] for a in hub.line_alerts(wt, autopilot.collect_status(wt))], ["crash"])
-        self.finish(self.start(wt), wt)
+        # 看门狗自动重启；已要求暂停的不动
+        data = {"lines": [autopilot.collect_status(wt)], "alerts": hub.line_alerts(wt, autopilot.collect_status(wt))}
+        self.assertEqual(hub.revive({**data, "lines": [{**data["lines"][0], "paused": True}]}), [])
+        self.assertEqual(hub.revive(data), [wt.name])
+        wait_for(lambda: autopilot.collect_status(wt)["queue"][0]["status"] == "merged", "重启后合入", 60)
         self.assertEqual((repo / "src/Kill.txt").read_text(), "做了一半，做完")
 
     def test_approval_and_pause(self):

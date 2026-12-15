@@ -24,8 +24,9 @@ def emit(row: dict) -> None:
 
 
 def end(text: str) -> None:
-    emit({"type": "result", "is_error": False, "result": text, "num_turns": 1, "session_id": "s1",
-          "modelUsage": {"fake": {"inputTokens": 1, "outputTokens": 10, "costUSD": 0.5}}})
+    again = "--resume" in sys.argv      # 接着做时报的是整个对话的累计用量
+    emit({"type": "result", "is_error": False, "result": text, "num_turns": 1, "session_id": sys.argv[sys.argv.index("--resume") + 1] if again else f"s{os.getpid()}",
+          "modelUsage": {"fake": {"inputTokens": 1, "outputTokens": 10, "costUSD": 1.0 if again else 0.5}}})
     sys.exit()
 
 

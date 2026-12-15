@@ -65,6 +65,11 @@ def set_live(root: Path, **data) -> None:
 
 def record(root: Path, started: float, **data) -> None:
     wait = waited(root, started)
+    if data.get("session"):     # 接着同一个对话做的，命令行报的是整个对话的累计，减掉前几次已记的
+        for r in runs(root):
+            if r.get("session") == data["session"]:
+                for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "cost"):
+                    data[k] = round(max(0, data[k] - r[k]), 4)
     row = {"at": now(), **data, "seconds": round(time.time() - started - wait), "wait_seconds": round(wait)}
     f = root / RUNS
     f.parent.mkdir(parents=True, exist_ok=True)
