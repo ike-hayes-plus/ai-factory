@@ -57,8 +57,10 @@ if m := re.search(r"规划步骤，本次只处理批次 (\w+)", prompt):
         (needs / f"{b}.md").write_text("详情")
         asks(b, {"label": "加", "recommended": True}, {"label": "不加"})
         end("AUTOPILOT_PLAN: NEEDS_USER 缺规则")
+    if b == "Skip" and not Path("src/Dep.txt").exists():
+        end("AUTOPILOT_PLAN: SKIP Dep 还没合入")
     put(f".ai-factory/contracts/CONTRACT-{b}-x.md")
-    path = "key/k.txt" if b == "Key" else f"src/{b}.txt"
+    path = {"Key": "key/k.txt", "Add": "src/list.txt"}.get(b, f"src/{b}.txt")
     (state / "BACKLOG.yaml").write_text(f'batch_id: "{b}"\ntasks:\n  - id: "{b}-01"\n    title: "写文件: 一"\n    status: "pending"\n'
                                         f'    depends_on: []\n    allowed_paths: ["{path}"]\n    acceptance: ["有文件"]\n')
     end("AUTOPILOT_PLAN: READY")
@@ -77,6 +79,8 @@ if m := re.search(r"落实步骤。批次 (\w+)", prompt):
     end("AUTOPILOT_ANSWER: BUILD 补了白名单")
 if m := re.search(r"评审步骤，批次 (\w+)", prompt):
     called(f"review {m[1]}")
+    if "整批 full 门禁没过" in prompt:
+        put("src/list.txt", Path("src/list.txt").read_text().replace("撞", "好"))
     end("AUTOPILOT_REVIEW: PASS")
 
 b = re.search(r"执行工单 (\w+)-01", prompt)[1]
@@ -92,6 +96,12 @@ if b == "Kill":
         put("src/Kill.txt", "做了一半")
         time.sleep(600)
     put("src/Kill.txt", Path("src/Kill.txt").read_text() + "，做完" + ("" if "上一次" in prompt else "（没提示接着做）"))
+    end("ok")
+if b == "Add":       # 自己和主分支往同一份清单末尾各加一行
+    main = Path("../repo/src/list.txt")
+    put(str(main), main.read_text() + "撞\n")
+    subprocess.run(["git", "-C", "../repo", "commit", "-qam", "别的线合入"], check=True)
+    put("src/list.txt", Path("src/list.txt").read_text() + "Add\n")
     end("ok")
 if b == "Fix":
     # 没过门禁时，接着上次的对话、带着错误来改

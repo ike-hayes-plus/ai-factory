@@ -8,12 +8,14 @@
     python3 .ai-factory/engine/autopilot.py --status [工作间目录]   看进度：在不在跑、队列、此刻在做什么、要用户处理的事
     python3 .ai-factory/engine/autopilot.py --stats [工作间目录]    看每批的用时、一次通过率、排队时间和用量
 
-队列：<工作间>/.ai-factory/state/autopilot/QUEUE，一行一个批次编号，编号后可写一句说明，# 开头是注释。
+队列：<工作间>/.ai-factory/state/autopilot/QUEUE，一行一个批次：编号 [依赖的批次 ...] 说明。依赖和说明可以不写，# 开头是注释。
+依赖可以在同一仓库另一条线的队列里，合入主分支才算就绪。没就绪的先跳过；没有别的可做就原地等，定时查主分支，不调模型、不退出。
 每批依次走四步，状态记在 .ai-factory/state/autopilot/status/<批次>：
   planned   规划：查重、起草契约并自动冻结、拆工单
   built     工厂：逐张做工单，整批收尾跑 full 门禁；工厂中途退出且没有阻塞的工单时自动重启一次
   reviewed  评审：审一轮，只修阻断项，改了代码再过 full 门禁
-  merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令
+  merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令。双方都是新增的冲突自动合（两边都留）；
+            变基后门禁没过，退回评审步骤修一次，仍不过才找用户
 暂停：touch .ai-factory/state/PAUSE（或待办页点暂停），工厂做完当前工单、队列模式走完当前一步就停（不要直接杀进程）；再启动就接着往下跑。
 要用户定的事：批次置 needs-user，写成带选项的问题存进 questions/（格式见 engine/questions.py），详情在 needs/<批次>.md。
 规划阶段卡住的批次跳过、接着跑别的批次；工厂、评审、合入阶段卡住，工作分支上有这一批没合入的提交，就原地等。
@@ -50,7 +52,46 @@ def synced_from_factory(path: str) -> bool:
 
 STATUSES = ("planned", "built", "reviewed", "merged", "needs-user")   # 另有 on-hold：用户选了先放着，删掉状态文件才再排上
 
+DEPS_POLL = int(os.environ.get("AIF_DEPS_POLL") or 30)   # 等依赖时隔多少秒查一次主分支
+
+MARK_SIZE = 31   # 冲突标记的长度，取长一些，免得和正文里的分隔线混淆
+
 LINE = "整条线"   # 不属于某一批的停下（工作间脏、已有工厂在跑等）
+
+
+def read_queue(wt: Path) -> list[tuple[str, list[str], str]]:
+    """队列里的 (批次, 依赖的批次, 说明)；没有队列文件就是空的。"""
+    qf = qs.ap_dir(wt) / "QUEUE"
+    rows = []
+    for raw in qf.read_text(encoding="utf-8").splitlines() if qf.is_file() else []:
+        m = re.match(r"^\s*([^#\s]\S*)\s*(?:\[([^\]]*)\])?\s*(.*?)\s*$", raw)
+        if m:
+            rows.append((m[1], [d for d in re.split(r"[\s,，、]+", m[2] or "") if d], m[3]))
+    return rows
+
+
+def union_added(text: str) -> str | None:
+    """合并结果里的冲突段（zdiff3 格式）双方都是新增的，两边都留、主分支的在前；有一段改到了原有内容就返回 None。"""
+    out: list[str] = []
+    part, main, base, mine = "", [], [], []
+    for line in text.splitlines(keepends=True):
+        mark = line[:MARK_SIZE + 1].rstrip()
+        if not part and mark == "<" * MARK_SIZE:
+            part, main, base, mine = "main", [], [], []
+        elif part == "main" and mark == "|" * MARK_SIZE:
+            part = "base"
+        elif part == "base" and mark == "=" * MARK_SIZE:
+            part = "mine"
+        elif part == "mine" and mark == ">" * MARK_SIZE:
+            if "".join(base).strip():
+                return None
+            if main and not main[-1].endswith("\n"):
+                main[-1] += "\n"
+            out += main + mine
+            part = ""
+        else:
+            {"": out, "main": main, "base": base, "mine": mine}[part].append(line)
+    return None if part else "".join(out)
 
 
 class Stop(Exception):
@@ -70,6 +111,8 @@ class Autopilot:
         self.wt = worktree.resolve()
         self.session = ""        # 最近一次正常结束的 Claude 对话
         self.rebased_from = ""   # 最近一次变基前的分叉点，合入前判断要不要重跑门禁
+        self.subjects: tuple[str, list[str]] = ("", [])   # 主分支的提交标题，按主分支位置缓存
+        self.extra_deps: dict[str, list[str]] = {}   # 规划步骤发现的、队列里没写的依赖
         self.ap = self.wt / ".ai-factory/state/autopilot"
         self.status_dir = self.ap / "status"
         self.needs_dir = self.ap / "needs"
@@ -347,17 +390,61 @@ class Autopilot:
         self.resume_at(batch, stage)
 
     def queue(self) -> list[tuple[str, str]]:
-        qf = self.ap / "QUEUE"
-        if not qf.is_file():
-            raise SystemExit(f"错误: 没有队列文件 {qf}")
-        items = []
-        for raw in qf.read_text(encoding="utf-8").splitlines():
-            s = raw.strip()
-            if not s or s.startswith("#"):
-                continue
-            batch, _, note = s.partition(" ")
-            items.append((batch, note.strip()))
-        return items
+        if not (self.ap / "QUEUE").is_file():
+            raise SystemExit(f"错误: 没有队列文件 {self.ap / 'QUEUE'}")
+        return [(batch, note) for batch, _, note in read_queue(self.wt)]
+
+    # ---------- 批次依赖 ----------
+    def unmerged(self, batches: list[str]) -> list[str]:
+        """还没合入主分支的批次。整批快进合入，主分支上有它的契约提交就是合入了。"""
+        left = [b for b in batches if self.status(b) != "merged"]
+        if left:
+            _, head = self.sh(["git", "rev-parse", self.main_branch], log=False)
+            if head != self.subjects[0]:
+                self.subjects = (head, self.sh(["git", "log", "--format=%s", self.main_branch], log=False)[1].splitlines())
+            left = [b for b in left if not any(s.startswith(f"契约({b})") for s in self.subjects[1])]
+        return left
+
+    def missing_deps(self, only: str = "") -> dict[str, list[str]]:
+        """还没开工、依赖没合入的批次。"""
+        out = {}
+        for batch, deps, _ in read_queue(self.wt):
+            if only in ("", batch) and not self.status(batch):
+                left = self.unmerged(deps + self.extra_deps.get(batch, []))
+                if left:
+                    out[batch] = left
+        return out
+
+    def known_batches(self) -> set[str]:
+        """同一仓库各条线队列里的批次。"""
+        wts = [self.wt] + [w for w in qs.lines()
+                           if Path(_git(w, "rev-parse", "--path-format=absolute", "--git-common-dir")).parent == self.main_repo]
+        return {b for w in wts for b, _, _ in read_queue(w)}
+
+    def wait_for_deps(self) -> bool:
+        """没有别的可做时等依赖合入；没有在等依赖的批次返回 False。"""
+        missing = self.missing_deps()
+        if not missing:
+            return False
+        lost = {d for left in missing.values() for d in left} - self.known_batches()
+        if lost:
+            raise Stop(f"依赖的批次 {'、'.join(sorted(lost))} 没合入，也不在任何一条线的队列里，检查 QUEUE")
+        text = "；".join(f"{b} 等 {'、'.join(left)}" for b, left in missing.items())
+        self.log(f"等依赖合入：{text}")
+        qs.set_engine(self.wt, "depends", "、".join(sorted({d for left in missing.values() for d in left})))
+        self.sleep_until(lambda: self.missing_deps() != missing)
+        qs.set_engine(self.wt, "running")
+        return True
+
+    def sleep_until(self, ready) -> None:
+        """隔一会儿查一次，期间要求暂停就退出。"""
+        while True:
+            end = time.time() + DEPS_POLL
+            while time.time() < end:
+                self.check_pause()
+                time.sleep(min(2, DEPS_POLL))
+            if ready():
+                return
 
     # ---------- 状态检查 ----------
     def tasks(self) -> tuple[dict, list[dict]]:
@@ -424,31 +511,59 @@ class Autopilot:
         self.rebased_from = base_before.strip()
         rc, out = self.sh(["git", "rebase", self.main_branch], log=False)
         resolved: set[str] = set()
+        merged: set[str] = set()
         # 工厂控制面（同步进来的 ai-factory 文件）以主分支为准：工作分支上同步过旧版本、主分支又同步了新版本时，
-        # 变基会在这些文件上冲突，取主分支的版本接着变基；别处有冲突照旧停下交用户
+        # 变基会在这些文件上冲突，取主分支的版本接着变基；别的文件双方都是新增的两边都留，改到同一处的停下交用户
         while rc != 0:
             _, conflicted = self.sh(["git", "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U"], log=False)
             files = [f for f in conflicted.splitlines() if f.strip()]
-            if not files or not all(synced_from_factory(f) for f in files):
+            added = {f for f in files if not synced_from_factory(f) and self.merge_added(f)}
+            if not files or not all(synced_from_factory(f) or f in added for f in files):
                 self.sh(["git", "rebase", "--abort"], log=False)
                 self.needs_user(batch, f"变基到 {self.main_branch} 有冲突，已放弃变基", f"```\n{out[-2000:]}\n```")
                 raise Stop(f"{batch} 变基冲突")
-            for f in files:
+            for f in [f for f in files if f not in added]:
                 # 主分支上已经删掉的，跟着删
                 kept = self.sh(["git", "cat-file", "-e", f"{self.main_branch}:{f}"], log=False)[0] == 0
                 take = ["git", "checkout", self.main_branch, "--", f] if kept else ["git", "rm", "-q", "--", f]
                 if self.sh(take)[0] != 0:
                     self.sh(["git", "rebase", "--abort"], log=False)
                     raise Stop(f"{batch} 变基时取主分支的工厂文件失败：{f}")
-            resolved.update(files)
+            resolved.update(set(files) - added)
+            merged.update(added)
             staged, _ = self.sh(["git", "diff", "--cached", "--quiet"], log=False)
             # 取主分支版本后这个提交没剩改动（纯同步提交）就跳过它
             step = ["rebase", "--skip"] if staged == 0 else ["-c", "core.editor=true", "rebase", "--continue"]
             rc, out = self.sh(["git", *step], log=False)
         if resolved:
             self.log(f"{batch} 变基时 {len(resolved)} 个工厂文件冲突，按 {self.main_branch} 的版本处理")
+        if merged:
+            self.log(f"{batch} 变基时双方都有新增，两边都留：{'、'.join(sorted(merged))}")
         self.log(f"{batch} 已变基到 {self.main_branch} {main_head.strip()[:8]}")
         return True
+
+    def merge_added(self, path: str) -> bool:
+        """冲突文件双方都是在原文上新增的，两边都留并暂存；否则不动它，返回 False。"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            # 变基时 2 是主分支的版本，3 是本批的版本，1 是共同的原文
+            for n in ("1", "2", "3"):
+                p = subprocess.run(["git", "show", f":{n}:{path}"], cwd=self.wt, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                if p.returncode != 0:
+                    return False   # 一边删了，或两边各自新建
+                (Path(tmp) / n).write_bytes(p.stdout)
+            p = subprocess.run(["git", "merge-file", "-p", "--zdiff3", f"--marker-size={MARK_SIZE}", "2", "1", "3"], cwd=tmp,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if not 0 <= p.returncode <= 127:
+            return False
+        try:
+            text = union_added(p.stdout.decode("utf-8"))
+        except UnicodeDecodeError:
+            return False
+        if text is None:
+            return False
+        (self.wt / path).write_bytes(text.encode("utf-8"))
+        return self.sh(["git", "add", "--", path])[0] == 0
 
     # ---------- 四步 ----------
     def step_plan(self, batch: str, note: str) -> str:
@@ -486,6 +601,9 @@ class Autopilot:
                 self.needs_user(batch, f"规划步骤改了不该改的文件：{stray[:5]}")
                 raise Stop(f"{batch} 规划改了契约以外的文件")
         if verdict == "SKIP":
+            # 队列里漏写的依赖：说明里提到的、还没合入的批次，记下来等它
+            named = [b for b in self.known_batches() if b != batch and re.search(rf"(?<![\w-]){re.escape(b)}(?![\w-])", why)]
+            self.extra_deps[batch] = self.unmerged(named)
             self.log(f"{batch} 跳过：{why}")
             return "SKIP"
         if verdict == "NEEDS_USER":
@@ -636,13 +754,19 @@ class Autopilot:
         rc, out = self.sh(["git", "-c", "core.quotepath=false", "diff", "--name-only", f"{self.main_branch}...HEAD"], log=False)
         return [f for f in out.splitlines() if any(f.startswith(p.rstrip("/")) for p in prefixes)]
 
-    def step_merge(self, batch: str) -> None:
+    def step_merge(self, batch: str, again: bool = False) -> bool:
+        """合入返回 True。变基后门禁没过：第一次退回评审步骤修，返回 False；again 时交用户。"""
+        base_file = self.ap / f"rebased-{batch}"   # 变基前的分叉点；变基后的门禁跑过才删，中途被杀重启后照样补跑
         # 同一仓库的几个工作间轮流合入；在主目录上直接提交的工具（例如同步工厂）也拿这把锁
         lock_path = self.lock_dir / f"aif-merge-{self.repo_name}.lock"
         self.lock_dir.mkdir(parents=True, exist_ok=True)
         with open(lock_path, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            moved = self.rebase_main(batch)
+            if self.rebase_main(batch) and not base_file.is_file():
+                base_file.write_text(self.rebased_from, encoding="utf-8")
+            moved = base_file.is_file()
+            if moved:
+                self.rebased_from = base_file.read_text(encoding="utf-8").strip()
             overlap = self.overlap_with_main(self.rebased_from) if moved else set()
             if overlap - {"docs"}:
                 rc, out = runner.gate(self.wt, "quick", "", batch)
@@ -658,8 +782,16 @@ class Autopilot:
                     self.log(f"{batch} {self.main_branch} 新进来的改动和本批不在同一片代码，不重跑 quick 门禁")
             if moved:
                 if rc != 0:
+                    (self.ap / f"fullfail-{batch}.log").write_text(out, encoding="utf-8")
+                    base_file.unlink()     # 评审步骤修完会跑 full 门禁，比这里的 quick 严
+                    if not again and rc != 10:
+                        self.log(f"{batch} 变基到新的 {self.main_branch} 后门禁没过，退回评审步骤修")
+                        self.set_status(batch, "built")
+                        return False
+                    self.stage = "review"
                     self.needs_user(batch, f"变基到新的 {self.main_branch} 后门禁没过", f"```\n{out[-2000:]}\n```")
                     raise Stop(f"{batch} 变基后门禁没过")
+                base_file.unlink()
             hits = self.approval_hits(batch)
             if hits:
                 ma = self.cfg.get("merge_approval") or {}
@@ -683,6 +815,7 @@ class Autopilot:
         self.reset_backlog()
         (self.ap / f"approved-{batch}").unlink(missing_ok=True)
         self.set_status(batch, "merged")
+        return True
 
     # ---------- 主循环 ----------
     def run(self) -> int:
@@ -709,6 +842,8 @@ class Autopilot:
                     self.recover_questions()
                     progressed = self.apply_answers()
                     progressed = self.one_round() or progressed
+                    if not progressed and not qs.waiting(self.wt) and not qs.answered(self.wt):
+                        progressed = self.wait_for_deps()
                 except Stop as e:
                     self.on_stop(str(e))
                     progressed = False
@@ -745,6 +880,8 @@ class Autopilot:
             self.check_pause()
             if st == "":
                 self.stage = "plan"
+                if self.missing_deps(batch):
+                    continue
                 if self.step_plan(batch, note) != "READY":
                     continue
                 st = "planned"
@@ -761,7 +898,12 @@ class Autopilot:
                 self.check_pause()
             if st == "reviewed":
                 self.stage = "merge"
-                self.step_merge(batch)
+                if not self.step_merge(batch):
+                    self.stage = "review"
+                    self.step_review(batch)
+                    self.check_pause()
+                    self.stage = "merge"
+                    self.step_merge(batch, again=True)
                 progressed = True
             if qs.answered(self.wt):
                 return True   # 先处理刚回答的，再从队列头排
@@ -794,10 +936,11 @@ class Autopilot:
         self.banner("自动驾驶停下了", why)
 
     def wait_for_answer(self) -> None:
-        """原地等，直到有能处理的回答；期间要求暂停就退出。"""
+        """原地等，直到有能处理的回答或依赖就绪；期间要求暂停就退出。"""
         ids = "、".join(q["batch"] for q in qs.waiting(self.wt))
         self.log(f"等你定：{ids}；答完自动接着跑")
         qs.set_engine(self.wt, "waiting", ids)
+        missing, checked = self.missing_deps(), time.time()
         while True:
             self.check_pause()
             hold = self.holding()
@@ -806,6 +949,11 @@ class Autopilot:
             # 状态文件被直接删改（临时会话处理过）也接着跑
             if any(q["kind"] != "line" and self.status(q["batch"]) != "needs-user" for q in qs.waiting(self.wt)):
                 break
+            # 等着的依赖合入了，能做的批次先做
+            if missing and not self.held() and time.time() - checked >= DEPS_POLL:
+                checked = time.time()
+                if self.missing_deps() != missing:
+                    break
             time.sleep(2)
         qs.set_engine(self.wt, "running")
 
@@ -824,7 +972,7 @@ PLAN_PROMPT = """你是 ai-factory 队列模式的规划步骤，本次只处理
 {read_first}
 
 按顺序判断，命中就停：
-1. 依赖没就绪：本批依赖的批次还没合入 {main}（看 git log {main} 和代码），或它要用的定稿还没写定 → 不写任何文件，最后一行输出 `AUTOPILOT_PLAN: SKIP <一句话原因>`。
+1. 依赖没就绪：本批依赖的批次还没合入 {main}（看 git log {main} 和代码），或它要用的定稿还没写定 → 不写任何文件，最后一行输出 `AUTOPILOT_PLAN: SKIP <在等的批次编号和一句话原因>`。
 2. 要用户定：本批挡在用户没定过的事上，包括：
 {needs_user}
    → 把每个问题写进 {needs}：问题、推荐（放第一位）、理由、代价、能不能撤回；同时按下面的格式写 {asks}；不写契约和工单；最后一行输出 `AUTOPILOT_PLAN: NEEDS_USER <一句话>`。{self_decide}
@@ -960,12 +1108,9 @@ def collect_status(wt: Path) -> dict:
                "dirty": len(_git(wt, "status", "--porcelain").splitlines()), "autopilot": ap_on, "factory": fac_on,
                "paused": (wt / ".ai-factory/state/PAUSE").exists(), "engine": qs.read_json(ap / "engine.json") or {},
                "queue": [], "last": None, "tasks": {}, "live": None}
-    if (ap / "QUEUE").is_file():
-        for line in (ap / "QUEUE").read_text(encoding="utf-8").splitlines():
-            if line.strip() and not line.lstrip().startswith("#"):
-                b, _, note = line.strip().partition(" ")
-                st = (ap / "status" / b).read_text().strip() if (ap / "status" / b).is_file() else ""
-                d["queue"].append({"batch": b, "note": note.strip(), "status": st})
+    for b, deps, note in read_queue(wt):
+        st = (ap / "status" / b).read_text().strip() if (ap / "status" / b).is_file() else ""
+        d["queue"].append({"batch": b, "deps": deps, "note": note, "status": st})
 
     rows = [m for m in map(_LOG_RE.match, (ap / "LOG.md").read_text(encoding="utf-8").splitlines()) if m] if (ap / "LOG.md").is_file() else []
     if rows:
@@ -1020,6 +1165,8 @@ def print_status(wt: Path) -> int:
         print(f"- 队列：共 {len(d['queue'])} 批，已合入 {merged} 批；进行中 {'、'.join(active) or '无'}；下一批 {nxt}")
     else:
         print("- 队列：没有（这个工作间不走队列模式）")
+    if d["autopilot"] and d["engine"].get("state") == "depends":
+        print(f"- 在等别的批次合入：{d['engine'].get('note')}")
     if d["batch"]:
         t = d["tasks"]
         print(f"- 当前批次 {d['batch']}：工单 {sum(t.values())} 张，完成 {t.get('done', 0)}，待做 {t.get('pending', 0)}"

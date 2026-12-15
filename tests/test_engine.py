@@ -17,7 +17,7 @@ BOX = Path(tempfile.mkdtemp(prefix="aif-test-")).resolve()
 (BOX / "bin").mkdir()
 shutil.copy(SRC / "tests/fake_claude.py", BOX / "bin/claude")
 (BOX / "bin/claude").chmod(0o755)
-os.environ.update(BOX=str(BOX), AIF_HUB_DIR=str(BOX / "hub"), PATH=f"{BOX / 'bin'}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1",
+os.environ.update(BOX=str(BOX), AIF_HUB_DIR=str(BOX / "hub"), AIF_DEPS_POLL="1", PATH=f"{BOX / 'bin'}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1",
                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 # 测试不弹系统通知
 (BOX / "bin/osascript").write_text("#!/bin/sh\n")
@@ -109,6 +109,36 @@ class EngineTest(unittest.TestCase):
         self.assertEqual({q["status"] for q in st["queue"]}, {"merged"})
         fix = next(s for s in st["stats"] if s["batch"] == "Fix")
         self.assertEqual((fix["tickets"], fix["first_pass"], fix["cost"]), (1, 0, 2.0))   # 规划、两次执行、评审各 0.5
+
+    def test_two_lines(self):
+        """双方都是新增的冲突自动合、合完没过门禁退回评审修；依赖在另一条线上的原地等，合入后接着跑。"""
+        repo, wt = self.project("Add", "Skip", "Next [Dep]")
+        (repo / "src/list.txt").write_text("原\n")
+        profile = repo / ".ai-factory/project-profile.yaml"
+        profile.write_text(profile.read_text().replace("autopilot:", '  - "! (grep -q Add src/list.txt && grep -q 撞 src/list.txt)"\nautopilot:', 1))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "清单")
+        other = wt.parent / "wt2"
+        git(repo, "worktree", "add", "-q", "-b", "work2", str(other))
+        (other / ".ai-factory/state/autopilot").mkdir(parents=True)
+        (other / ".ai-factory/state/autopilot/QUEUE").write_text("Dep 说明\n")
+        qs.register_line(other)
+        p = self.start(wt)
+        wait_for(lambda: (qs.read_json(wt / ".ai-factory/state/autopilot/engine.json") or {}).get("state") == "depends", "等依赖")
+        self.assertEqual((repo / "src/list.txt").read_text(), "原\n好\nAdd\n")
+        self.assertEqual((self.calls("review Add"), self.calls("plan Skip"), self.calls("plan Next")), (2, 1, 0))
+        lines = [autopilot.collect_status(w) for w in (wt, other)]
+        self.assertEqual([a["kind"] for a in hub.stuck_deps(lines)], ["deps"])     # 另一条线没在跑
+        self.finish(self.start(other), other)
+        self.finish(p, wt)
+        self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
+        self.assertEqual((self.calls("plan Skip"), self.calls("plan Next")), (2, 1))
+
+    def test_union_only_when_both_added(self):
+        m = autopilot.MARK_SIZE
+        hunk = lambda base: f"头\n{'<' * m} 2\n甲\n{'|' * m} 1\n{base}{'=' * m}\n乙\n{'>' * m} 3\n尾\n"
+        self.assertEqual(autopilot.union_added(hunk("")), "头\n甲\n乙\n尾\n")
+        self.assertIsNone(autopilot.union_added(hunk("原\n")))
 
     def test_killed_then_resumed(self):
         """做到一半全被杀：自动重启，接着半成品做。"""

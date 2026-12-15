@@ -79,7 +79,7 @@ async function act(btn,path,line){btn.disabled=true;try{notes[line]=await post(p
 const notes={},open={};
 function line(l,crash){
   const total=Object.values(l.tasks).reduce((a,b)=>a+b,0),done=l.tasks.done||0,merged=l.queue.filter(q=>q.status==="merged").length;
-  const s=crash?"意外退出了":!l.autopilot?(l.engine.state==="finished"?"这一轮跑完了":"没在跑"):l.paused?"做完手上这一步就暂停":l.engine.state==="waiting"?"在等你定":"在跑";
+  const s=crash?"意外退出了":!l.autopilot?(l.engine.state==="finished"?"这一轮跑完了":"没在跑"):l.paused?"做完手上这一步就暂停":l.engine.state==="waiting"?"在等你定":l.engine.state==="depends"?"在等别的批次合入："+l.engine.note:"在跑";
   const r=l.running[0],on=l.autopilot&&!l.paused;
   const btn=el("button",{textContent:on?"暂停":"启动",onclick:()=>act(btn,on?"/api/pause":"/api/start",l.name)});
   const det=el("details",{open:!!open[l.name],ontoggle:()=>open[l.name]=det.open},el("summary",{textContent:"队列、最近日志和用量"}),

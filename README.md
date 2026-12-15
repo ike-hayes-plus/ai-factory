@@ -8,7 +8,7 @@
 2. 让 Claude 读一遍项目，填好 `CLAUDE.md`（给模型看的规则）和 `.ai-factory/project-profile.yaml`（引擎的配置，字段说明在文件里）。
 3. 写项目的门禁脚本，配进画像的 `verify_commands`，要求见第 3 节。
 4. 用 `git worktree` 建一个工作间，切在工作分支上；主目录停在主分支，只接收快进合入。
-5. 在工作间的 `.ai-factory/state/autopilot/QUEUE` 里一行写一个批次：编号，空格，一句说明。
+5. 在工作间的 `.ai-factory/state/autopilot/QUEUE` 里一行写一个批次：`编号 [依赖的批次 ...] 说明`。想并行就开几个工作间各排一条队列，依赖可以跨队列，没合入就自动等。
 6. `python3 engine/hub.py install` 装本机后台服务，一台机器装一次。
 7. 在工作间里启动：`python3 .ai-factory/engine/autopilot.py`。先放一个小批次真跑一遍，再放开整个队列。
 

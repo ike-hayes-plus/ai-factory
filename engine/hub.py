@@ -60,7 +60,7 @@ def line_alerts(wt: Path, st: dict) -> list[dict]:
     """进程意外退出、很久没进展。id 里带时间，同一次异常编号不变。"""
     eng = st["engine"]
     state, at = eng.get("state"), eng.get("at", "")
-    if state in ("running", "waiting") and not qs.pid_alive(eng.get("pid"), "autopilot.py"):
+    if state in ("running", "waiting", "depends") and not qs.pid_alive(eng.get("pid"), "autopilot.py"):
         return [{"id": f"crash-{wt.name}-{eng.get('pid')}", "kind": "crash", "line": wt.name,
                  "text": "意外退出了，点启动会从断的地方接着跑"}]
     last = st["last"]
@@ -68,6 +68,21 @@ def line_alerts(wt: Path, st: dict) -> list[dict]:
         return [{"id": f"stall-{wt.name}-{last['at']}", "kind": "stall", "line": wt.name,
                  "text": f"已经 {last['minutes']} 分钟没有进展，最后一条：{last['text'][:120]}"}]
     return []
+
+
+def stuck_deps(lines: list[dict]) -> list[dict]:
+    """等别的批次合入、但那个批次没有人在做的线：对方的线没在跑、那一批先放着了，或几条线互相等。"""
+    out = []
+    waits = lambda st: st["autopilot"] and st["engine"].get("state") == "depends"
+    for st in filter(waits, lines):
+        for dep in filter(None, (st["engine"].get("note") or "").split("、")):
+            owners = [(o, q) for o in lines for q in o["queue"] if q["batch"] == dep and q["status"] != "merged"]
+            for o, q in owners[:1]:
+                if not o["autopilot"] or q["status"] == "on-hold" or waits(o):
+                    why = "先放着了" if q["status"] == "on-hold" else "所在的线也在等别的批次" if o["autopilot"] else "所在的线没在跑"
+                    out.append({"id": f"deps-{st['name']}-{dep}-{st['engine'].get('at')}", "kind": "deps", "line": st["name"],
+                                "text": f"在等 {dep} 合入，但它{why}（{o['name']}）"})
+    return out
 
 
 def scan() -> dict:
@@ -90,6 +105,7 @@ def scan() -> dict:
             elif q["answer"]:
                 item.update(answer=qs.answer_text(q), at=q["answer"]["at"], via=q["answer"]["via"])
                 recent.append(item)
+    alerts += stuck_deps(lines)
     recent.sort(key=lambda q: q["at"], reverse=True)
     waiting.sort(key=lambda q: q["created"])
     return {"at": qs.now(), "lines": lines, "alerts": alerts, "waiting": waiting, "recent": recent[:10]}
@@ -446,6 +462,8 @@ def cmd_status() -> int:
         state = ("已要求暂停，正在收尾" if st["paused"] else "在跑") if st["autopilot"] else "没在跑"
         if st["autopilot"] and st["engine"].get("state") == "waiting":
             state = "停着等你定"
+        elif st["autopilot"] and st["engine"].get("state") == "depends":
+            state = f"在等别的批次合入（{st['engine'].get('note')}）"
         print(f"\n■ {st['name']}：{state}")
         print(f"  批次：合入 {merged}/{len(st['queue'])}" + (f"，当前 {st['batch']}，工单完成 {st['tasks'].get('done', 0)}/{sum(st['tasks'].values())}" if st["batch"] else ""))
         for r in st["running"]:
