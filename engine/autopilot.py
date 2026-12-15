@@ -967,7 +967,8 @@ _LOG_RE = re.compile(r"^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (.*)$")
 
 
 def _git(wt: Path, *args: str) -> str:
-    p = subprocess.run(["git", "-C", str(wt), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    # 只读查看不去抢 index.lock，免得和工厂的提交撞上
+    p = subprocess.run(["git", "--no-optional-locks", "-C", str(wt), *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
