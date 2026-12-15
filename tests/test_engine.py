@@ -136,9 +136,11 @@ class EngineTest(unittest.TestCase):
 
     def test_union_only_when_both_added(self):
         m = autopilot.MARK_SIZE
-        hunk = lambda base: f"头\n{'<' * m} 2\n甲\n{'|' * m} 1\n{base}{'=' * m}\n乙\n{'>' * m} 3\n尾\n"
+        hunk = lambda base, main="甲", mine="乙": f"头\n{'<' * m} 2\n{main}\n{'|' * m} 1\n{base}{'=' * m}\n{mine}\n{'>' * m} 3\n尾\n"
         self.assertEqual(autopilot.union_added(hunk("")), "头\n甲\n乙\n尾\n")
         self.assertIsNone(autopilot.union_added(hunk("原\n")))
+        self.assertEqual(autopilot.union_added(hunk("版本 v6.9\n", "版本 v6.10", "版本 v6.9.1")), None)
+        self.assertEqual(autopilot.union_added(hunk("版本 v6.8\n", "版本 v6.10", "版本 v6.9")), "头\n版本 v6.10\n尾\n")
 
     def test_killed_then_resumed(self):
         """做到一半全被杀：自动重启，接着半成品做。"""

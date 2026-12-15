@@ -70,8 +70,19 @@ def read_queue(wt: Path) -> list[tuple[str, list[str], str]]:
     return rows
 
 
+def newer_version(base: list[str], main: list[str], mine: list[str]) -> str | None:
+    """三方都是同一行、只差版本号和日期（文档头上的"版本 v6.20 · 日期"）：取较新的一边；不是这种情况返回 None。"""
+    if not (len(base) == len(main) == len(mine) == 1 and re.search(r"\bv\d+\.\d+", base[0])):
+        return None
+    shape = lambda line: re.sub(r"\d+", "0", line.strip())
+    if not shape(base[0]) == shape(main[0]) == shape(mine[0]):
+        return None
+    return max(main[0], mine[0], key=lambda line: [int(n) for n in re.findall(r"\d+", line)])
+
+
 def union_added(text: str) -> str | None:
-    """合并结果里的冲突段（zdiff3 格式）双方都是新增的，两边都留、主分支的在前；有一段改到了原有内容就返回 None。"""
+    """合并结果里的冲突段（zdiff3 格式）双方都是新增的，两边都留、主分支的在前；只差版本号的取较新的。
+    有一段改到了别的原有内容就返回 None。"""
     out: list[str] = []
     part, main, base, mine = "", [], [], []
     for line in text.splitlines(keepends=True):
@@ -84,7 +95,10 @@ def union_added(text: str) -> str | None:
             part = "mine"
         elif part == "mine" and mark == ">" * MARK_SIZE:
             if "".join(base).strip():
-                return None
+                newer = newer_version(base, main, mine)
+                if newer is None:
+                    return None
+                main, mine = [], [newer]
             if main and not main[-1].endswith("\n"):
                 main[-1] += "\n"
             out += main + mine
