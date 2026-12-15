@@ -82,13 +82,14 @@ function line(l,crash){
   const s=crash?"意外退出了":!l.autopilot?(l.engine.state==="finished"?"这一轮跑完了":"没在跑"):l.paused?"做完手上这一步就暂停":l.engine.state==="waiting"?"在等你定":"在跑";
   const r=l.running[0],on=l.autopilot&&!l.paused;
   const btn=el("button",{textContent:on?"暂停":"启动",onclick:()=>act(btn,on?"/api/pause":"/api/start",l.name)});
-  const det=el("details",{open:!!open[l.name],ontoggle:()=>open[l.name]=det.open},el("summary",{textContent:"队列和最近日志"}),
-    el("ul",{},...l.queue.map(q=>el("li",{textContent:q.batch+" "+(ST[q.status]??q.status)+(q.note?"："+q.note:"")}))),el("ul",{},...l.log.slice().reverse().map(t=>el("li",{textContent:t}))));
+  const det=el("details",{open:!!open[l.name],ontoggle:()=>open[l.name]=det.open},el("summary",{textContent:"队列、最近日志和用量"}),
+    el("ul",{},...l.queue.map(q=>el("li",{textContent:q.batch+" "+(ST[q.status]??q.status)+(q.note?"："+q.note:"")}))),el("ul",{},...l.log.slice().reverse().map(t=>el("li",{textContent:t}))),
+    l.stats.length?el("ul",{},...l.stats.slice(-5).reverse().map(s=>el("li",{textContent:s.batch+"：做完 "+s.tickets+" 张工单，一次通过 "+s.first_pass+" 张；Claude "+Math.round(s.claude_minutes)+" 分钟，门禁 "+Math.round(s.gate_minutes)+" 分钟，排队 "+Math.round(s.wait_minutes)+" 分钟；用量折合 $"+s.cost}))):null);
   return el("div",{className:"card"},el("div",{className:"row"},el("div",{},el("h3",{textContent:l.name+"："+s}),
     el("div",{className:"meta",textContent:"已合入 "+merged+" / "+l.queue.length+" 批"+(l.batch?"，当前 "+l.batch+" 做完 "+done+" / "+total+" 张工单":"")})),btn),
     total?el("progress",{max:total,value:done,ariaLabel:"工单进度"}):null,
-    r?el("p",{textContent:"正在做 "+r.id+"："+r.title.replace(l.batch+" ","")+(r.minutes!=null?"（"+r.minutes+" 分钟，"+r.phase+"）":"")}):l.last?el("p",{className:"meta",textContent:l.last.minutes+" 分钟前："+l.last.text}):null,
-    ...l.running.flatMap(x=>x.warns).map(w=>el("div",{className:"warn",textContent:w})),
+    r?el("p",{textContent:"正在做 "+r.id+"："+r.title.replace(l.batch+" ","")}):!l.live&&l.last?el("p",{className:"meta",textContent:l.last.minutes+" 分钟前："+l.last.text}):null,
+    l.live?el("p",{className:"meta",textContent:"此刻："+l.live.text}):null,
     notes[l.name]?el("p",{className:"msg",textContent:notes[l.name]}):null,det);
 }
 let last="";

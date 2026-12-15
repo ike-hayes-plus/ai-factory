@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""引擎回归测试：python3 tests/test_engine.py。改了 engine/ 或 scripts/ 才跑；用假的 claude（fake_claude.py），不花用量。"""
+import fcntl
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parent.parent
+BOX = Path(tempfile.mkdtemp(prefix="aif-test-")).resolve()
+(BOX / "bin").mkdir()
+shutil.copy(SRC / "tests/fake_claude.py", BOX / "bin/claude")
+(BOX / "bin/claude").chmod(0o755)
+os.environ.update(BOX=str(BOX), AIF_HUB_DIR=str(BOX / "hub"), PATH=f"{BOX / 'bin'}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1",
+                  GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+# 测试不弹系统通知
+(BOX / "bin/osascript").write_text("#!/bin/sh\n")
+(BOX / "bin/osascript").chmod(0o755)
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(SRC / "engine"))
+import autopilot  # noqa: E402
+import hub  # noqa: E402
+import questions as qs  # noqa: E402
+import runner  # noqa: E402
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+
+
+def wait_for(cond, what: str, seconds: int = 40):
+    end = time.time() + seconds
+    while time.time() < end:
+        got = cond()
+        if got:
+            return got
+        time.sleep(0.2)
+    raise AssertionError(f"等不到：{what}")
+
+
+class EngineTest(unittest.TestCase):
+    def project(self, *batches: str) -> tuple[Path, Path]:
+        """建一个接好工厂的项目，返回 (主目录, 工作间)。"""
+        root = BOX / self._testMethodName
+        repo, wt = root / "repo", root / "wt"
+        for d in ("docs", "src"):
+            (repo / d).mkdir(parents=True)
+            (repo / d / ".keep").touch()
+        (repo / "README.md").write_text("原文\n")
+        (repo / "critical.txt").write_text("key\n")
+        subprocess.run(["bash", str(SRC / "sync.sh"), str(repo)], check=True, stdout=subprocess.DEVNULL)
+        (repo / ".ai-factory/engine/old.py").write_text("1\n")
+        (repo / ".ai-factory/project-profile.yaml").write_text(
+            'verify_commands:\n  - "! grep -rq 坏 src"\nautopilot:\n  lock_dir: "%s"\n  merge_approval:\n    paths_file: "critical.txt"\n' % (root / "locks"))
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "初始")
+        git(repo, "worktree", "add", "-q", "-b", "work", str(wt))
+        (wt / ".ai-factory/state/autopilot").mkdir(parents=True)
+        (wt / ".ai-factory/state/autopilot/QUEUE").write_text("# 队列\n" + "".join(f"{b} 说明\n" for b in batches))
+        return repo, wt
+
+    def start(self, wt: Path) -> subprocess.Popen:
+        out = open(wt.parent / "console.log", "a")
+        p = subprocess.Popen([sys.executable, ".ai-factory/engine/autopilot.py"], cwd=wt, stdout=out, stderr=out, start_new_session=True)
+        out.close()
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
+        return p
+
+    def question(self, wt: Path, batch: str) -> dict:
+        return wait_for(lambda: next((q for q in qs.waiting(wt) if q["batch"] == batch), None), f"{batch} 的问题")
+
+    def choose(self, wt: Path, batch: str, option: int = 0) -> None:
+        qs.answer(wt, self.question(wt, batch)["id"], [{"option": option}], "测试")
+
+    def finish(self, p: subprocess.Popen, wt: Path) -> None:
+        self.assertEqual(p.wait(60), 0, (wt.parent / "console.log").read_text()[-3000:])
+
+    def calls(self, what: str) -> int:
+        return (BOX / "calls").read_text().splitlines().count(what)
+
+    def test_ask_answer_and_merge(self):
+        """规划要人定、工单阻塞，答完都从该接的那一步续跑，最后全部合入。"""
+        repo, wt = self.project("Ask", "Stop", "Fix")
+        # 工作分支改过、主分支删掉的工厂文件：变基以主分支为准
+        (wt / ".ai-factory/engine/old.py").write_text("2\n")
+        git(wt, "commit", "-qam", "旧的同步")
+        git(repo, "rm", "-q", ".ai-factory/engine/old.py")
+        git(repo, "commit", "-qm", "新的同步")
+        p = self.start(wt)
+        self.assertEqual([o["label"] for o in self.question(wt, "Stop")["asks"][0]["options"]], ["补白名单", "先不做"])
+        self.assertFalse((wt / "src/stray.txt").exists())
+        self.choose(wt, "Ask")       # Stop 还占着分支，Ask 先记着
+        self.choose(wt, "Stop")
+        self.finish(p, wt)
+        self.assertEqual((repo / "src/Stop2.txt").read_text(), "做了一半")
+        self.assertEqual((repo / "src/Fix.txt").read_text(), "好")
+        self.assertTrue((repo / "docs/decision.md").exists() and (repo / "src/Ask.txt").exists())
+        self.assertEqual((repo / "README.md").read_text(), "原文\n")
+        self.assertFalse((repo / ".ai-factory/engine/old.py").exists())
+        self.assertEqual((self.calls("plan Stop"), self.calls("answer Ask"), self.calls("ticket Fix")), (1, 2, 2))
+        st = autopilot.collect_status(wt)
+        self.assertEqual({q["status"] for q in st["queue"]}, {"merged"})
+        fix = next(s for s in st["stats"] if s["batch"] == "Fix")
+        self.assertEqual((fix["tickets"], fix["first_pass"], fix["cost"]), (1, 0, 2.0))   # 规划、两次执行、评审各 0.5
+
+    def test_killed_then_resumed(self):
+        """做到一半全被杀：报异常；重启后接着半成品做。"""
+        repo, wt = self.project("Kill")
+        p = self.start(wt)
+        wait_for(lambda: (wt / "src/Kill.txt").exists(), "工单做到一半")
+        live = wait_for(lambda: autopilot.collect_status(wt)["live"], "实时动态")
+        self.assertIn("读 b.txt", live["text"])
+        claude = subprocess.run(["pgrep", "-f", f"{BOX}/bin/claude.*Kill-01"], stdout=subprocess.PIPE, text=True).stdout.split()
+        os.killpg(p.pid, signal.SIGKILL)
+        for pid in claude:
+            os.kill(int(pid), signal.SIGKILL)
+        p.wait()
+        self.assertEqual([a["kind"] for a in hub.line_alerts(wt, autopilot.collect_status(wt))], ["crash"])
+        self.finish(self.start(wt), wt)
+        self.assertEqual((repo / "src/Kill.txt").read_text(), "做了一半，做完")
+
+    def test_approval_and_pause(self):
+        """改到关键目录要确认才合入；等待时能暂停，重启后问题还在。"""
+        repo, wt = self.project("Key")
+        p = self.start(wt)
+        self.assertEqual(self.question(wt, "Key")["kind"], "approval")
+        (wt / ".ai-factory/state/PAUSE").touch()
+        self.finish(p, wt)
+        self.assertFalse((repo / "key").exists())
+        p = self.start(wt)
+        self.choose(wt, "Key")
+        self.finish(p, wt)
+        self.assertTrue((repo / "key/k.txt").exists())
+        self.assertEqual(self.calls("review Key"), 1)
+
+    def test_time_limit_excludes_queueing(self):
+        """排队等构建锁不算工时；真卡死的到时限连子进程一起停掉。"""
+        _, wt = self.project()
+        ask = lambda prompt: runner.claude(wt, prompt, tools=[], model="", timeout=3, batch="T", item="T", log=BOX / "t.log")
+        lock = open(BOX / "lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        threading.Timer(7, lock.close).start()
+        began = time.time()
+        rc, out, _ = ask("排队")
+        self.assertEqual((rc, out), (0, "ok"))
+        self.assertGreater(runner.waited(wt, began), 5)
+        rc, out, _ = ask("卡死")
+        self.assertEqual(rc, 124)
+        self.assertEqual(subprocess.run(["pgrep", "-f", f"{BOX}/bin/claude"]).returncode, 1)
+
+    def test_first_answer_wins(self):
+        _, wt = self.project()
+        q = qs.create(wt, "A", "plan", "decision", "t", [{"question": "q", "options": [{"label": "a"}, {"label": "b"}]}])
+        results = []
+
+        def one(i: int) -> None:
+            try:
+                qs.answer(wt, q["id"], [{"option": i % 2}], "测试")
+                results.append(True)
+            except qs.AnswerError:
+                results.append(False)
+
+        ts = [threading.Thread(target=one, args=(i,)) for i in range(5)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(results.count(True), 1)
+
+    def test_diff_guard(self):
+        """白名单外的改动、疑似密钥过不了门禁。"""
+        _, wt = self.project()
+        gate = lambda allow: subprocess.run(["bash", runner.GATE, "quick", allow], cwd=wt, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).returncode
+        (wt / "src/a.txt").write_text("ike-task-scheduler-service-implementation")
+        self.assertEqual((gate("src"), gate("docs"), gate("")), (0, 1, 1))
+        (wt / "src/a.txt").write_text("key = sk-" + "a" * 24)
+        self.assertEqual(gate("src"), 1)
+
+
+if __name__ == "__main__":
+    try:
+        unittest.main(verbosity=1)
+    finally:
+        shutil.rmtree(BOX, ignore_errors=True)

@@ -1,100 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  echo "DIFF_GUARD_SKIP: 当前目录非 Git 仓库"
-  exit 0
-fi
-
-STAGED_AND_UNTRACKED="$( {
-  git -c core.quotepath=false diff --name-only
-  git -c core.quotepath=false diff --cached --name-only
+# 查未提交的改动：不能有疑似密钥，不能超出白名单（第一个参数，空格分隔；不给就是不许有未提交的改动）。
+# 工单开始前就有的改动（runtime/preexisting.list）、状态和运行目录不算。
+CHANGED="$( {
+  git -c core.quotepath=false diff --name-only HEAD
   git -c core.quotepath=false ls-files --others --exclude-standard
-} | sed 's/^"//; s/"$//' | sort -u )"
-
-[ -z "$STAGED_AND_UNTRACKED" ] && { echo "DIFF_GUARD_OK (无变更)"; exit 0; }
-
+} | sort -u )"
+read -r -a ALLOW <<< "${1:-}" || true
 PRE_FILE=".ai-factory/runtime/preexisting.list"
 
 while IFS= read -r file; do
-  [ -f "$file" ] || continue
-  case "$file" in
-    *.png|*.jpg|*.jpeg|*.gif|*.ico|*.woff*|*.jar|*.class|*.lock|*.svg|*.map) continue ;;
-  esac
-  if grep -Enq '(AKIA[0-9A-Z]{16}|-----BEGIN (RSA|EC|OPENSSH|DSA|PGP|PRIVATE) KEY-----|sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{30,}|xox[baprs]-[a-zA-Z0-9-]{10,})' "$file"; then
+  [ -n "$file" ] || continue
+  if [ -f "$file" ] && grep -EIq '(AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY|(^|[^a-zA-Z0-9])sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{30,}|xox[baprs]-[a-zA-Z0-9-]{10,})' "$file"; then
     echo "DIFF_GUARD_FAIL: 疑似硬编码密钥于文件 $file" >&2
     exit 1
   fi
-done <<< "$STAGED_AND_UNTRACKED"
-
-ALLOW_RAW="${1:-}"
-LEVEL="${2:-quick}"
-
-is_control_plane_path() {
-  case "$1" in
-    .ai-factory/hooks/*|.ai-factory/scripts/*|.ai-factory/engine/*|.ai-factory/rules/*|.ai-factory/skills/*|.ai-factory/contracts/*|.ai-factory/templates/*|.ai-factory/project-profile.yaml|.ai-factory/PROJECT_BASELINE.md|.claude/*|CLAUDE.md)
-      return 0
-      ;;
-  esac
-  return 1
-}
-
-if [ -n "$ALLOW_RAW" ]; then
-  IFS=' ' read -r -a ALLOW_LIST <<< "$ALLOW_RAW"
-  while IFS= read -r file; do
-    [ -z "$file" ] && continue
-    if [ -f "$PRE_FILE" ] && grep -qxF "$file" "$PRE_FILE"; then
-      continue
-    fi
-    case "$file" in
-      .ai-factory/state/*|.ai-factory/runtime/*) continue ;;
-    esac
-    matched=0
-    for prefix in "${ALLOW_LIST[@]}"; do
-      [ -z "$prefix" ] && continue
-      norm_prefix="${prefix%/}"
-      if [ "$file" = "$norm_prefix" ] || [[ "$file" == "$norm_prefix/"* ]]; then
-        matched=1
-        break
-      fi
-    done
-    if [ "$matched" -eq 0 ]; then
-      echo "DIFF_GUARD_FAIL: 文件 [$file] 超出工单允许修改白名单 [$ALLOW_RAW]" >&2
-      exit 1
-    fi
-  done <<< "$STAGED_AND_UNTRACKED"
-else
-  PROTECTED=""
-  if command -v python3 >/dev/null 2>&1 && [ -f ".ai-factory/scripts/profile_helper.py" ]; then
-    PROTECTED="$(python3 .ai-factory/scripts/profile_helper.py protected-paths 2>/dev/null || true)"
+  case "$file" in .ai-factory/state/*|.ai-factory/runtime/*) continue ;; esac
+  if [ -f "$PRE_FILE" ] && grep -qxF "$file" "$PRE_FILE"; then continue; fi
+  ok=0
+  for prefix in ${ALLOW[@]+"${ALLOW[@]}"}; do
+    prefix="${prefix%/}"
+    if [ "$file" = "$prefix" ] || [[ "$file" == "$prefix/"* ]]; then ok=1; break; fi
+  done
+  if [ "$ok" -eq 0 ]; then
+    echo "DIFF_GUARD_FAIL: 文件 [$file] 超出允许修改的范围 [${1:-无，应当都已提交}]" >&2
+    exit 1
   fi
-  while IFS= read -r file; do
-    [ -z "$file" ] && continue
-    if [ -f "$PRE_FILE" ] && grep -qxF "$file" "$PRE_FILE"; then
-      continue
-    fi
-    case "$file" in
-      .ai-factory/state/*|.ai-factory/runtime/*) continue ;;
-    esac
-    if [ "$LEVEL" != "full" ]; then
-      echo "DIFF_GUARD_FAIL: quick 门禁缺少 allowed_paths 白名单，拒绝放行变更 [$file]" >&2
-      exit 1
-    fi
-    if is_control_plane_path "$file"; then
-      echo "DIFF_GUARD_FAIL: 文件 [$file] 属于受保护控制面路径，禁止未经授权修改" >&2
-      exit 1
-    fi
-    if [ -n "$PROTECTED" ]; then
-      while IFS= read -r pp; do
-        [ -z "$pp" ] && continue
-        norm_pp="${pp%/}"
-        if [ "$file" = "$norm_pp" ] || [[ "$file" == "$norm_pp/"* ]]; then
-          echo "DIFF_GUARD_FAIL: 文件 [$file] 命中受保护路径 [$pp]" >&2
-          exit 1
-        fi
-      done <<< "$PROTECTED"
-    fi
-  done <<< "$STAGED_AND_UNTRACKED"
-fi
-
+done <<< "$CHANGED"
 echo "DIFF_GUARD_OK"

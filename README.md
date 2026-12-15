@@ -1,27 +1,47 @@
-# AI 研发工厂（V1.0 底座）
+# ai-factory
 
-独立工厂源目录（~/code/ai-factory），用于向各项目同步规则、技能、钩子、门禁脚本与调度引擎，按项目目录隔离并保护各自状态与配置不被覆盖。
+让 Claude Code 在无人值守时按批次做开发：起草契约、拆工单、逐张实现、过门禁、评审、合入。只有要人定的事才停下来问。
 
-## 1. 接入项目标准三步
-1. 同步底座：bash ~/code/ai-factory/sync.sh "$(pwd)"
-2. 初始化画像：bash ~/code/ai-factory/init-profile.sh "$(pwd)"（绿田套模板；存量有规则则提取优化，无规则则套安全模板）
-3. 填好 .ai-factory/state/BACKLOG.yaml 后启动：bash ~/code/ai-factory/run-factory.sh "$(pwd)"
+## 1. 接入一个项目
 
-## 2. 核心控制机制
-- 门禁与护栏：PreToolUse / PostToolUse Hooks + env-check.sh / env-reset.sh / diff-guard.sh / gate.sh
-- 熔断与阻塞：同根因修不过、执行者声明做不了、超时与中断续做，见 `rules/workflow.md` 第 3 条；工单粒度见第 5 条；门禁范围和不重复构建见第 6 条；操作工厂的会话见第 7 条
-- 队列模式（自动驾驶）：`python3 .ai-factory/engine/autopilot.py [工作间]`，按 `.ai-factory/state/autopilot/QUEUE` 一批接一批地规划、跑工厂、评审、合入；项目专属内容写在画像的 `autopilot` 一节；进度看 `python3 .ai-factory/engine/autopilot.py --status [工作间]`（当前工单做了多久、超时预警）
-- 待办页和看门狗：`python3 <ai-factory 目录>/engine/hub.py install` 在本机装一次后台服务，管所有跑队列模式的工作间。等用户定的事、异常、进度都在一个网页上（`hub.py open`），答完队列模式自动接着跑；没有网页时用 `hub.py answer` 在终端里答。崩溃和卡死由它主动提醒。用法见 `engine/hub.py` 文件头
-- Git 策略：单工单门禁绿后仅提交本工单变更（不误提交用户原有未暂存改动）；受保护分支禁止自动推送
-- 换会话续接：状态持久化在 .ai-factory/state/TASK_STATE.md 与 BACKLOG.yaml，随时可接续
+1. `bash <ai-factory 目录>/sync.sh <项目目录>`。工厂更新后重跑同一条命令。
+2. 让 Claude 读一遍项目，填好 `CLAUDE.md`（给模型看的规则）和 `.ai-factory/project-profile.yaml`（引擎的配置，字段说明在文件里）。
+3. 写项目的门禁脚本，配进画像的 `verify_commands`，要求见第 3 节。
+4. 用 `git worktree` 建一个工作间，切在工作分支上；主目录停在主分支，只接收快进合入。
+5. 在工作间的 `.ai-factory/state/autopilot/QUEUE` 里一行写一个批次：编号，空格，一句说明。
+6. `python3 engine/hub.py install` 装本机后台服务，一台机器装一次。
+7. 在工作间里启动：`python3 .ai-factory/engine/autopilot.py`。先放一个小批次真跑一遍，再放开整个队列。
 
+## 2. 日常操作
 
-## 补充：规则模板与初始化（init-profile.sh）
-- 绿田或自动识别：bash ~/code/ai-factory/init-profile.sh "$(pwd)"（默认 Java/Spring + React 全栈模板并探测本机工具版本）
-- 存量项目（existing）：无论是否已有规则文件，优先调用 Claude 只读扫描仓库并总结生成统一格式的 `.ai-factory/project-profile.yaml` 与 `.ai-factory/PROJECT_BASELINE.md`；无 `claude` CLI 时回退套用 `brownfield-safe.yaml` 安全模板
+- **待办页**（`engine/hub.py open`）是唯一的收件处：要人定的事、异常、进度、用量都在上面，启动和暂停也在上面点。答完自动接着跑。没有浏览器时用 `hub.py answer`。
+- 暂停用页面按钮或 `touch .ai-factory/state/PAUSE`，做完手上这一步才停。不直接杀进程。
+- `autopilot.py --status` 看进度，`--stats` 看每批的用时、一次通过率和用量。换模型、改提示词前后用它对比。
+- 有常驻的总控会话时，它在后台挂 `hub.py watch`，有新事才醒来说一句，说完重新挂上。用户在对话里答的，用 `AIF_VIA=对话 hub.py answer` 记进去。只转达用户明确说的决定；合入前确认（kind=approval）由用户自己在页面上点。
+- 同一处被门禁拦两次以上、确认是门禁自己的问题，停下告诉用户，不绕开、不加豁免。
 
+## 3. 门禁脚本怎么写
 
-## 3. Claude 交互起手提示词模板
-在目标项目同步并初始化后启动 `claude`，直接发送：
+引擎通过 `gate.sh` 调用它，`AIF_GATE_LEVEL` 是级别（每张工单跑 `quick`，整批收尾跑 `full`），`AIF_ALLOW_PATHS` 是白名单。只构建该构建的，不重复构建：
 
-> 请先读取 `CLAUDE.md`、`.ai-factory/project-profile.yaml` 与 `.ai-factory/state/BACKLOG.yaml`（存量项目先只读扫描核心目录生成 `.ai-factory/PROJECT_BASELINE.md`）。需求：【贴需求】。先查重与冲突，起草契约写入 `.ai-factory/contracts/` 供确认冻结；确认后再拆工单写入 `.ai-factory/state/BACKLOG.yaml`（含 `depends_on`、`allowed_paths`、`out_of_scope`、`acceptance`），暂不直接改业务代码。
+- **范围**：quick 只构建改动的模块，跳过重检查；full 再加下游，检查全开。判断不了范围、只能全量的，退出码 10 并写明 `NEED_FULL`，由用户定。
+- **上游构件**：本机装好的上游构件和基准的构建输入内容一致就直接用，不重建。按内容比，不按提交先后比。
+- **缓存**：quick 的构建缓存和 full 分开存，full 不能命中 quick 跳过了检查的结果。只跑部分用例的步骤不存缓存。
+- **结果复用**：同一基准、同一份代码、同一条命令已通过的，不再跑。
+- **排队**：构建用 `scripts/with_lock.py` 包起来。多个工作间可以同时跑，排队时间不算进工单时限。
+
+## 4. 目录
+
+| 位置 | 内容 |
+| :--- | :--- |
+| `engine/autopilot.py` | 队列模式：规划、做工单、评审、合入 |
+| `engine/factory.py` | 做一批工单 |
+| `engine/runner.py` | 调用 Claude、跑门禁，记实时动态和用量 |
+| `engine/hub.py`、`questions.py` | 待办页、看门狗，问题和答案的存取 |
+| `rules/core.md` | 每次会话都加载的规则 |
+| `rules/planning.md` | 起草契约和拆工单的规则，规划时才读 |
+| `tests/` | 引擎的回归测试 |
+
+## 5. 改工厂自己
+
+通用的改进先改这里，再同步到各项目。改了 `engine/`、`scripts/` 才跑一次 `python3 tests/test_engine.py`，它用假的 `claude`，不花用量。测试只覆盖会让流水线走错的主要路径，修了真实出过的问题才加用例。

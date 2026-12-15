@@ -1,0 +1,244 @@
+"""执行一步：调用 Claude 或跑门禁。工厂和队列模式共用。
+
+- 实时动态：正在做什么写进 .ai-factory/runtime/live.json，待办页和 --status 读它。
+- 运行记录：每一步完成后往 .ai-factory/state/runs.jsonl 追加一行（用时、排队、用量、是否通过），--stats 汇总它。
+- 时限：排队等构建锁的时间（scripts/with_lock.py 记下的）不算。
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from questions import now, pid_alive, read_json, write_json
+
+LIVE = ".ai-factory/runtime/live.json"
+RUNS = ".ai-factory/state/runs.jsonl"
+WAITS = ".ai-factory/runtime/lock-wait"
+GATE = ".ai-factory/scripts/gate.sh"
+GATE_TOOL = f"Bash(bash {GATE}:*)"
+
+
+def sh(cmd: list[str], cwd: Path) -> tuple[int, str]:
+    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    return p.returncode, p.stdout
+
+
+# ---------- 排队时间 ----------
+def _waits(root: Path) -> list[tuple[float, float | None]]:
+    out = []
+    for f in (root / WAITS).glob("*.json"):
+        d = read_json(f)
+        if not isinstance(d, dict):
+            continue
+        if d.get("end"):
+            out.append((d["start"], d["end"]))
+        elif pid_alive(d.get("pid"), "with_lock.py"):
+            out.append((d["start"], None))
+    return sorted(out, key=lambda w: w[0])
+
+
+def waited(root: Path, since: float) -> float:
+    """从 since 到现在排队等构建锁的秒数；同时排的几个只算一份。"""
+    total, covered = 0.0, since
+    for start, end in _waits(root):
+        start, end = max(start, covered), end or time.time()
+        if end > start:
+            total += end - start
+            covered = end
+    return total
+
+
+def queueing(root: Path) -> bool:
+    return any(end is None for _, end in _waits(root))
+
+
+# ---------- 实时动态和运行记录 ----------
+def set_live(root: Path, **data) -> None:
+    write_json(root / LIVE, {"pid": os.getpid(), "at": time.time(), **data})
+
+
+def record(root: Path, started: float, **data) -> None:
+    wait = waited(root, started)
+    row = {"at": now(), **data, "seconds": round(time.time() - started - wait), "wait_seconds": round(wait)}
+    f = root / RUNS
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f, "a", encoding="utf-8") as out:
+        out.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def runs(root: Path) -> list[dict]:
+    f = root / RUNS
+    return [json.loads(l) for l in f.read_text(encoding="utf-8").splitlines() if l.strip()] if f.is_file() else []
+
+
+def stats(root: Path) -> list[dict]:
+    """按批次汇总，按出现先后排。"""
+    out: dict[str, dict] = {}
+    for r in runs(root):
+        s = out.setdefault(r["batch"], {"batch": r["batch"], "tickets": 0, "first_pass": 0, "claude_minutes": 0.0,
+                                        "gate_minutes": 0.0, "wait_minutes": 0.0, "output_tokens": 0, "cost": 0.0, "models": set()})
+        s["wait_minutes"] += r["wait_seconds"] / 60
+        if r["step"] == "gate":
+            s["gate_minutes"] += r["seconds"] / 60
+            continue
+        s["claude_minutes"] += r["seconds"] / 60
+        s["output_tokens"] += r["output_tokens"]
+        s["cost"] += r["cost"]
+        if r["step"] == "ticket":
+            s["models"].add(r["model"])
+            if r["ok"]:
+                s["tickets"] += 1
+                s["first_pass"] += r["attempt"] == 1
+    for s in out.values():
+        s["models"] = sorted(s["models"])
+    return list(out.values())
+
+
+# ---------- 门禁 ----------
+def gate(root: Path, level: str, allow: str, batch: str, item: str = "") -> tuple[int, str]:
+    started = time.time()
+    set_live(root, batch=batch, item=item, doing=f"跑 {level} 门禁", started=started)
+    p = subprocess.run(["bash", GATE, level, allow], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, errors="replace")
+    record(root, started, step="gate", batch=batch, item=item, level=level, ok=p.returncode == 0)
+    return p.returncode, p.stdout
+
+
+# ---------- Claude ----------
+def _describe(tool: str, args: dict) -> str:
+    """把一次工具调用说成一句话。"""
+    name = Path(str(args.get("file_path") or args.get("path") or "")).name
+    if tool in ("Edit", "Write", "NotebookEdit"):
+        return f"改 {name}"
+    if tool == "Read":
+        return f"读 {name}"
+    if tool in ("Grep", "Glob"):
+        return f"搜索 {str(args.get('pattern') or '')[:60]}"
+    if tool == "Bash":
+        cmd = str(args.get("command") or "")
+        return "自己跑门禁" if GATE in cmd else "执行 " + " ".join(cmd.split())[:80]
+    if tool in ("Agent", "Task"):
+        return f"派子代理：{str(args.get('description') or '')[:60]}"
+    return tool
+
+
+class _Stream:
+    """读 claude 的 stream-json 输出：记下最后在做什么、结论和用量。"""
+
+    def __init__(self) -> None:
+        self.doing, self.tools, self.final, self.rc = "启动", 0, "", None
+        self.steps: list[str] = []
+        self.texts: list[str] = []
+        self.other: list[str] = []      # 不是 JSON 的行：命令行参数、登录之类的报错
+        self.by_message: dict[str, dict] = {}
+        self.models: dict = {}
+        self.turns = 0
+
+    def feed(self, line: str) -> None:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            self.other.append(line)
+            return
+        if not isinstance(d, dict):
+            return
+        if d.get("type") == "result":
+            self.rc = 1 if d.get("is_error") else 0
+            self.final, self.models = str(d.get("result") or ""), d.get("modelUsage") or {}
+            self.turns = int(d.get("num_turns") or 0)
+        elif d.get("type") == "assistant":
+            msg = d.get("message") or {}
+            self.by_message[str(msg.get("id"))] = msg.get("usage") or {}
+            for part in msg.get("content") or []:
+                if part.get("type") == "tool_use":
+                    self.tools += 1
+                    self.doing = _describe(str(part.get("name")), part.get("input") or {})
+                    self.steps.append(f"{now()[11:]} {self.doing}")
+                elif part.get("type") == "text" and not d.get("parent_tool_use_id"):
+                    self.texts.append(part["text"])
+
+    def text(self) -> str:
+        return self.final or "\n".join(self.texts) or "\n".join(self.other)
+
+    def usage(self) -> dict:
+        if self.models:
+            pick = lambda k: sum(m.get(k) or 0 for m in self.models.values())
+            return {"input_tokens": pick("inputTokens"), "cache_read_tokens": pick("cacheReadInputTokens"),
+                    "cache_write_tokens": pick("cacheCreationInputTokens"), "output_tokens": pick("outputTokens"),
+                    "cost": round(pick("costUSD"), 4)}
+        # 超时被停掉的没有汇总行，按已经收到的消息加起来；金额算不出来，记 0
+        pick = lambda k: sum(u.get(k) or 0 for u in self.by_message.values())
+        return {"input_tokens": pick("input_tokens"), "cache_read_tokens": pick("cache_read_input_tokens"),
+                "cache_write_tokens": pick("cache_creation_input_tokens"), "output_tokens": pick("output_tokens"), "cost": 0.0}
+
+
+def _kill(p: subprocess.Popen) -> None:
+    """连它起的构建一起停掉。"""
+    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(p.pid, sig)
+            p.wait(grace)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
+
+
+def claude(root: Path, prompt: str, *, tools: list[str], model: str, timeout: int, batch: str, item: str, log: Path) -> tuple[int, str, dict]:
+    """返回 (退出码, 最后的输出, 用量)。超时退出码 124，没装 claude 是 127。"""
+    if not shutil.which("claude"):
+        return 127, "找不到 claude 命令，先安装并登录 Claude Code 命令行", {}
+    cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
+           "--strict-mcp-config"]   # 无人值守时不连任何外部连接器
+    if tools:
+        cmd += ["--allowedTools", ",".join(tools)]
+    if model:
+        cmd += ["--model", model]
+    # 门禁排队可能很久：放宽单条命令的上限，免得它被挪到后台、模型反复去看
+    env = {**os.environ, "BASH_MAX_TIMEOUT_MS": "7200000"}
+    started = time.time()
+    p = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, errors="replace", start_new_session=True)
+    rows: queue.Queue = queue.Queue()
+
+    def pump() -> None:
+        assert p.stdout is not None
+        with p.stdout:
+            for line in p.stdout:
+                rows.put(line.rstrip("\n"))
+        rows.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+    s, timed_out, ended, last = _Stream(), False, False, time.time()
+    try:
+        while True:
+            set_live(root, batch=batch, item=item, doing=s.doing, tools=s.tools, started=started, last=last)
+            try:
+                line = rows.get(timeout=2)
+            except queue.Empty:
+                if time.time() - started - waited(root, started) > timeout:
+                    timed_out = True
+                    break
+                continue
+            if line is None:
+                ended = True
+                break
+            s.feed(line)
+            last = time.time()
+    finally:
+        if not ended:   # 超时或被中断
+            _kill(p)
+    rc = p.wait()
+    out = s.text()
+    if timed_out and s.rc is None:
+        rc, out = 124, f"{out}\n执行超时：{timeout} 秒（不含排队）"
+    elif s.rc is not None:
+        rc = s.rc
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f"退出码 {rc}\n\n# 过程\n" + "\n".join(s.steps) + f"\n\n# 输出\n{out}\n", encoding="utf-8")
+    return rc, out, {"started": started, "model": model, "turns": s.turns, "tools": s.tools, **s.usage()}

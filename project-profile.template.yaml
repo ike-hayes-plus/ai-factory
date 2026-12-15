@@ -1,63 +1,12 @@
-project:
-  name: "{{PROJECT_NAME}}"
-  mode: "existing" # greenfield（绿田新项目） | existing（存量/做一半的项目，需先只读扫描生成 PROJECT_BASELINE.md）
-  repo_layout: "monorepo" # monorepo | multi-repo
-
-tech_stack:
-  backend: "Java + Spring Boot + MyBatis-Flex + Maven"
-  frontend: "React + TypeScript + Vite"
-  database: "MySQL"
-  detected_from: "template"
-
-runtime:
-  java_version:
-    value: null
-    source: "pending_detection" # environment_detection | project_config | user_confirmed
-    verified: false
-  maven_version:
-    value: null
-    source: "pending_detection"
-    verified: false
-  node_version:
-    value: null
-    source: "pending_detection"
-    verified: false
-  mysql_version:
-    value: null
-    source: "pending_detection"
-    verified: false
-
-paths:
-  backend_root: "backend"
-  frontend_root: "frontend"
-  protected_paths: [] # existing 模式下扫描出的禁止随意改动区域
-
-database:
-  testing:
-    name: "app_test"
-    isolation_mode: "unique_prefix_and_tx_rollback" # 独立 app_test + 唯一前缀/事务回滚，非压测不清整张业务表
-    allow_drop_database: false
-    allow_truncate_business_tables: false
-
+# 引擎读的配置。给人和模型看的规则写在项目的 CLAUDE.md，不写在这里。
 git:
-  auto_commit_on_green_gate: true
-  exclude_preexisting_dirty_files: true
-  auto_push_on_batch_done: true
-  allowed_push_branches: ["dev", "feat/*"] # 禁止对受保护主分支或 force push 自动执行
-  protected_branches: ["main", "master", "release/*"]
-  forbid_force_push: true
+  protected_branches: ["main", "master", "release/*"] # 工厂在这些分支上拒绝运行（它会自动提交）
 
-commands:
-  backend_build: ""
-  backend_test: ""
-  frontend_build: ""
-  frontend_test: ""
+verify_commands: [] # 项目门禁脚本，必填；怎么写见 ai-factory README 第 3 节
 
-verify_commands: [] # 项目门禁脚本，按 rules/workflow.md 第 6 条写（范围、上游构件、增量缓存、结果复用、排队）
-
-rules:
-  - "仅在工单 allowed_paths 范围内创建和修改文件，严格遵守 out_of_scope"
-  - "严禁删除或弱化已有测试断言以凑合过门禁"
+claude: # 做工单用的
+  model: "" # 空则用 claude 命令的默认模型
+  allowed_tools: [] # 放行的工具，例如 "Read"、"Edit"、"Bash(./mvnw:*)"；自跑门禁总是放行
 
 # 队列模式（自动驾驶，engine/autopilot.py）：按 .ai-factory/state/autopilot/QUEUE 一批接一批地规划、做工单、评审、合入。
 # 不用队列模式的项目可以不写这一节。说明和命令里可用 {main_repo} {branch} {worktree} 占位。
@@ -65,7 +14,7 @@ autopilot:
   model: "" # 规划和评审用的模型，空则用 claude 命令的默认模型
   claude_timeout_seconds: 2400 # 规划、评审每次调用的时限
   lock_dir: "~/.ai-factory/locks" # 合入锁目录；同一仓库的几个工作间、在主目录上直接提交的工具共用
-  rules_files: [] # 规划、评审都要先读的项目规则，例如 "工作区 /path/CLAUDE.md 的开发方式一节"
+  rules_files: [] # 规划、评审除仓库 CLAUDE.md 外还要读的规则，例如 "工作区 /path/CLAUDE.md 的开发方式一节"
   plan_inputs: [] # 规划还要读的：计划文件、需求登记、文档索引
   needs_user: [] # 哪些情况要停下问用户（规划、评审共用口径）
   answer_paths: ["docs", "plan"] # 用户回答后，允许把决定写进哪些路径（契约和工单总是可以）

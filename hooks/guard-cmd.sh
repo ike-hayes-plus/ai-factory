@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Claude 执行命令前的拦截：破坏性的 Git 操作、删根目录或家目录、格式化磁盘、清库删表。退出码 2 表示不许执行。
 INPUT="$(cat || true)"
+command -v python3 >/dev/null 2>&1 || { echo "BLOCKED: 没有 python3，查不了命令是否危险" >&2; exit 2; }
 
-if command -v python3 >/dev/null 2>&1; then
-  python3 - "$INPUT" <<'PY'
+python3 - "$INPUT" <<'PY'
 import json
 import re
 import shlex
@@ -93,26 +94,3 @@ for seg in segments:
 
 sys.exit(0)
 PY
-  exit $?
-fi
-
-# 无 python3 时的纯 shell 回退拦截
-CMD="$(printf '%s' "$INPUT" | tr -d '\n')"
-DANGEROUS_PATTERNS=(
-  'rm[[:space:]]+-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*[[:space:]]+(/|~|\$HOME|\.\.)([[:space:]]|/|"|'\''|$)'
-  'DROP[[:space:]]+(DATABASE|SCHEMA|TABLE)'
-  'TRUNCATE[[:space:]]+'
-  'git[[:space:]]+push[[:space:]]+.*--force'
-  'git[[:space:]]+push[[:space:]]+.*-f([[:space:]]|"|'\''|$)'
-  'git[[:space:]]+reset[[:space:]]+--hard'
-  'mkfs\.'
-)
-
-for pat in "${DANGEROUS_PATTERNS[@]}"; do
-  if printf '%s' "$CMD" | grep -Eiq "$pat"; then
-    echo "BLOCKED: 命中高危命令规则 [$pat]，已阻止执行。" >&2
-    exit 2
-  fi
-done
-
-exit 0
