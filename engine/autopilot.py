@@ -550,7 +550,8 @@ class Autopilot:
 
     def claude(self, step: str, batch: str, prompt: str, tools: list[str], resume: str = "") -> tuple[int, str]:
         rc, out, use = runner.claude(self.wt, prompt, tools=tools, model=self.model, timeout=self.timeout, batch=batch, item=step,
-                                     log=self.wt / f".ai-factory/runtime/logs/{step}-{batch}.log", resume=resume)
+                                     log=self.wt / f".ai-factory/runtime/logs/{step}-{batch}.log", resume=resume,
+                                     say=lambda text: self.log(f"{batch} {text}"))
         self.session = use.get("session", "") if rc == 0 else ""
         if use:
             runner.record(self.wt, step=step, batch=batch, item="", attempt=1, ok=rc == 0, **use)

@@ -221,7 +221,7 @@ def run_task(root: Path, batch: str, task: dict[str, Any], preexisting: set[str]
         rel = log.relative_to(root)
         prompt = fix_prompt(tid, note) if session else ticket_prompt(root, batch, task, attempt, note)
         rc, out, use = runner.claude(root, prompt, tools=tools, model=str(cfg.get("model") or ""), timeout=exec_timeout(),
-                                     batch=batch, item=tid, log=log, resume=session)
+                                     batch=batch, item=tid, log=log, resume=session, say=lambda text: say(f"{tid} {text}"))
         session = use.get("session", "") if rc == 0 else ""
         if rc == 127:
             write_error(root, f"{tid} 没执行", 原因=out)

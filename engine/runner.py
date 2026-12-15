@@ -7,6 +7,7 @@
 - 计划的教训：计划写错、诊断步骤自己改好的，记一句进 state/plan-lessons.txt，给后面的规划看最近几条。
   规则里已经写了的、记过的不再记。
 - 时限：排队等构建锁的时间（scripts/with_lock.py 记下的）不算。
+- 连不上 Claude（断网、服务过载、用量到顶）：原地等，恢复后从断的地方接着做，不算失败，不占修复次数，也不找用户。
 """
 from __future__ import annotations
 
@@ -35,6 +36,13 @@ RULES = [re.compile(p) for p in (
     r"\.java:\[[\d,]+\] \(\w+\) (?P<rule>[\w#]+): (?P<text>.+)",              # Checkstyle
     r"\.java:\[[\d,]+\] (?:\S+: )?\[(?P<rule>[\w-]+)\] (?P<text>.+)",       # javac、Error Prone
     r"^\s*\d+:\d+\s+error\s+(?P<text>.+?)\s{2,}(?P<rule>\S+)\s*$")]         # ESLint
+
+
+# 连不上 Claude 时命令行报的错。只认它自己报的结论行，登录失效、请求不合法不在内（等也没用）
+UNREACHABLE = re.compile(r"^(?:API Error: (?:.*\b(?:Can't reach|Unable to connect|Connection error|Connection closed|timed out|overloaded|ENOTFOUND|ECONN\w+|ETIMEDOUT|EAI_AGAIN)\b|(?:429|5\d\d)\b)"
+                         r"|You've hit your .*limit|Claude (?:AI )?usage limit reached)", re.I)
+RETRY_SECONDS = int(os.environ.get("AIF_RETRY_SECONDS") or 60)      # 隔多久再试；命令行自己每次已经重试几分钟
+CONTINUE = "刚才连接断了，活没做完。先看一下已经改了什么，接着做完，要求和输出格式不变。"
 
 
 def sh(cmd: list[str], cwd: Path) -> tuple[int, str]:
@@ -253,8 +261,28 @@ def _kill(p: subprocess.Popen) -> None:
 
 
 def claude(root: Path, prompt: str, *, tools: list[str], model: str, timeout: int, batch: str, item: str, log: Path,
-           resume: str = "") -> tuple[int, str, dict]:
-    """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做。超时退出码 124，没装 claude 是 127。"""
+           resume: str = "", say=print) -> tuple[int, str, dict]:
+    """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做。超时退出码 124，没装 claude 是 127。
+    连不上时一直等到恢复才返回；say 用来报断开和恢复。"""
+    down = 0.0
+    while True:
+        rc, out, use = _claude_once(root, prompt, tools=tools, model=model, timeout=timeout, batch=batch, item=item, log=log, resume=resume)
+        if rc in (0, 124, 127) or not UNREACHABLE.search(out.strip()):
+            if down:
+                say(f"Claude 恢复了，断了 {round((time.time() - down) / 60)} 分钟")
+            return rc, out, use
+        if not down:
+            down = time.time()
+            say(f"连不上 Claude，等恢复后自动接着做：{out.strip()[:200]}")
+        if use["tools"] and use["session"]:     # 已经动过手的，接着那次对话，不从头来
+            record(root, use["started"], step="offline", batch=batch, item=item, ok=False, **{k: v for k, v in use.items() if k != "started"})
+            prompt, resume = CONTINUE, use["session"]
+        set_live(root, batch=batch, item=item, doing="连不上 Claude，等恢复后自动接着做", started=down)
+        time.sleep(RETRY_SECONDS)
+
+
+def _claude_once(root: Path, prompt: str, *, tools: list[str], model: str, timeout: int, batch: str, item: str, log: Path,
+                 resume: str) -> tuple[int, str, dict]:
     if not shutil.which("claude"):
         return 127, "找不到 claude 命令，先安装并登录 Claude Code 命令行", {}
     cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",

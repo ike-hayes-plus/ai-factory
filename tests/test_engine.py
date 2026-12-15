@@ -17,7 +17,7 @@ BOX = Path(tempfile.mkdtemp(prefix="aif-test-")).resolve()
 (BOX / "bin").mkdir()
 shutil.copy(SRC / "tests/fake_claude.py", BOX / "bin/claude")
 (BOX / "bin/claude").chmod(0o755)
-os.environ.update(BOX=str(BOX), AIF_HUB_DIR=str(BOX / "hub"), AIF_DEPS_POLL="1", PATH=f"{BOX / 'bin'}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1",
+os.environ.update(BOX=str(BOX), AIF_HUB_DIR=str(BOX / "hub"), AIF_DEPS_POLL="1", AIF_RETRY_SECONDS="1", PATH=f"{BOX / 'bin'}:{os.environ['PATH']}", PYTHONDONTWRITEBYTECODE="1",
                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 # 测试不弹系统通知
 (BOX / "bin/osascript").write_text("#!/bin/sh\n")
@@ -223,6 +223,19 @@ class EngineTest(unittest.TestCase):
         rc, out, _ = ask("卡死")
         self.assertEqual(rc, 124)
         self.assertEqual(subprocess.run(["pgrep", "-f", f"{BOX}/bin/claude"]).returncode, 1)
+
+    def test_waits_until_reachable(self):
+        """连不上 Claude 不算失败：等恢复后接着那次对话做；登录失效这类等也没用的照常报错。"""
+        _, wt = self.project()
+        said: list[str] = []
+        rc, out, _ = runner.claude(wt, "断网", tools=[], model="", timeout=30, batch="T", item="T", log=BOX / "t.log", say=said.append)
+        self.assertEqual((rc, out, self.calls("断网")), (0, "接上了", 3))
+        self.assertEqual(len(said), 2)
+        for text in ("API Error: 529 Overloaded", "API Error: Connection error.", "API Error: 500 Internal server error",
+                     "You've hit your weekly limit · resets 3am"):
+            self.assertRegex(text, runner.UNREACHABLE)
+        for text in ("API Error: 401 Invalid authentication", "API Error: 400 prompt is too long", "已处理 API Error: 529 的重试", "Not logged in"):
+            self.assertNotRegex(text, runner.UNREACHABLE)
 
     def test_build_lanes(self):
         """两条道的构建能同时跑，同一条道排队；独占的等它们都结束；内存不够就等别的跑完。"""

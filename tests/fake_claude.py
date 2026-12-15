@@ -46,6 +46,12 @@ emit({"type": "assistant", "message": {"id": "m1", "usage": {"output_tokens": 3}
 if prompt == "排队":
     subprocess.run([sys.executable, ".ai-factory/scripts/with_lock.py", str(box / "lock"), str(box / "lock.log"), "true"])
     end("ok")
+if prompt == "断网" or prompt.startswith("刚才连接断了"):
+    if called("断网") < 3:      # 头一次做到一半断开，再试还没恢复
+        emit({"type": "result", "is_error": True, "result": "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
+              "num_turns": 1, "session_id": "net"})
+        sys.exit(1)
+    end("接上了" if "--resume" in sys.argv and "net" in sys.argv else "从头做了")
 if prompt == "卡死":
     subprocess.Popen(["sleep", "600"])
     time.sleep(600)
