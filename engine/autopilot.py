@@ -411,12 +411,7 @@ class Autopilot:
         return [l[3:] for l in out.splitlines() if l.strip()]
 
     def factory_running(self) -> bool:
-        rc, out = self.sh(["pgrep", "-f", ".ai-factory/engine/factory.py"], log=False)
-        for pid in out.split():
-            rc2, cwd = self.sh(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], log=False)
-            if any(l == f"n{self.wt}" for l in cwd.splitlines()):
-                return True
-        return False
+        return _running_here(self.wt)[1]
 
     def union_paths(self) -> list[str]:
         _, tasks = self.tasks()
@@ -983,15 +978,17 @@ def _running_here(wt: Path) -> tuple[bool, bool]:
     ap_on = fac_on = False
     for line in p.stdout.splitlines():
         pid, _, cmdline = line.partition(" ")
-        if "--status" in cmdline:
+        # 只认 "python …/autopilot.py" 这种直接运行的；别的命令行里提到这个路径的（例如会话里的 shell）不算
+        m = re.match(r"^\S*python\S*(?:\s+-\S+)*\s+\S*engine/(autopilot|factory)\.py(?:\s|$)", cmdline, re.I)
+        if not m or "--status" in cmdline:
             continue
         q = subprocess.run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, text=True)
         cwd = next((l[1:] for l in q.stdout.splitlines() if l.startswith("n")), "")
         if cwd != str(wt):
             continue
-        ap_on = ap_on or "autopilot.py" in cmdline
-        fac_on = fac_on or "factory.py" in cmdline
+        ap_on = ap_on or m.group(1) == "autopilot"
+        fac_on = fac_on or m.group(1) == "factory"
     return ap_on, fac_on
 
 
