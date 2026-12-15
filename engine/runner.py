@@ -32,7 +32,7 @@ LESSONS = 12            # 写进工单提示的规则最多几条
 RECENT_GATES = 300      # 每条线只看最近这么多次门禁
 # 各家检查工具报错的样子：规则名和说明
 RULES = [re.compile(p) for p in (
-    r"\.java:\[[\d,]+\] \(\w+\) (?P<rule>\w+): (?P<text>.+)",              # Checkstyle
+    r"\.java:\[[\d,]+\] \(\w+\) (?P<rule>[\w#]+): (?P<text>.+)",              # Checkstyle
     r"\.java:\[[\d,]+\] (?:\S+: )?\[(?P<rule>[\w-]+)\] (?P<text>.+)",       # javac、Error Prone
     r"^\s*\d+:\d+\s+error\s+(?P<text>.+?)\s{2,}(?P<rule>\S+)\s*$")]         # ESLint
 
