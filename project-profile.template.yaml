@@ -68,6 +68,7 @@ autopilot:
   rules_files: [] # 规划、评审都要先读的项目规则，例如 "工作区 /path/CLAUDE.md 的开发方式一节"
   plan_inputs: [] # 规划还要读的：计划文件、需求登记、文档索引
   needs_user: [] # 哪些情况要停下问用户（规划、评审共用口径）
+  answer_paths: ["docs", "plan"] # 用户回答后，允许把决定写进哪些路径（契约和工单总是可以）
   self_decide: "" # 哪些小事自己定、写进契约的自定事项
   plan_tools: [] # 规划步骤额外放行的命令，例如文档检查脚本
   review_focus: [] # 评审额外要看的重点
