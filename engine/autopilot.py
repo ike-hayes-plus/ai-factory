@@ -934,6 +934,8 @@ class Autopilot:
             st = self.status(batch)
             if self.held():
                 return progressed
+            if self.holding() not in ("", batch):
+                continue        # 占着分支、没做完的那一批先做，排在它前面的等它合入
             if st in ("merged", "needs-user", "on-hold"):
                 continue
             self.check_pause()

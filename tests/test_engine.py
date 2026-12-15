@@ -127,6 +127,18 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(runner.lessons(repo), "- Cyclo：圈复杂度 11")
         self.assertIn("maven 6 分钟", hub.slow_gates(wt)[0]["text"])
 
+    def test_holding_batch_first(self):
+        """重启时有做了一半的批次，先做完它，再开排在它前面的。"""
+        repo, wt = self.project("First", "Half")
+        (wt / ".ai-factory/state/autopilot/status").mkdir()
+        (wt / ".ai-factory/state/autopilot/status/Half").write_text("planned\n")
+        (wt / ".ai-factory/state/BACKLOG.yaml").write_text(
+            'batch_id: "Half"\ntasks:\n  - id: "Half-01"\n    title: "写"\n    status: "pending"\n    depends_on: []\n'
+            '    allowed_paths: ["src/Half.txt"]\n    acceptance: ["有文件"]\n')
+        self.finish(self.start(wt), wt)
+        self.assertTrue((repo / "src/Half.txt").exists() and (repo / "src/First.txt").exists())
+        self.assertEqual(qs.load_all(wt), [])
+
     def test_two_lines(self):
         """双方都是新增的冲突自动合、合完没过门禁退回评审修；依赖在另一条线上的原地等，合入后接着跑。"""
         repo, wt = self.project("Add", "Skip", "Next [Dep]")
