@@ -191,6 +191,29 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(rc, 124)
         self.assertEqual(subprocess.run(["pgrep", "-f", f"{BOX}/bin/claude"]).returncode, 1)
 
+    def test_build_lanes(self):
+        """两条道的构建能同时跑，同一条道排队；独占的等它们都结束；内存不够就等别的跑完。"""
+        box = BOX / self._testMethodName
+        box.mkdir()
+        out = box / "out"
+
+        def run(name: str, *opts: str, hold: float = 3) -> subprocess.Popen:
+            return subprocess.Popen([sys.executable, str(SRC / "scripts/with_lock.py"), *opts, str(box / f"{name}.log"), "sh", "-c",
+                                     f"echo +{name} >> {out}; sleep {hold}; echo -- -{name} >> {out}"], cwd=box)
+        marks = lambda: out.read_text().replace("-- ", "").split() if out.exists() else []
+        shared = ["--shared", str(box / "build")]
+        ps = [run("a", *shared, str(box / "full"))]
+        wait_for(lambda: "+a" in marks(), "a 开跑")
+        ps.append(run("b", *shared, "--min-free", "1", str(box / "quick"), hold=1))
+        wait_for(lambda: "+b" in marks(), "b 同时跑")
+        self.assertNotIn("-a", marks())
+        ps.append(run("c", *shared, "--min-free", "101", str(box / "low")))      # 内存永远不够：只能等没有别人在跑
+        ps.append(run("x", "--exclusive", str(box / "build"), hold=1))
+        self.assertEqual([p.wait(40) for p in ps], [0] * 4)
+        m = marks()
+        self.assertLess(max(m.index("-a"), m.index("-b")), min(m.index("+c"), m.index("+x")))
+        self.assertIn("".join(m[-4:]), ("+c-c+x-x", "+x-x+c-c"))
+
     def test_first_answer_wins(self):
         _, wt = self.project()
         q = qs.create(wt, "A", "plan", "decision", "t", [{"question": "q", "options": [{"label": "a"}, {"label": "b"}]}])
