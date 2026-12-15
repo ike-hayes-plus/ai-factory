@@ -110,6 +110,23 @@ class EngineTest(unittest.TestCase):
         fix = next(s for s in st["stats"] if s["batch"] == "Fix")
         self.assertEqual((fix["tickets"], fix["first_pass"], fix["cost"]), (1, 0, 2.0))   # 规划、两次执行、评审各 0.5
 
+    def test_learns(self):
+        """计划写错的自己改好接着做，不问用户，并记给后面的规划；犯过两次的规则写进工单提示；慢的门禁列为异常。"""
+        repo, wt = self.project("Typo", "Two")
+        self.finish(self.start(wt), wt)
+        self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
+        self.assertTrue((repo / "src/Typo2.txt").exists() and not (repo / "src/stray.txt").exists())
+        self.assertEqual(qs.load_all(wt), [])
+        self.assertIn("白名单漏了 Typo2.txt", runner.plan_lessons(repo))
+        rules = runner.broken_rules("[WARNING] src/A.java:[15,9] (metrics) Cyclo: 圈复杂度 12\n  471:9  error  Bad name  @ts/naming\nb.ts(1,2): error TS2322: 不匹配")
+        self.assertEqual(rules, {"Cyclo": "圈复杂度 12", "@ts/naming": "Bad name", "TS2322": "不匹配"})
+        gate = lambda item, seconds, **more: runner.record(wt, time.time() - seconds, step="gate", batch="B", item=item, level="quick", ok=False, **more)
+        gate("B-1", 1, rules=rules)
+        self.assertEqual((runner.lessons(wt), hub.slow_gates(wt)), ("", []))
+        gate("B-2", 400, rules={"Cyclo": "圈复杂度 11"}, steps={"maven": 390})
+        self.assertEqual(runner.lessons(repo), "- Cyclo：圈复杂度 11")
+        self.assertIn("maven 6 分钟", hub.slow_gates(wt)[0]["text"])
+
     def test_two_lines(self):
         """双方都是新增的冲突自动合、合完没过门禁退回评审修；依赖在另一条线上的原地等，合入后接着跑。"""
         repo, wt = self.project("Add", "Skip", "Next [Dep]")

@@ -94,9 +94,12 @@ def main() -> int:
         wait(lambda: ready_shared(shared, shared_gate, a.min_free))
     if mark is not None:
         mark.write_text(json.dumps({"pid": os.getpid(), "start": start, "end": time.time()}))
+    began = time.time()
     with open(a.log, "w") as log:
-        return subprocess.run(a.cmd, stdout=log, stderr=subprocess.STDOUT,
-                              preexec_fn=(lambda: os.nice(a.nice)) if a.nice else None).returncode
+        rc = subprocess.run(a.cmd, stdout=log, stderr=subprocess.STDOUT,
+                            preexec_fn=(lambda: os.nice(a.nice)) if a.nice else None).returncode
+    print(f"[STEP] {Path(a.log).stem} {time.time() - began:.0f}", flush=True)     # 引擎记进运行记录，慢的时候知道慢在哪一步
+    return rc
 
 
 if __name__ == "__main__":

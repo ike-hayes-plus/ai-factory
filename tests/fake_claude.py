@@ -66,6 +66,10 @@ if m := re.search(r"规划步骤，本次只处理批次 (\w+)", prompt):
     end("AUTOPILOT_PLAN: READY")
 if m := re.search(r"诊断步骤。批次 (\w+)", prompt):
     put("src/stray.txt")       # 越界改动，应当被撤掉
+    if m[1] == "Typo":
+        f = state / "BACKLOG.yaml"
+        f.write_text(f.read_text().replace('- "src/Typo.txt"', '- "src/Typo.txt"\n      - "src/Typo2.txt"'))
+        end("AUTOPILOT_DIAGNOSE: FIXED Typo-01：白名单漏了 Typo2.txt")
     asks(m[1], {"label": "补白名单", "recommended": True}, {"label": "先不做", "action": "hold"})
     end("好")
 if m := re.search(r"落实步骤。批次 (\w+)", prompt):
@@ -90,6 +94,11 @@ if b == "Stop":
         put("src/Stop.txt", "做了一半")
         end("还要改 Stop2.txt\nAIF_STOP: 白名单缺 src/Stop2.txt")
     put("src/Stop2.txt", Path("src/Stop.txt").read_text())     # 半成品没恢复就会读不到
+    end("ok")
+if b == "Typo":
+    if "Typo2.txt" not in prompt:
+        end("AIF_STOP: 白名单缺 src/Typo2.txt")
+    put("src/Typo2.txt")
     end("ok")
 if b == "Kill":
     if n == 1:

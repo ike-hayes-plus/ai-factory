@@ -12,7 +12,8 @@
 依赖可以在同一仓库另一条线的队列里，合入主分支才算就绪。没就绪的先跳过；没有别的可做就原地等，定时查主分支，不调模型、不退出。
 每批依次走四步，状态记在 .ai-factory/state/autopilot/status/<批次>：
   planned   规划：查重、起草契约并自动冻结、拆工单
-  built     工厂：逐张做工单，整批收尾跑 full 门禁；工厂中途退出且没有阻塞的工单时自动重启一次
+  built     工厂：逐张做工单，整批收尾跑 full 门禁；工厂中途退出且没有阻塞的工单时自动重启一次；
+            因为计划写错停下的（白名单漏文件、文件名不合规范等），自己改好契约和工单接着做，一批最多两次，其余才找用户
   reviewed  评审：审一轮，只修阻断项，改了代码再过 full 门禁
   merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令。双方都是新增的冲突自动合（两边都留）；
             变基后门禁没过，退回评审步骤修一次，仍不过才找用户
@@ -55,6 +56,8 @@ STATUSES = ("planned", "built", "reviewed", "merged", "needs-user")   # 另有 o
 DEPS_POLL = int(os.environ.get("AIF_DEPS_POLL") or 30)   # 等依赖时隔多少秒查一次主分支
 
 MARK_SIZE = 31   # 冲突标记的长度，取长一些，免得和正文里的分隔线混淆
+
+SELF_FIXES = 2   # 一批里计划写错自己改的次数，再停就找用户
 
 LINE = "整条线"   # 不属于某一批的停下（工作间脏、已有工厂在跑等）
 
@@ -254,8 +257,39 @@ class Autopilot:
         asks = qs.clean_asks(data)
         return (str(data.get("title") or "").strip() if asks else ""), asks
 
+    def fix_plan(self, batch: str, reason: str, detail: str) -> bool:
+        """工单停下是计划自己写错的，改好契约和工单，返回 True 接着做。要用户定的留下问题清单，返回 False。"""
+        self.log(f"{batch} 停下：{reason[:200]}；正在查原因，计划写错的自己改")
+        contract = self.contract_of(batch)
+        before, backlog = set(self.dirty()), self.backlog_path.read_text(encoding="utf-8")
+        tools = ["Read", "Grep", "Glob", "Edit", "Write", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)",
+                 "Bash(git status:*)", "Bash(git grep:*)", "Bash(ls:*)"]
+        _, out = self.claude("diagnose", batch, SELF_FIX_PROMPT.format(
+            batch=batch, reason=reason, detail=detail, contract=contract or "（无）", asks=self.rel(self.asks_file(batch)), asks_format=ASKS_FORMAT,
+            needs_user=self.bullets(self.cfg_list("needs_user"), indent="  "), self_decide=self.fill(str(self.cfg.get("self_decide") or ""))), tools)
+        verdict, why = self.marker(out, "AUTOPILOT_DIAGNOSE")
+        mine = set(self.dirty()) - before
+        factory.discard(self.wt, mine - {contract})
+        _, tasks = self.tasks() if self.backlog_ok() else ({}, [])
+        stuck = {t["id"] for t in tasks if t["status"] == "blocked"}
+        roots = {t["id"] for t in tasks if t["id"] in stuck and not stuck & set(t["depends_on"])}
+        fixed = {i for i in roots if re.search(rf"{re.escape(i)}(?!\d)", why)}
+        if verdict != "FIXED" or not fixed:
+            factory.discard(self.wt, mine)
+            self.backlog_path.write_text(backlog, encoding="utf-8")
+            return False
+        if contract in mine:
+            rc, _ = self.sh(["git", "commit", "-q", "-m", f"契约修正({batch}): {why[:80]}", "--", contract])
+            if rc != 0:
+                raise Stop(f"{batch} 契约修正后提交失败")
+        self.unblock_tasks(keep=roots - fixed)      # 没改的留着；依赖它们的，工厂启动时会再置阻塞
+        self.asks_file(batch).unlink(missing_ok=True)
+        runner.add_plan_lesson(self.wt, f"{batch} {why[:300]}")
+        self.log(f"{batch} 计划写错的已自己改好，接着做：{why[:200]}")
+        return True
+
     def diagnose(self, batch: str, reason: str) -> tuple[str, list[dict]]:
-        """没有现成选项的（工单阻塞、门禁没过等），让模型查清原因，写成白话的问题和选项。"""
+        """没有现成选项的（门禁没过、变基冲突等），让模型查清原因，写成白话的问题和选项。"""
         self.log(f"{batch} 停下：{reason[:200]}；正在查原因、整理选项")
         before = set(self.dirty())
         tools = ["Read", "Grep", "Glob", "Write", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)",
@@ -285,10 +319,10 @@ class Autopilot:
         if f.is_file():
             f.rename(self.archive_dir / f"needs-{batch}-{_dt.datetime.now():%Y%m%d-%H%M%S}.md")
 
-    def unblock_tasks(self) -> None:
+    def unblock_tasks(self, keep: set[str] = frozenset()) -> None:
         meta, tasks = self.tasks()
         for t in tasks:
-            if t.get("status") == "blocked":
+            if t.get("status") == "blocked" and t["id"] not in keep:
                 t["status"] = "pending"
         factory.save_backlog(self.backlog_path, meta, tasks)
 
@@ -593,7 +627,8 @@ class Autopilot:
             raise Stop(f"工作间有未提交的改动：{self.dirty()[:5]}")
         self.reset_backlog()
         self.rebase_main(batch)
-        prompt = PLAN_PROMPT.format(batch=batch, note=note or "见计划文件", main=self.main_branch,
+        known = runner.plan_lessons(self.wt)
+        prompt = PLAN_PROMPT.format(lessons=f"\n   - 以前的计划写错过这些，这次先核对：\n{known}" if known else "", batch=batch, note=note or "见计划文件", main=self.main_branch,
                                     read_first=self.bullets(self.cfg_list("rules_files") + self.cfg_list("plan_inputs")),
                                     needs_user=self.bullets(self.cfg_list("needs_user"), indent="   "),
                                     self_decide=self.fill(str(self.cfg.get("self_decide") or "")),
@@ -646,6 +681,12 @@ class Autopilot:
     def step_build(self, batch: str) -> None:
         if self.factory_running():
             raise Stop("这个工作间里已有工厂在跑，等它结束再启动自动驾驶")
+        for fixes in range(SELF_FIXES + 1):
+            if self.build_once(batch, can_fix=fixes < SELF_FIXES):
+                return
+
+    def build_once(self, batch: str, can_fix: bool) -> bool:
+        """跑一遍工厂。返回 False：计划写错的已改好，要再跑一遍。"""
         for run in (1, 2):
             self.log(f"{batch} 工厂开始" if run == 1 else f"{batch} 工厂中途退出，留下做了一半的工单，自动重启一次")
             rc, out = self.run_factory(batch)
@@ -661,8 +702,11 @@ class Autopilot:
         errors = (self.wt / ".ai-factory/state/ERRORS_ACTIVE.md")
         err_text = errors.read_text(encoding="utf-8") if errors.is_file() else ""
         if blocked or pending:
-            self.needs_user(batch, f"工厂没做完：阻塞 {blocked}，未做 {pending}",
-                            f"## ERRORS_ACTIVE\n\n{err_text[-3000:]}\n\n## 工厂输出末尾\n\n```\n{out[-1500:]}\n```")
+            reason = f"工厂没做完：阻塞 {blocked}，未做 {pending}"
+            detail = f"## ERRORS_ACTIVE\n\n{err_text[-3000:]}\n\n## 工厂输出末尾\n\n```\n{out[-1500:]}\n```"
+            if can_fix and blocked and self.fix_plan(batch, reason, detail):
+                return False
+            self.needs_user(batch, reason, detail)
             raise Stop(f"{batch} 工厂阻塞")
         full_log = self.wt / ".ai-factory/runtime/logs/gate-full.log"
         flag = self.ap / f"fullfail-{batch}.log"
@@ -672,6 +716,7 @@ class Autopilot:
         else:
             flag.unlink(missing_ok=True)
         self.set_status(batch, "built")
+        return True
 
     def step_review(self, batch: str) -> None:
         union = self.union_paths()
@@ -991,7 +1036,7 @@ PLAN_PROMPT = """你是 ai-factory 队列模式的规划步骤，本次只处理
 {needs_user}
    → 把每个问题写进 {needs}：问题、推荐（放第一位）、理由、代价、能不能撤回；同时按下面的格式写 {asks}；不写契约和工单；最后一行输出 `AUTOPILOT_PLAN: NEEDS_USER <一句话>`。{self_decide}
 3. 否则起草并拆单：
-   - 查重和复用按 planning.md 第 1 条。
+   - 查重和复用按 planning.md 第 1 条。{lessons}
    - 契约写进 .ai-factory/contracts/CONTRACT-{batch}-<英文短名>.md，冻结日期写 {today}，写清依据的文档章节和登记编号、自定事项。
    - 工单写进 .ai-factory/state/BACKLOG.yaml（整份覆盖），格式：
      batch_id: "{batch}"
@@ -1045,6 +1090,24 @@ DIAGNOSE_PROMPT = """你是 ai-factory 队列模式的诊断步骤。批次 {bat
 
 1. 读 {needs}、.ai-factory/state/ERRORS_ACTIVE.md、.ai-factory/state/BACKLOG.yaml 和里面提到的日志，必要时看相关代码和契约，查清真正的原因。
 2. 除了下面这一个文件，什么都不改。按格式把问题和选项写进 {asks}。
+
+{asks_format}
+"""
+
+SELF_FIX_PROMPT = """你是 ai-factory 队列模式的诊断步骤。批次 {batch} 停下了，原因：{reason}。无人值守：不要反问。对用户可见的文字一律用简体中文。
+
+{detail}
+
+1. 读 .ai-factory/state/BACKLOG.yaml、契约 {contract}、上面提到的日志和相关代码，查清每张自己停下的工单（不是被别的连累的）真正的原因。
+2. 是计划自己写错的，直接改好：白名单漏了文件、文件名不合代码规范、漏了依赖或版本已统一管理的测试依赖、验收自相矛盾或做不到、一张工单太大要拆。
+   - 只改 .ai-factory/state/BACKLOG.yaml 和契约；不改代码、不提交，已完成的工单和 status 不动。契约里改的地方注明日期和原因。
+   - 不许降低要求来过关：不删验收、不放宽测试断言、不绕开检查。验收写不成的，换成同样能验证到的写法。
+   - {self_decide}
+   - 同一个错在没做的工单里也有的，一并改。
+3. 下面这些不许自己定，留给用户；改起来要动全部模块的构建配置、要跑全量的，也算：
+{needs_user}
+4. 有改好的，最后一行输出 `AUTOPILOT_DIAGNOSE: FIXED <改好的工单编号，空格隔开>：<计划错在哪、以后规划要注意什么，一句话>`。同时还有要用户定的，这次不用管它：改好的先接着做，做完会再来问。
+   一张都不能自己改的，别的文件什么都不动，按格式把问题和选项写进 {asks}，最后一行输出 `AUTOPILOT_DIAGNOSE: ASK`。用户看不到日志，要靠你写的问题做决定。
 
 {asks_format}
 """

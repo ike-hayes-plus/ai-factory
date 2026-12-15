@@ -15,7 +15,7 @@
 
 待办页只监听本机 127.0.0.1，设置在 ~/.ai-factory/hub/config.json：port 端口（缺省 8765），dialog 填 false 就不弹对话框。工作间由队列模式启动时自动登记。
 看门狗每隔几秒看一遍：队列模式进程意外没了就自动重启，接着断的地方跑（一条线一天最多 3 次，再断就列为异常；要停用暂停，别杀进程）；
-很久没有进展也列为异常。有线在跑时不让电脑空闲休眠（合上盖子仍会休眠）。新问题和异常在电脑上弹一次对话框，同一件事只弹一次。
+很久没有进展、门禁跑得或排队排得太久也列为异常。有线在跑时不让电脑空闲休眠（合上盖子仍会休眠）。新问题和异常在电脑上弹一次对话框，同一件事只弹一次。
 """
 from __future__ import annotations
 
@@ -36,10 +36,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import autopilot  # noqa: E402
 import questions as qs  # noqa: E402
+import runner  # noqa: E402
 
 DEFAULT_PORT = 8765
 # 单步最长是规划、评审的 40 分钟时限；超过它日志还没动静，就是卡住了
 STALL_MINUTES = 45
+SLOW_MINUTES = {"quick": 5, "full": 15}   # 门禁超过这么久列为异常
+WAIT_MINUTES = 5                         # 排队超过这么久列为异常
 SCAN_SECONDS = 5
 REVIVE_PER_DAY = 3
 LABEL = "com.ai-factory.hub"
@@ -67,7 +70,22 @@ def line_alerts(wt: Path, st: dict) -> list[dict]:
     if state == "running" and last and last["minutes"] >= STALL_MINUTES:
         return [{"id": f"stall-{wt.name}-{last['at']}", "kind": "stall", "line": wt.name,
                  "text": f"已经 {last['minutes']} 分钟没有进展，最后一条：{last['text'][:120]}"}]
-    return []
+    return slow_gates(wt)
+
+
+def slow_gates(wt: Path) -> list[dict]:
+    """最近一次门禁跑得太久或排队太久。下一次正常了，异常自动消失。"""
+    out = []
+    gates = [r for r in runner.runs(wt) if r["step"] == "gate"]
+    for level, limit in SLOW_MINUTES.items():
+        r = next((r for r in reversed(gates) if r["level"] == level), None)
+        if not r or r["seconds"] <= limit * 60 and r["wait_seconds"] <= WAIT_MINUTES * 60:
+            continue
+        steps = sorted((r.get("steps") or {}).items(), key=lambda s: -s[1])[:2]
+        out.append({"id": f"slow-{wt.name}-{level}-{r['at']}", "kind": "slow", "line": wt.name,
+                    "text": f"{r['item'] or r['batch']} 的 {level} 门禁跑了 {r['seconds'] // 60} 分钟（上限 {limit}），排队 {r['wait_seconds'] // 60} 分钟（上限 {WAIT_MINUTES}）"
+                            + (f"，最慢的是 {'、'.join(f'{n} {s // 60} 分钟' for n, s in steps)}" if steps else "") + "。不影响继续跑，要开会话查原因"})
+    return out
 
 
 def stuck_deps(lines: list[dict]) -> list[dict]:

@@ -2,6 +2,8 @@
 
 - 实时动态：正在做什么写进 .ai-factory/runtime/live.json，待办页和 --status 读它。
 - 运行记录：每一步完成后往 .ai-factory/state/runs.jsonl 追加一行（用时、排队、用量、是否通过），--stats 汇总它。
+- 常犯的错：门禁没过的规则记进运行记录，同一仓库各条线汇总，犯过两张工单以上的写进后面工单的提示；
+  计划写错、自己改好的记进 state/plan-lessons.txt，给后面的规划看。
 - 时限：排队等构建锁的时间（scripts/with_lock.py 记下的）不算。
 """
 from __future__ import annotations
@@ -9,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -22,6 +25,15 @@ LIVE = ".ai-factory/runtime/live.json"
 RUNS = ".ai-factory/state/runs.jsonl"
 WAITS = ".ai-factory/runtime/lock-wait"
 GATE = ".ai-factory/scripts/gate.sh"
+PLAN_LESSONS = ".ai-factory/state/plan-lessons.txt"
+LESSONS = 12            # 写进工单提示的规则最多几条
+RECENT_GATES = 300      # 每条线只看最近这么多次门禁
+# 各家检查工具报错的样子：规则名和说明
+RULES = [re.compile(p) for p in (
+    r"\.java:\[[\d,]+\] \(\w+\) (?P<rule>\w+): (?P<text>.+)",              # Checkstyle
+    r"\.java:\[[\d,]+\] (?:\S+: )?\[(?P<rule>[\w-]+)\] (?P<text>.+)",       # javac、Error Prone
+    r"^\s*\d+:\d+\s+error\s+(?P<text>.+?)\s{2,}(?P<rule>\S+)\s*$",          # ESLint
+    r"error (?P<rule>TS\d+): (?P<text>.+)")]                                  # TypeScript
 
 
 def sh(cmd: list[str], cwd: Path) -> tuple[int, str]:
@@ -105,13 +117,55 @@ def stats(root: Path) -> list[dict]:
     return list(out.values())
 
 
+# ---------- 常犯的错 ----------
+def broken_rules(out: str) -> dict[str, str]:
+    """门禁输出里违反的规则：{规则: 一句例子}。"""
+    found: dict[str, str] = {}
+    for line in out.splitlines():
+        m = next(filter(None, (r.search(line) for r in RULES)), None)
+        if m:
+            found.setdefault(m["rule"], m["text"].strip()[:160])
+    return found
+
+
+def siblings(root: Path) -> list[Path]:
+    """同一仓库的各个工作间。"""
+    rc, out = sh(["git", "worktree", "list", "--porcelain"], root)
+    return [Path(l[9:]) for l in out.splitlines() if l.startswith("worktree ")] if rc == 0 else [root]
+
+
+def lessons(root: Path) -> str:
+    """两张以上工单犯过的规则，犯得多的在前。"""
+    items: dict[str, set[str]] = {}
+    example: dict[str, str] = {}
+    for wt in siblings(root):
+        for r in [r for r in runs(wt) if r["step"] == "gate"][-RECENT_GATES:]:
+            for rule, text in (r.get("rules") or {}).items():
+                items.setdefault(rule, set()).add(r["item"] or r["batch"])
+                example[rule] = text
+    top = sorted((k for k, v in items.items() if len(v) > 1), key=lambda k: -len(items[k]))[:LESSONS]
+    return "\n".join(f"- {k}：{example[k]}" for k in top)
+
+
+def add_plan_lesson(root: Path, text: str) -> None:
+    with open(root / PLAN_LESSONS, "a", encoding="utf-8") as f:
+        f.write(f"{now()} {text}\n")
+
+
+def plan_lessons(root: Path) -> str:
+    rows = [l for wt in siblings(root) if (wt / PLAN_LESSONS).is_file() for l in (wt / PLAN_LESSONS).read_text(encoding="utf-8").splitlines() if l]
+    return "\n".join(f"- {l}" for l in sorted(rows)[-10:])
+
+
 # ---------- 门禁 ----------
 def gate(root: Path, level: str, allow: str, batch: str, item: str = "") -> tuple[int, str]:
     started = time.time()
     set_live(root, batch=batch, item=item, doing=f"跑 {level} 门禁", started=started)
     p = subprocess.run(["bash", GATE, level, allow], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True, errors="replace")
-    record(root, started, step="gate", batch=batch, item=item, level=level, ok=p.returncode == 0)
+    ok = p.returncode == 0
+    steps = {name: int(sec) for name, sec in re.findall(r"^\[STEP\] (\S+) (\d+)$", p.stdout, re.M)}
+    record(root, started, step="gate", batch=batch, item=item, level=level, ok=ok, steps=steps, rules={} if ok else broken_rules(p.stdout))
     return p.returncode, p.stdout
 
 

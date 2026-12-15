@@ -178,6 +178,7 @@ STOP_RE = re.compile(r"^\W*AIF_STOP[:：]\s*(.+?)\W*$", re.MULTILINE)
 def ticket_prompt(root: Path, batch: str, task: dict[str, Any], attempt: int, note: str) -> str:
     contracts = ", ".join(str(p.relative_to(root)) for p in sorted((root / ".ai-factory/contracts").glob(f"CONTRACT-{batch}*.md")))
     allow = " ".join(task["allowed_paths"])
+    known = runner.lessons(root)
     parts = [
         f"你在无人值守的流水线里执行工单 {task['id']}（{task['title']}），这是第 {attempt} 次执行。直接改文件完成交付，不反问、不等确认。"
         "CLAUDE.md 和它引用的规则已经加载，不用再读。",
@@ -187,6 +188,7 @@ def ticket_prompt(root: Path, batch: str, task: dict[str, Any], attempt: int, no
         f"只许改这些路径：{allow}",
         "不跑构建、测试和门禁，也跑不了：你结束后由引擎统一跑一次，没过会把错误发回来接着改。所以写完自己通读一遍改动，"
         "核对编译、引用、代码规范和测试断言，没有把握的先查清再写，一次写对。",
+        f"以前的工单常在这些检查上没过，写的时候就避开：\n{known}" if known else "",
         "在白名单和约束内确实做不了的（要改白名单外的文件、要全量构建、契约矛盾、缺必需的构件），不反复尝试："
         "写清卡在哪和建议的解法，最后单独一行写 `AIF_STOP: <一句话原因>` 后结束。能解决的错误不许用它。",
         "互不依赖的读取和检查放在同一轮里一起调用。",
