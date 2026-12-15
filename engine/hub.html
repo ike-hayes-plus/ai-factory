@@ -104,7 +104,7 @@ async function load(){
   // 内容没变就不重画，免得打断点击和展开
   const key=JSON.stringify([d.alerts,d.lines,d.recent,notes]);
   if(key===last)return;last=key;
-  $("alerts").replaceChildren(...d.alerts.map(x=>el("div",{className:"card alert"},el("b",{textContent:x.line+"："+x.text}))));
+  $("alerts").replaceChildren(...d.alerts.map(x=>el("div",{className:"card alert row"},el("b",{textContent:x.line+"："+x.text}),x.kind==="slow"?el("button",{textContent:"知道了",onclick:async e=>{e.target.disabled=true;try{await post("/api/seen",{id:x.id})}catch{}last="";load()}}):null)));
   $("lines").replaceChildren(...(d.lines.length?d.lines.map(l=>line(l,d.alerts.some(x=>x.kind==="crash"&&x.line===l.name))):[el("p",{className:"meta",textContent:"还没有线登记。队列模式启动一次就会出现在这里。"})]));
   $("recent").replaceChildren(...(d.recent.length?d.recent.map(q=>el("div",{className:"done"},el("div",{textContent:q.title}),el("div",{className:"meta",textContent:q.at.slice(5,16)+" "+q.line+" "+q.batch+"，你定的是："+q.answer+"。"+(q.state==="open"?"已收到，轮到它就处理":q.state==="applied"?"已处理":"已作废")}))):[el("p",{className:"meta",textContent:"还没有"})]));
 }

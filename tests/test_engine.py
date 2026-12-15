@@ -126,7 +126,13 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((runner.lessons(wt), hub.slow_gates(wt)), ("", []))
         gate("B-2", 400, rules={"Cyclo": "圈复杂度 11"}, steps={"maven": 390})
         self.assertEqual(runner.lessons(repo), "- Cyclo：圈复杂度 11")
-        self.assertIn("maven 6 分钟", hub.slow_gates(wt)[0]["text"])
+        gate("B-3", 400, steps={"maven": 390})
+        self.assertEqual(hub.slow_gates(wt), [])        # 连着三次都慢才列
+        gate("B-4", 400, steps={"maven": 390})
+        slow = hub.slow_gates(wt)
+        self.assertIn("maven 6 分钟", slow[0]["text"])
+        hub.mark_seen([slow[0]["id"]])
+        self.assertEqual(hub.slow_gates(wt), [])
 
     def test_holding_batch_first(self):
         """重启时有做了一半的批次，先做完它，再开排在它前面的。"""
