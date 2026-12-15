@@ -83,8 +83,23 @@ def newer_version(base: list[str], main: list[str], mine: list[str]) -> str | No
     return max(main[0], mine[0], key=lambda line: [int(n) for n in re.findall(r"\d+", line)])
 
 
+COUNT_ASSERT = re.compile(r"(?<=\bhasSize\()\d+(?=\))|(?<=\btoHaveLength\()\d+(?=\))")
+
+
+def summed_count(base: list[str], main: list[str], mine: list[str]) -> list[str] | None:
+    """双方各加了几项、都改了断言里的总条数：两边的增量相加。除条数外还有别的不同就返回 None。"""
+    texts = ["".join(part) for part in (base, main, mine)]
+    if len({COUNT_ASSERT.sub("#", t) for t in texts}) != 1:
+        return None
+    counts = list(zip(*(map(int, COUNT_ASSERT.findall(t)) for t in texts)))
+    if not counts or any(a <= o or b <= o for o, a, b in counts):
+        return None
+    sums = iter(a + b - o for o, a, b in counts)
+    return [COUNT_ASSERT.sub(lambda _: str(next(sums)), texts[0])]
+
+
 def union_added(text: str) -> str | None:
-    """合并结果里的冲突段（zdiff3 格式）双方都是新增的，两边都留、主分支的在前；只差版本号的取较新的。
+    """合并结果里的冲突段（zdiff3 格式）双方都是新增的，两边都留、主分支的在前；只差版本号的取较新的，只差断言里总条数的把增量相加。
     有一段改到了别的原有内容就返回 None。"""
     out: list[str] = []
     part, main, base, mine = "", [], [], []
@@ -99,9 +114,10 @@ def union_added(text: str) -> str | None:
         elif part == "mine" and mark == ">" * MARK_SIZE:
             if "".join(base).strip():
                 newer = newer_version(base, main, mine)
-                if newer is None:
+                both = [newer] if newer is not None else summed_count(base, main, mine)
+                if both is None:
                     return None
-                main, mine = [], [newer]
+                main, mine = [], both
             if main and not main[-1].endswith("\n"):
                 main[-1] += "\n"
             out += main + mine

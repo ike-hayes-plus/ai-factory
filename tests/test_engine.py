@@ -171,6 +171,9 @@ class EngineTest(unittest.TestCase):
         self.assertIsNone(autopilot.union_added(hunk("原\n")))
         self.assertEqual(autopilot.union_added(hunk("版本 v6.9\n", "版本 v6.10", "版本 v6.9.1")), None)
         self.assertEqual(autopilot.union_added(hunk("版本 v6.8\n", "版本 v6.10", "版本 v6.9")), "头\n版本 v6.10\n尾\n")
+        self.assertEqual(autopilot.union_added(hunk("x.hasSize(79);\n", "x.hasSize(81);", "x.hasSize(80);")), "头\nx.hasSize(82);\n尾\n")
+        self.assertIsNone(autopilot.union_added(hunk("x.hasSize(79);\n", "x.hasSize(78);", "x.hasSize(80);")))
+        self.assertIsNone(autopilot.union_added(hunk("port=8080\n", "port=8081", "port=8082")))
 
     def test_killed_then_resumed(self):
         """做到一半全被杀：自动重启，接着半成品做。"""
