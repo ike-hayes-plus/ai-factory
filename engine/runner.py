@@ -22,7 +22,6 @@ LIVE = ".ai-factory/runtime/live.json"
 RUNS = ".ai-factory/state/runs.jsonl"
 WAITS = ".ai-factory/runtime/lock-wait"
 GATE = ".ai-factory/scripts/gate.sh"
-GATE_TOOL = f"Bash(bash {GATE}:*)"
 
 
 def sh(cmd: list[str], cwd: Path) -> tuple[int, str]:
@@ -123,7 +122,7 @@ def _describe(tool: str, args: dict) -> str:
         return f"搜索 {str(args.get('pattern') or '')[:60]}"
     if tool == "Bash":
         cmd = str(args.get("command") or "")
-        return "自己跑门禁" if GATE in cmd else "执行 " + " ".join(cmd.split())[:80]
+        return "执行 " + " ".join(cmd.split())[:80]
     if tool in ("Agent", "Task"):
         return f"派子代理：{str(args.get('description') or '')[:60]}"
     return tool
@@ -140,6 +139,7 @@ class _Stream:
         self.by_message: dict[str, dict] = {}
         self.models: dict = {}
         self.turns = 0
+        self.session = ""
 
     def feed(self, line: str) -> None:
         try:
@@ -149,6 +149,7 @@ class _Stream:
             return
         if not isinstance(d, dict):
             return
+        self.session = str(d.get("session_id") or self.session)
         if d.get("type") == "result":
             self.rc = 1 if d.get("is_error") else 0
             self.final, self.models = str(d.get("result") or ""), d.get("modelUsage") or {}
@@ -189,20 +190,22 @@ def _kill(p: subprocess.Popen) -> None:
             pass
 
 
-def claude(root: Path, prompt: str, *, tools: list[str], model: str, timeout: int, batch: str, item: str, log: Path) -> tuple[int, str, dict]:
-    """返回 (退出码, 最后的输出, 用量)。超时退出码 124，没装 claude 是 127。"""
+def claude(root: Path, prompt: str, *, tools: list[str], model: str, timeout: int, batch: str, item: str, log: Path,
+           resume: str = "") -> tuple[int, str, dict]:
+    """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做。超时退出码 124，没装 claude 是 127。"""
     if not shutil.which("claude"):
         return 127, "找不到 claude 命令，先安装并登录 Claude Code 命令行", {}
     cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
-           "--strict-mcp-config"]   # 无人值守时不连任何外部连接器
+           "--strict-mcp-config",   # 无人值守时不连任何外部连接器
+           "--disallowedTools", f"Bash(bash {GATE}:*)"]   # 门禁只由引擎跑
+    if resume:
+        cmd += ["--resume", resume]
     if tools:
         cmd += ["--allowedTools", ",".join(tools)]
     if model:
         cmd += ["--model", model]
-    # 门禁排队可能很久：放宽单条命令的上限，免得它被挪到后台、模型反复去看
-    env = {**os.environ, "BASH_MAX_TIMEOUT_MS": "7200000"}
     started = time.time()
-    p = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    p = subprocess.Popen(cmd, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, errors="replace", start_new_session=True)
     rows: queue.Queue = queue.Queue()
 
@@ -241,4 +244,4 @@ def claude(root: Path, prompt: str, *, tools: list[str], model: str, timeout: in
         rc = s.rc
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text(f"退出码 {rc}\n\n# 过程\n" + "\n".join(s.steps) + f"\n\n# 输出\n{out}\n", encoding="utf-8")
-    return rc, out, {"started": started, "model": model, "turns": s.turns, "tools": s.tools, **s.usage()}
+    return rc, out, {"started": started, "model": model, "turns": s.turns, "tools": s.tools, "session": s.session, **s.usage()}

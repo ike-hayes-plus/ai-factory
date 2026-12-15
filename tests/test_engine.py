@@ -57,7 +57,7 @@ class EngineTest(unittest.TestCase):
         subprocess.run(["bash", str(SRC / "sync.sh"), str(repo)], check=True, stdout=subprocess.DEVNULL)
         (repo / ".ai-factory/engine/old.py").write_text("1\n")
         (repo / ".ai-factory/project-profile.yaml").write_text(
-            'verify_commands:\n  - "! grep -rq 坏 src"\nautopilot:\n  lock_dir: "%s"\n  merge_approval:\n    paths_file: "critical.txt"\n' % (root / "locks"))
+            'verify_commands:\n  - "! grep -r 坏 src"\nautopilot:\n  lock_dir: "%s"\n  merge_approval:\n    paths_file: "critical.txt"\n' % (root / "locks"))
         git(repo, "init", "-q", "-b", "main")
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "初始")

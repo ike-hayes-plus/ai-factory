@@ -24,7 +24,7 @@ def emit(row: dict) -> None:
 
 
 def end(text: str) -> None:
-    emit({"type": "result", "is_error": False, "result": text, "num_turns": 1,
+    emit({"type": "result", "is_error": False, "result": text, "num_turns": 1, "session_id": "s1",
           "modelUsage": {"fake": {"inputTokens": 1, "outputTokens": 10, "costUSD": 0.5}}})
     sys.exit()
 
@@ -93,7 +93,8 @@ if b == "Kill":
     put("src/Kill.txt", Path("src/Kill.txt").read_text() + "，做完" + ("" if "上一次" in prompt else "（没提示接着做）"))
     end("ok")
 if b == "Fix":
-    put("src/Fix.txt", "坏" if n == 1 else "好")
+    # 没过门禁时，接着上次的对话、带着错误来改
+    put("src/Fix.txt", "好" if "--resume" in sys.argv and "src/Fix.txt" in prompt else "坏")
     end("ok")
 put("key/k.txt" if b == "Key" else f"src/{b}.txt")
 end("ok")

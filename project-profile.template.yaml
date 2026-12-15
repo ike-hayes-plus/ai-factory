@@ -6,7 +6,7 @@ verify_commands: [] # 项目门禁脚本，必填；怎么写见 ai-factory READ
 
 claude: # 做工单用的
   model: "" # 空则用 claude 命令的默认模型
-  allowed_tools: [] # 放行的工具，例如 "Read"、"Edit"、"Bash(./mvnw:*)"；自跑门禁总是放行
+  allowed_tools: [] # 放行的工具，例如 "Read"、"Edit"、"Bash(git diff:*)"；不放行构建和测试命令，门禁只由引擎跑
 
 # 队列模式（自动驾驶，engine/autopilot.py）：按 .ai-factory/state/autopilot/QUEUE 一批接一批地规划、做工单、评审、合入。
 # 不用队列模式的项目可以不写这一节。说明和命令里可用 {main_repo} {branch} {worktree} 占位。

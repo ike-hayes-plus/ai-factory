@@ -3,8 +3,8 @@
 
     python3 .ai-factory/engine/factory.py [--once]     在工作分支上跑；--once 只做一张
 
-每张工单：让 Claude 做 → 跑 quick 门禁 → 通过就提交白名单内的改动。没过带着错误再修，最多修 2 次；仍不过就撤掉改动、
-置 blocked，依赖它的也置 blocked，别的接着做。执行者声明做不了（AIF_STOP）的不重试，半成品存成补丁，重跑时恢复。
+每张工单：让 Claude 写完 → 引擎跑 quick 门禁 → 通过就提交白名单内的改动。执行者自己不能构建；没过就把错误发回同一个对话再修，
+最多修 4 次，仍不过就撤掉改动、置 blocked，依赖它的也置 blocked，别的接着做。执行者声明做不了（AIF_STOP）的不重试，半成品存成补丁，重跑时恢复。
 中断（超时、进程退出）后重启，接着白名单内留下的半成品做。原因写进 state/ERRORS_ACTIVE.md。
 退出码：0 整批完成且 full 门禁通过；1 有阻塞、环境问题或 full 门禁没过；3 按要求暂停。
 """
@@ -33,7 +33,7 @@ PAUSE_FILE = ".ai-factory/state/PAUSE"      # 有这个文件就做完当前工�
 RUNTIME = ".ai-factory/runtime"
 IGNORED = (".ai-factory/runtime/", ".ai-factory/state/")
 SAY = "[工厂] "                             # 队列模式把带这个前缀的行记进进度日志
-ATTEMPTS = 3
+ATTEMPTS = 5
 DEFAULT_TIMEOUT = 1200
 EXIT_PAUSED = 3
 
@@ -185,8 +185,8 @@ def ticket_prompt(root: Path, batch: str, task: dict[str, Any], attempt: int, no
         f"验收标准：{json.dumps(task['acceptance'], ensure_ascii=False)}",
         f"不做：{json.dumps(task['out_of_scope'], ensure_ascii=False)}" if task["out_of_scope"] else "",
         f"只许改这些路径：{allow}",
-        f"交付前自己跑门禁，修到通过：`bash {runner.GATE} quick \"{allow}\"`，命令的 timeout 填 7200000（可能要排队等构建锁，前台等它结束，不放后台、不反复查看）。"
-        "没过就按输出末尾的错误摘要改；退出码 10 是环境问题或要全量构建，不改代码，写明原因后结束。",
+        "不跑构建、测试和门禁，也跑不了：你结束后由引擎统一跑一次，没过会把错误发回来接着改。所以写完自己通读一遍改动，"
+        "核对编译、引用、代码规范和测试断言，没有把握的先查清再写，一次写对。",
         "在白名单和约束内确实做不了的（要改白名单外的文件、要全量构建、契约矛盾、缺必需的构件），不反复尝试："
         "写清卡在哪和建议的解法，最后单独一行写 `AIF_STOP: <一句话原因>` 后结束。能解决的错误不许用它。",
         "互不依赖的读取和检查放在同一轮里一起调用。",
@@ -196,13 +196,9 @@ def ticket_prompt(root: Path, batch: str, task: dict[str, Any], attempt: int, no
     return "\n".join(p for p in parts if p)
 
 
-def run_gate(root: Path, allow: str, batch: str, tid: str) -> tuple[int, str]:
-    """执行者已对同一份代码跑过并通过的，直接认可，不重复构建。"""
-    passed = root / RUNTIME / "gate-quick.pass"
-    if passed.is_file() and runner.sh(["bash", runner.GATE, "state", allow], root)[1].strip() == passed.read_text().strip():
-        return 0, ""
-    say(f"{tid} 执行完，跑 quick 门禁")
-    return runner.gate(root, "quick", allow, batch, tid)
+def fix_prompt(tid: str, gate_out: str) -> str:
+    return (f"执行工单 {tid}：引擎跑门禁没过，下面是错误。把列出的问题一次改完，同类问题在本工单的改动里一并查，改完就结束，规则和上次一样。"
+            f"\n\n```\n{gate_out[-8000:]}\n```")
 
 
 def write_error(root: Path, title: str, **fields: Any) -> None:
@@ -215,14 +211,16 @@ def run_task(root: Path, batch: str, task: dict[str, Any], preexisting: set[str]
     tid, allow = task["id"], " ".join(task["allowed_paths"])
     cfg = load_profile(root).get("claude") or {}
     tools = str_list(cfg.get("allowed_tools"))
-    tools = tools + [runner.GATE_TOOL] if tools else []
+    session = ""        # 上次正常结束的对话：接着它改，不用重读契约和代码
     mine = lambda: set(changed_files(root)) - preexisting
     for attempt in range(1, ATTEMPTS + 1):
         say(f"{tid} {'开始执行' if attempt == 1 else f'第 {attempt - 1} 次修复'}：{task['title']}")
         log = root / RUNTIME / f"logs/task-{tid}-attempt{attempt}.log"
         rel = log.relative_to(root)
-        rc, out, use = runner.claude(root, ticket_prompt(root, batch, task, attempt, note), tools=tools, model=str(cfg.get("model") or ""),
-                                     timeout=exec_timeout(), batch=batch, item=tid, log=log)
+        prompt = fix_prompt(tid, note) if session else ticket_prompt(root, batch, task, attempt, note)
+        rc, out, use = runner.claude(root, prompt, tools=tools, model=str(cfg.get("model") or ""), timeout=exec_timeout(),
+                                     batch=batch, item=tid, log=log, resume=session)
+        session = use.get("session", "") if rc == 0 else ""
         if rc == 127:
             write_error(root, f"{tid} 没执行", 原因=out)
             say(out)
@@ -243,7 +241,8 @@ def run_task(root: Path, batch: str, task: dict[str, Any], preexisting: set[str]
             return "blocked"
 
         if mine():
-            rc_gate, gate_out = run_gate(root, allow, batch, tid)
+            say(f"{tid} 写完，跑 quick 门禁")
+            rc_gate, gate_out = runner.gate(root, "quick", allow, batch, tid)
         else:
             rc_gate, gate_out = 1, "没有改动任何文件。查不到依赖里的类或接口，用 javap、unzip -l 查依赖包；仍做不了就按要求写 AIF_STOP。"
         ok = rc == 0 and rc_gate == 0
@@ -257,7 +256,7 @@ def run_task(root: Path, batch: str, task: dict[str, Any], preexisting: set[str]
             say(f"{tid} 提交失败：{msg[:200]}")
             return "blocked"
         # 门禁输出放最后：喂回模型和写进诊断的都是末尾一段
-        note = f"{out[-600:]}\n{gate_out}" if gate_out else out
+        note = gate_out if session else f"{out[-600:]}\n{gate_out}"
         if rc_gate == 10 or attempt == ATTEMPTS:
             dropped = discard(root, mine())
             env = rc_gate == 10

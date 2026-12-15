@@ -68,6 +68,7 @@ class Paused(Exception):
 class Autopilot:
     def __init__(self, worktree: Path) -> None:
         self.wt = worktree.resolve()
+        self.session = ""        # 最近一次正常结束的 Claude 对话
         self.rebased_from = ""   # 最近一次变基前的分叉点，合入前判断要不要重跑门禁
         self.ap = self.wt / ".ai-factory/state/autopilot"
         self.status_dir = self.ap / "status"
@@ -395,9 +396,10 @@ class Autopilot:
                 return m.group(1).upper(), m.group(2).strip()
         return "", ""
 
-    def claude(self, step: str, batch: str, prompt: str, tools: list[str]) -> tuple[int, str]:
+    def claude(self, step: str, batch: str, prompt: str, tools: list[str], resume: str = "") -> tuple[int, str]:
         rc, out, use = runner.claude(self.wt, prompt, tools=tools, model=self.model, timeout=self.timeout, batch=batch, item=step,
-                                     log=self.wt / f".ai-factory/runtime/logs/{step}-{batch}.log")
+                                     log=self.wt / f".ai-factory/runtime/logs/{step}-{batch}.log", resume=resume)
+        self.session = use.get("session", "") if rc == 0 else ""
         if use:
             runner.record(self.wt, step=step, batch=batch, item="", attempt=1, ok=rc == 0, **use)
         if rc != 0:
@@ -407,7 +409,7 @@ class Autopilot:
     def profile_tools(self) -> list[str]:
         cfg = factory.load_profile(self.wt).get("claude")
         tools = list(cfg.get("allowed_tools", [])) if isinstance(cfg, dict) else []
-        for t in ("Read", "Grep", "Glob", "Edit", "Write", "Agent", runner.GATE_TOOL):
+        for t in ("Read", "Grep", "Glob", "Edit", "Write", "Agent"):
             if t not in tools:
                 tools.append(t)
         return tools
@@ -546,8 +548,9 @@ class Autopilot:
         report = f".ai-factory/state/autopilot/reports/{batch}-review.md"
         tools = self.profile_tools()
         fail_log = flag.read_text(encoding="utf-8")[-3000:] if flag.is_file() else ""
-        for attempt in (1, 2):
-            prompt = REVIEW_PROMPT.format(
+        session = ""
+        for attempt in (1, 2, 3):
+            prompt = FIX_PROMPT.format(fail=fail_log) if session else REVIEW_PROMPT.format(
                 batch=batch, contract=contract or "（无）", union=" ".join(union), main=self.main_branch,
                 read_first=self.bullets(self.cfg_list("rules_files")),
                 review_focus=self.bullets(self.cfg_list("review_focus")),
@@ -556,7 +559,8 @@ class Autopilot:
                 asks=self.rel(self.asks_file(batch)), asks_format=ASKS_FORMAT,
                 full_fail=(f"\n整批 full 门禁没过，先修好它（日志末尾）：\n```\n{fail_log}\n```\n" if fail_log else ""))
             self.log(f"{batch} 评审第 {attempt} 轮开始")
-            rc, out = self.claude("review", batch, prompt, tools)
+            rc, out = self.claude("review", batch, prompt, tools, resume=session)
+            session = self.session
             verdict, why = self.marker(out, "AUTOPILOT_REVIEW")
             outside = [p for p in self.dirty() if not factory.within(p, union)]
             if outside:
@@ -590,7 +594,7 @@ class Autopilot:
                 raise Stop(f"{batch} full 门禁要人处理")
             fail_log = out_full[-3000:]
             self.log(f"{batch} 评审后 full 门禁没过（第 {attempt} 轮）")
-        self.needs_user(batch, "评审修了两轮，full 门禁仍没过", f"```\n{fail_log}\n```")
+        self.needs_user(batch, "评审修了三轮，full 门禁仍没过", f"```\n{fail_log}\n```")
         raise Stop(f"{batch} full 门禁修不过")
 
     def area_of(self, path: str) -> str | None:
@@ -836,7 +840,7 @@ PLAN_PROMPT = """你是 ai-factory 队列模式的规划步骤，本次只处理
          depends_on: []
          allowed_paths: ["<目录或文件>", ...]
          out_of_scope: ["<不做的事>", ...]
-         acceptance: ["要读：<文件列表>；要改：<文件列表>", "<验收条目>", ..., "quick 门禁通过"]
+         acceptance: ["要读：<文件列表>；要改：<文件列表>", "<验收条目>", ...]
      怎么拆按 planning.md 第 3 条；acceptance 第一条写清要读、要改的文件，让执行者少翻代码。
    - 只写这两类文件（契约和 BACKLOG.yaml），不改代码、不提交。
    - 最后一行输出 `AUTOPILOT_PLAN: READY`。
@@ -857,7 +861,7 @@ REVIEW_PROMPT = """你是 ai-factory 队列模式的评审步骤，批次 {batch
 处理：
 - 只修阻断项（会出错、不符合契约或项目文档、有安全口子、测试假通过、重复造了已有的能力）。抽象过头的写进建议。不许删改已有测试断言来迁就代码。
 - 只改这些路径：{union}。不要提交，提交由队列模式做。
-- 改完跑 `bash .ai-factory/scripts/gate.sh quick "{union}"` 修到通过。
+- 不跑构建、测试和门禁，也跑不了：你结束后由引擎统一跑一次，没过会把错误发回来。
 - 评审报告写进 {report}：阻断项和怎么修的、没修的建议（留给下一批）。
 - 发现必须用户定的事，包括：
 {needs_user}
@@ -865,6 +869,13 @@ REVIEW_PROMPT = """你是 ai-factory 队列模式的评审步骤，批次 {batch
 - 否则最后一行输出 `AUTOPILOT_REVIEW: PASS`。
 
 {asks_format}
+"""
+
+FIX_PROMPT = """评审后整批 full 门禁没过，日志末尾如下。把列出的问题一次改完，规则和上次一样，评审报告补上这一轮改了什么，最后一行照旧输出结论。
+
+```
+{fail}
+```
 """
 
 
