@@ -111,7 +111,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((fix["tickets"], fix["first_pass"], fix["cost"]), (1, 0, 2.0))   # 规划、两次执行、评审各 0.5
 
     def test_learns(self):
-        """计划写错的自己改好接着做，不问用户，并记给后面的规划；犯过两次的规则写进工单提示；慢的、白跑的门禁列为异常。"""
+        """计划写错的自己改好接着做，不问用户，并记给后面的规划；犯过两次的规则写进工单提示；慢的、白跑的门禁能查到，但不打扰人。"""
         repo, wt = self.project("Typo", "Two")
         self.finish(self.start(wt), wt)
         self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
@@ -126,15 +126,10 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((runner.lessons(wt), hub.slow_gates(wt)), ("", []))
         gate("B-2", 400, rules={"Cyclo": "圈复杂度 11"}, steps={"maven": 390})
         self.assertEqual(runner.lessons(repo), "- Cyclo：圈复杂度 11")
-        gate("B-3", 400, steps={"maven": 390})
-        self.assertEqual(hub.slow_gates(wt), [])        # 连着三次都慢才列
-        gate("B-4", 400, steps={"maven": 390})
-        slow = hub.slow_gates(wt)
-        self.assertIn("maven 6 分钟", slow[0]["text"])
-        hub.mark_seen([slow[0]["id"]])
-        self.assertEqual(hub.slow_gates(wt), [])
-        gate("B-5", 40, repeats={"mod-a": 40})
-        self.assertIn("白跑了 40 秒", hub.slow_gates(wt)[0]["text"])
+        self.assertIn("maven 6 分钟", hub.slow_gates(wt)[0])
+        gate("B-3", 40, repeats={"mod-a": 40})
+        self.assertIn("白跑了 40 秒", hub.slow_gates(wt)[1])
+        self.assertEqual(hub.line_alerts(wt, autopilot.collect_status(wt)), [])     # 慢不用人处理，不打扰
 
     def test_holding_batch_first(self):
         """重启时有做了一半的批次，先做完它，再开排在它前面的。"""

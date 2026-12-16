@@ -10,13 +10,13 @@
     hub.py start [线]       启动，不写哪条线就是全部
     hub.py pause [线]       暂停：做完手上这一步停下
     hub.py list [--json]    列出等你定的事和异常
-    hub.py seen             门禁太慢的异常看过了，不再列出（以后再慢的照样列）
+    hub.py slow             列出最近一天跑得太久、排队太久、白跑了的门禁，开会话的人据此改；不影响继续跑，不列到待办页
     hub.py answer           在终端里逐个回答
     hub.py answer <编号> <选项序号 或 "你的决定"> [第二个问题的 ...]   直接回答一个问题
 
 待办页只监听本机 127.0.0.1，设置在 ~/.ai-factory/hub/config.json：port 端口（缺省 8765），dialog 填 false 就不弹对话框。工作间由队列模式启动时自动登记。
 看门狗每隔几秒看一遍：队列模式进程意外没了就自动重启，接着断的地方跑（一条线一天最多 3 次，再断就列为异常；要停用暂停，别杀进程）；
-很久没有进展、门禁跑得或排队排得太久也列为异常。有线在跑时不让电脑空闲休眠（合上盖子仍会休眠）。新问题和异常在电脑上弹一次对话框，同一件事只弹一次。
+很久没有进展也列为异常。有线在跑时不让电脑空闲休眠（合上盖子仍会休眠）。新问题和异常在电脑上弹一次对话框，同一件事只弹一次。
 """
 from __future__ import annotations
 
@@ -42,10 +42,9 @@ import runner  # noqa: E402
 DEFAULT_PORT = 8765
 # 单步最长是规划、评审的 40 分钟时限；超过它日志还没动静，就是卡住了
 STALL_MINUTES = 45
-SLOW_MINUTES = {"quick": 5, "full": 15}   # 门禁超过这么久列为异常
-WAIT_MINUTES = {"quick": 5, "full": 20}    # 排队超过这么久列为异常；整批的一次只跑一个，几条线撞上时等别人跑完一次是正常的
-REPEAT_SECONDS = 30                        # 一次门禁里白跑超过这么久列为异常
-SLOW_TIMES = {"quick": 3, "full": 1}      # 连着几次都慢才列：单张工单偶尔碰上机器忙不算
+SLOW_MINUTES = {"quick": 5, "full": 15}   # 门禁超过这么久算慢
+WAIT_MINUTES = {"quick": 5, "full": 20}    # 排队超过这么久算慢；整批的一次只跑一个，几条线撞上时等别人跑完一次是正常的
+REPEAT_SECONDS = 30                        # 一次门禁里白跑超过这么久才列
 SCAN_SECONDS = 5
 REVIVE_PER_DAY = 3
 LABEL = "com.ai-factory.hub"
@@ -73,38 +72,27 @@ def line_alerts(wt: Path, st: dict) -> list[dict]:
     if state == "running" and last and last["minutes"] >= STALL_MINUTES:
         return [{"id": f"stall-{wt.name}-{last['at']}", "kind": "stall", "line": wt.name,
                  "text": f"已经 {last['minutes']} 分钟没有进展，最后一条：{last['text'][:120]}"}]
-    return slow_gates(wt)
+    return []
 
 
-def slow_gates(wt: Path) -> list[dict]:
-    """最近几次门禁都跑得太久或排队太久，或最近一次白跑了没变的内容。下一次正常了，或点过"知道了"，异常就消失。"""
-    out, seen = [], set(qs.read_json(qs.HUB_DIR / "seen.json") or [])
-    gates = [r for r in runner.runs(wt) if r["step"] == "gate"]
-    for r in gates[-1:]:
+def slow_gates(wt: Path) -> list[str]:
+    """最近一天跑得太久、排队太久，或内容没变又跑了一遍的门禁，每次一行。"""
+    out, since = [], f"{_dt.datetime.now() - _dt.timedelta(days=1):%Y-%m-%d %H:%M:%S}"
+    for r in runner.runs(wt):
+        if r["step"] != "gate" or r["at"] < since:
+            continue
+        why, level = [], r["level"]
+        if r["seconds"] > SLOW_MINUTES.get(level, 60) * 60:
+            steps = sorted((r.get("steps") or {}).items(), key=lambda s: -s[1])[:2]
+            why.append(f"跑了 {r['seconds'] // 60} 分钟" + (f"（{'、'.join(f'{n} {s // 60} 分钟' for n, s in steps)}）" if steps else ""))
+        if r["wait_seconds"] > WAIT_MINUTES.get(level, 60) * 60:
+            why.append(f"排队 {r['wait_seconds'] // 60} 分钟")
         repeats = r.get("repeats") or {}
-        if sum(repeats.values()) >= REPEAT_SECONDS and f"repeat-{wt.name}-{r['at']}" not in seen:
-            out.append({"id": f"repeat-{wt.name}-{r['at']}", "kind": "slow", "line": wt.name,
-                        "text": f"{r['item'] or r['batch']} 的 {r['level']} 门禁白跑了 {sum(repeats.values())} 秒，内容和参数都没变又跑了一次："
-                                + "、".join(repeats) + "。不影响继续跑，要开会话查原因"})
-    for level, limit in SLOW_MINUTES.items():
-        rows = [r for r in gates if r["level"] == level][-SLOW_TIMES[level]:]
-        if len(rows) < SLOW_TIMES[level] or any(r["seconds"] <= limit * 60 and r["wait_seconds"] <= WAIT_MINUTES[level] * 60 for r in rows):
-            continue
-        r = rows[-1]
-        if f"slow-{wt.name}-{level}-{r['at']}" in seen:
-            continue
-        steps = sorted((r.get("steps") or {}).items(), key=lambda s: -s[1])[:2]
-        out.append({"id": f"slow-{wt.name}-{level}-{r['at']}", "kind": "slow", "line": wt.name,
-                    "text": f"{r['item'] or r['batch']} 的 {level} 门禁跑了 {r['seconds'] // 60} 分钟（上限 {limit}），排队 {r['wait_seconds'] // 60} 分钟（上限 {WAIT_MINUTES[level]}）"
-                            + (f"，最慢的是 {'、'.join(f'{n} {s // 60} 分钟' for n, s in steps)}" if steps else "") + "。不影响继续跑，要开会话查原因"})
+        if sum(repeats.values()) >= REPEAT_SECONDS:
+            why.append(f"白跑了 {sum(repeats.values())} 秒：{'、'.join(repeats)}")
+        if why:
+            out.append(f"{r['at'][5:16]} {wt.name} {r['item'] or r['batch']} {level}：{'，'.join(why)}")
     return out
-
-
-def mark_seen(ids: list[str]) -> str:
-    f = qs.HUB_DIR / "seen.json"
-    old = [i for i in qs.read_json(f) or [] if i not in ids]
-    qs.write_json(f, (old + ids)[-200:])
-    return f"记下了 {len(ids)} 条"
 
 
 def stuck_deps(lines: list[dict]) -> list[dict]:
@@ -350,8 +338,6 @@ def make_handler(hub: Hub):
                     msg = start_line(line_by_name(str(body["line"])))
                 elif self.path == "/api/pause":
                     msg = pause_line(line_by_name(str(body["line"])))
-                elif self.path == "/api/seen":
-                    msg = mark_seen([str(body["id"])])
                 else:
                     self.reply(404, '{"error": "没有这个操作"}')
                     return
@@ -603,8 +589,8 @@ def main(argv: list[str]) -> int:
         return cmd_status()
     if cmd in ("start", "pause"):
         return cmd_line(cmd, rest)
-    if cmd == "seen":
-        print(mark_seen([a["id"] for a in scan()["alerts"] if a["kind"] == "slow"]))
+    if cmd == "slow":
+        print("\n".join(sorted(r for wt in qs.lines() for r in slow_gates(wt))) or "最近一天没有")
         return 0
     if cmd == "list":
         return cmd_list("--json" in rest)
