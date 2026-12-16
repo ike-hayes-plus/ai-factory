@@ -12,11 +12,12 @@
 依赖可以在同一仓库另一条线的队列里，合入主分支才算就绪。没就绪的先跳过；没有别的可做就原地等，定时查主分支，不调模型、不退出。
 每批依次走四步，状态记在 .ai-factory/state/autopilot/status/<批次>：
   planned   规划：查重、起草契约并自动冻结、拆工单
-  built     工厂：逐张做工单，整批收尾跑 full 门禁；工厂中途退出且没有阻塞的工单时自动重启一次；
+  built     工厂：逐张做工单；工厂中途退出且没有阻塞的工单时自动重启一次；
             因为计划写错停下的（白名单漏文件、文件名不合规范等），自己改好契约和工单接着做，一批最多两次，其余才找用户
-  reviewed  评审：审一轮，只修阻断项，改了代码再过 full 门禁；重跑 full 门禁前先同步主分支
+  reviewed  评审：审一轮，只修阻断项，再跑整批 full 门禁（一批只在这里跑，跑之前先同步主分支）；没过就接着修
   merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令。双方都是新增、没有重样的冲突自动合（两边都留），
             别的冲突让模型照两边的用意合，两边要求互相矛盾才找用户；变基后门禁没过，退回评审步骤修一次，仍不过才找用户
+画像配了 daily_check 的，每天开新批次前在主分支上跑一次 daily 门禁（每批不跑的下游检查放这里），没过就在队列最前面加一批去修。
 暂停：touch .ai-factory/state/PAUSE（或待办页点暂停），工厂做完当前工单、队列模式走完当前一步就停（不要直接杀进程）；再启动就接着往下跑。
 要用户定的事：批次置 needs-user，写成带选项的问题存进 questions/（格式见 engine/questions.py），详情在 needs/<批次>.md。
 规划阶段卡住的批次跳过、接着跑别的批次；工厂、评审、合入阶段卡住，工作分支上有这一批没合入的提交，就原地等。
@@ -58,6 +59,9 @@ DEPS_POLL = int(os.environ.get("AIF_DEPS_POLL") or 30)   # 等依赖时隔多少
 MARK_SIZE = 31   # 冲突标记的长度，取长一些，免得和正文里的分隔线混淆
 
 SELF_FIXES = 2   # 一批里计划写错自己改的次数，再停就找用户
+
+DAILY = "每日检查"
+DAILY_SECONDS = float(os.environ.get("AIF_DAILY_SECONDS") or 86400)
 
 LINE = "整条线"   # 不属于某一批的停下（工作间脏、已有工厂在跑等）
 
@@ -204,7 +208,7 @@ class Autopilot:
 
     def run_factory(self, batch: str) -> tuple[int, str]:
         """跑工厂，边跑边把进度行写进终端和 LOG.md；返回退出码和完整输出。"""
-        proc = subprocess.Popen([sys.executable, ".ai-factory/engine/factory.py"], cwd=self.wt, stdout=subprocess.PIPE,
+        proc = subprocess.Popen([sys.executable, ".ai-factory/engine/factory.py", "--no-full"], cwd=self.wt, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
         lines = []
         assert proc.stdout is not None
@@ -775,13 +779,9 @@ class Autopilot:
                 return False
             self.needs_user(batch, reason, detail)
             raise Stop(f"{batch} 工厂阻塞")
-        full_log = self.wt / ".ai-factory/runtime/logs/gate-full.log"
-        flag = self.ap / f"fullfail-{batch}.log"
         if rc != 0:
-            flag.write_text(full_log.read_text(encoding="utf-8") if full_log.is_file() else out, encoding="utf-8")
-            self.log(f"{batch} 工单全部完成，整批 full 门禁没过，交评审步骤修")
-        else:
-            flag.unlink(missing_ok=True)
+            self.needs_user(batch, f"工厂异常退出（退出码 {rc}）", f"```\n{out[-2000:]}\n```")
+            raise Stop(f"{batch} 工厂异常退出")
         self.set_status(batch, "built")
         return True
 
@@ -793,8 +793,7 @@ class Autopilot:
         tools = self.profile_tools()
         fail_log = flag.read_text(encoding="utf-8")[-3000:] if flag.is_file() else ""
         session = ""
-        if flag.is_file():
-            self.rebase_main(batch)      # 没过的可能是主分支后来修好的旧问题，先拿到再修、再跑
+        self.rebase_main(batch)      # 评审和门禁都对着最新的主分支，不会卡在它已经修好的旧问题上
         for attempt in (1, 2, 3):
             prompt = FIX_PROMPT.format(fail=fail_log) if session else REVIEW_PROMPT.format(
                 batch=batch, contract=contract or "（无）", union=" ".join(union), main=self.main_branch,
@@ -816,8 +815,7 @@ class Autopilot:
                 self.needs_user(batch, f"评审要改白名单以外的文件：{outside[:5]}",
                                 f"这些改动没有保留在工作间，存成了补丁 `{self.rel(patch)}`，评审报告：`{report}`")
                 raise Stop(f"{batch} 评审越界")
-            changed = bool(self.dirty())
-            if changed:
+            if self.dirty():
                 self.sh(["git", "add", "-A"])
                 self.sh(["git", "commit", "-q", "-m", f"评审修正({batch}): 修阻断项（自动驾驶）"])
             if verdict == "NEEDS_USER":
@@ -826,11 +824,6 @@ class Autopilot:
             if verdict != "PASS":
                 self.needs_user(batch, f"评审步骤没有给出结论（退出码 {rc}）", f"```\n{out[-2000:]}\n```")
                 raise Stop(f"{batch} 评审无结论")
-            if not changed and not fail_log:
-                # 评审没改代码，工厂收尾时 full 门禁已过，不重复构建
-                self.set_status(batch, "reviewed")
-                return
-            flag.write_text("评审改过代码，full 门禁还没过\n", encoding="utf-8")      # 中途停下再接着跑时不会漏掉
             self.rebase_main(batch)
             rc_full, out_full = runner.gate(self.wt, "full", "", batch)
             if rc_full == 0:
@@ -842,7 +835,7 @@ class Autopilot:
                 raise Stop(f"{batch} full 门禁要人处理")
             flag.write_text(out_full, encoding="utf-8")
             fail_log = out_full[-3000:]
-            self.log(f"{batch} 评审后 full 门禁没过（第 {attempt} 轮）")
+            self.log(f"{batch} 整批 full 门禁没过（第 {attempt} 轮）")
         self.needs_user(batch, "评审修了三轮，full 门禁仍没过", f"```\n{fail_log}\n```")
         raise Stop(f"{batch} full 门禁修不过")
 
@@ -1018,6 +1011,8 @@ class Autopilot:
                 self.stage = "plan"
                 if self.missing_deps(batch):
                     continue
+                if not self.holding() and self.daily_check():
+                    return True      # 队列最前面加了一批，从头排
                 if self.step_plan(batch, note) != "READY":
                     continue
                 st = "planned"
@@ -1044,6 +1039,41 @@ class Autopilot:
             if qs.answered(self.wt):
                 return True   # 先处理刚回答的，再从队列头排
         return progressed
+
+    def daily_check(self) -> bool:
+        """一天一次，在主分支上查上次通过以来的改动有没有弄坏下游；同一仓库的几条线只跑一次。没过返回 True：队列最前面加了一批去修。"""
+        if not self.cfg.get("daily_check") or self.dirty():
+            return False
+        self.lock_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_dir / f"aif-daily-{self.repo_name}.lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False         # 另一条线正在跑
+            book = self.lock_dir / f"aif-daily-{self.repo_name}.json"
+            last = qs.read_json(book) or {}
+            if time.time() - last.get("at", 0) < DAILY_SECONDS:
+                return False
+            self.rebase_main(DAILY)
+            head = self.sh(["git", "rev-parse", "HEAD"], log=False)[1].strip()
+            base, rc, out = last.get("passed", ""), 0, ""
+            if base and base != head:
+                self.log(f"每日检查开始：{base[:8]} 到 {head[:8]}")
+                rc, out = runner.gate(self.wt, "daily", "", DAILY, base=base)
+                self.log("每日检查" + ("通过" if rc == 0 else "没过"))
+            # 没过的起点不动，修好后下一次从原来的地方查起；第一次没有起点，从现在算起（之前的改动各批都查过）
+            qs.write_json(book, {"at": time.time(), "passed": head if rc == 0 else base})
+        if rc == 10:
+            self.notify("自动驾驶：每日检查没跑成", out.strip()[-120:])
+        if rc in (0, 10):
+            return False
+        batch = f"DAILY-{_dt.datetime.now():%Y%m%d}"
+        log = self.needs_dir / f"{batch}.log"
+        log.write_text(out[-8000:], encoding="utf-8")
+        queue = self.ap / "QUEUE"
+        queue.write_text(f"{batch} 主分支的每日检查没过，修好它。没有计划文件，失败信息在 {self.rel(log)}\n" + queue.read_text(encoding="utf-8"), encoding="utf-8")
+        self.log(f"每日检查没过，{batch} 排到队列最前面")
+        return True
 
     def recover_questions(self) -> None:
         """等用户、却没有待答问题的批次（写问题时进程退出、上次选了先放着后又启动），补上问题。"""
@@ -1167,7 +1197,7 @@ MERGE_PROMPT = """你是 ai-factory 队列模式的合并步骤。批次 {batch}
 4. 最后一行输出 `AUTOPILOT_MERGE: DONE`。只有两边的业务规则、接口或数据含义互相矛盾，留哪个要人来定时，才输出 `AUTOPILOT_MERGE: CONFLICT <矛盾在哪，一句话>`。
 """
 
-FIX_PROMPT = """评审后整批 full 门禁没过，日志末尾如下。把列出的问题一次改完，规则和上次一样，评审报告补上这一轮改了什么，最后一行照旧输出结论。
+FIX_PROMPT = """整批 full 门禁没过，日志末尾如下。把列出的问题一次改完，规则和上次一样，评审报告补上这一轮改了什么，最后一行照旧输出结论。
 
 ```
 {fail}

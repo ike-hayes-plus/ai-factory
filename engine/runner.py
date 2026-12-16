@@ -169,10 +169,11 @@ def plan_lessons(root: Path) -> str:
 
 
 # ---------- 门禁 ----------
-def gate(root: Path, level: str, allow: str, batch: str, item: str = "") -> tuple[int, str]:
+def gate(root: Path, level: str, allow: str, batch: str, item: str = "", base: str = "") -> tuple[int, str]:
+    """跑一次门禁；base 是改动范围的起点，不写就是和主分支的分叉点。"""
     started = time.time()
     set_live(root, batch=batch, item=item, doing=f"跑 {level} 门禁", started=started)
-    p = subprocess.run(["bash", GATE, level, allow], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    p = subprocess.run(["bash", GATE, level, allow], cwd=root, env={**os.environ, **({"AIF_BASE": base} if base else {})}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True, errors="replace")
     ok = p.returncode == 0
     steps = {name: int(sec) for name, sec in re.findall(r"^\[STEP\] (\S+) (\d+)$", p.stdout, re.M)}

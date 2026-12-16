@@ -219,5 +219,5 @@ def verify(root: Path, level: str) -> int:
 
 if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] != "verify":
-        sys.exit("用法: profile_helper.py verify <quick|full>")
+        sys.exit("用法: profile_helper.py verify <quick|full|daily>")
     sys.exit(verify(Path.cwd(), sys.argv[2]))

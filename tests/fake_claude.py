@@ -56,7 +56,7 @@ if prompt == "卡死":
     subprocess.Popen(["sleep", "600"])
     time.sleep(600)
 
-if m := re.search(r"规划步骤，本次只处理批次 (\w+)", prompt):
+if m := re.search(r"规划步骤，本次只处理批次 ([\w-]+)", prompt):
     b = m[1]
     called(f"plan {b}")
     if b == "Ask" and not Path("docs/decision.md").exists():
@@ -66,7 +66,7 @@ if m := re.search(r"规划步骤，本次只处理批次 (\w+)", prompt):
     if b == "Skip" and not Path("src/Dep.txt").exists():
         end("AUTOPILOT_PLAN: SKIP Dep 还没合入")
     put(f".ai-factory/contracts/CONTRACT-{b}-x.md")
-    path = {"Key": "key/k.txt", "Add": "src/list.txt"}.get(b, f"src/{b}.txt")
+    path = {"Key": "key/k.txt", "Add": "src/list.txt"}.get(b, "src" if b.startswith("DAILY") else f"src/{b}.txt")
     (state / "BACKLOG.yaml").write_text(f'batch_id: "{b}"\ntasks:\n  - id: "{b}-01"\n    title: "写文件: 一"\n    status: "pending"\n'
                                         f'    depends_on: []\n    allowed_paths: ["{path}"]\n    acceptance: ["有文件"]\n')
     end("AUTOPILOT_PLAN: READY")
@@ -87,10 +87,12 @@ if m := re.search(r"落实步骤。批次 (\w+)", prompt):
     f = state / "BACKLOG.yaml"
     f.write_text(f.read_text().replace('- "src/Stop.txt"', '- "src/Stop.txt"\n      - "src/Stop2.txt"'))
     end("AUTOPILOT_ANSWER: BUILD 补了白名单")
-if m := re.search(r"评审步骤，批次 (\w+)", prompt):
+if m := re.search(r"评审步骤，批次 ([\w-]+)", prompt):
     called(f"review {m[1]}")
-    if "整批 full 门禁没过" in prompt:
-        put("src/list.txt", Path("src/list.txt").read_text().replace("撞", "好"))
+    end("AUTOPILOT_REVIEW: PASS")
+if prompt.startswith("整批 full 门禁没过"):
+    called("fix full")
+    put("src/list.txt", Path("src/list.txt").read_text().replace("撞", "好"))
     end("AUTOPILOT_REVIEW: PASS")
 
 if m := re.search(r"合并步骤。批次 (\w+)", prompt):
@@ -104,8 +106,12 @@ if m := re.search(r"合并步骤。批次 (\w+)", prompt):
     put("src/stray.txt")       # 越界改动，应当被撤掉
     end("AUTOPILOT_MERGE: DONE")
 
-b = re.search(r"执行工单 (\w+)-01", prompt)[1]
+b = re.search(r"执行工单 ([\w-]+)-01", prompt)[1]
 n = called(f"ticket {b}")
+if b.startswith("DAILY"):
+    put(f"src/{b}.txt", "好")
+    put("src/Low.txt", "好")
+    end("ok")
 if b == "Stop":
     if "Stop2.txt" not in prompt:
         put("src/Stop.txt", "做了一半")

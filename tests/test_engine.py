@@ -148,8 +148,38 @@ class EngineTest(unittest.TestCase):
         self.assertTrue((repo / "src/Half.txt").exists() and (repo / "src/First.txt").exists())
         self.assertEqual(qs.load_all(wt), [])
 
+    def test_daily_check(self):
+        """每日检查：没过的排一批去修，起点留在上次通过的地方；修好后下次通过，没到时间不跑。"""
+        repo, wt = self.project("One")
+        profile = repo / ".ai-factory/project-profile.yaml"
+        (repo / "daily.sh").write_text('[ "$AIF_GATE_LEVEL" != daily ] || { echo "$AIF_BASE" >> ../daily; ! grep -q 低 src/Low.txt; }\n')
+        profile.write_text(profile.read_text().replace("autopilot:", '  - "bash daily.sh"\nautopilot:\n  daily_check: true', 1))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "起点")
+        git(wt, "rebase", "-q", "main")
+        first = git(repo, "rev-parse", "HEAD").strip()
+        self.finish(self.start(wt), wt)
+        self.assertFalse((wt.parent / "daily").exists())       # 第一次只记起点
+        (repo / "src/Low.txt").write_text("低")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "弄坏下游")
+        queue, book = wt / ".ai-factory/state/autopilot/QUEUE", wt.parent / "locks/aif-daily-repo.json"
+        queue.write_text(queue.read_text() + "Two 说明\n")
+        self.finish(self.start(wt), wt)
+        self.assertFalse((wt.parent / "daily").exists())       # 没到一天
+        qs.write_json(book, {**qs.read_json(book), "at": 0})
+        queue.write_text(queue.read_text() + "Three 说明\n")
+        self.finish(self.start(wt), wt)
+        self.assertRegex(queue.read_text(), r"^DAILY-\d{8} ")
+        self.assertEqual(((repo / "src/Low.txt").read_text(), qs.read_json(book)["passed"]), ("好", first))
+        qs.write_json(book, {**qs.read_json(book), "at": 0})
+        queue.write_text(queue.read_text() + "Four 说明\n")
+        self.finish(self.start(wt), wt)
+        self.assertEqual((wt.parent / "daily").read_text().split(), [first, first])
+        self.assertNotEqual(qs.read_json(book)["passed"], first)
+
     def test_two_lines(self):
-        """双方都是新增的冲突自动合、合完没过门禁退回评审修；依赖在另一条线上的原地等，合入后接着跑。"""
+        """双方都是新增的冲突自动合、合完没过门禁接着修；依赖在另一条线上的原地等，合入后接着跑。"""
         repo, wt = self.project("Add", "Skip", "Next [Dep]")
         (repo / "src/list.txt").write_text("原\n")
         profile = repo / ".ai-factory/project-profile.yaml"
@@ -164,7 +194,7 @@ class EngineTest(unittest.TestCase):
         p = self.start(wt)
         wait_for(lambda: (qs.read_json(wt / ".ai-factory/state/autopilot/engine.json") or {}).get("state") == "depends", "等依赖")
         self.assertEqual((repo / "src/list.txt").read_text(), "原\n好\nAdd\n")
-        self.assertEqual((self.calls("review Add"), self.calls("plan Skip"), self.calls("plan Next")), (2, 1, 0))
+        self.assertEqual((self.calls("review Add"), self.calls("fix full"), self.calls("plan Skip"), self.calls("plan Next")), (1, 1, 1, 0))
         lines = [autopilot.collect_status(w) for w in (wt, other)]
         self.assertEqual([a["kind"] for a in hub.stuck_deps(lines)], ["deps"])     # 另一条线没在跑
         self.finish(self.start(other), other)

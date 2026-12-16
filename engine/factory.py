@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""ai-factory 工厂：把 .ai-factory/state/BACKLOG.yaml 里的一批工单逐张做完，最后跑整批 full 门禁。
+"""ai-factory 工厂：把 .ai-factory/state/BACKLOG.yaml 里的一批工单逐张做完，再跑整批 full 门禁。
 
-    python3 .ai-factory/engine/factory.py [--once]     在工作分支上跑；--once 只做一张
+    python3 .ai-factory/engine/factory.py [--once | --no-full]     在工作分支上跑；--once 只做一张，--no-full 不跑整批 full 门禁（队列模式评审后再跑）
 
 每张工单：让 Claude 写完 → 引擎跑 quick 门禁 → 通过就提交白名单内的改动。执行者自己不能构建；没过就把错误发回同一个对话再修，
 最多修 4 次，仍不过就撤掉改动、置 blocked，依赖它的也置 blocked，别的接着做。执行者声明做不了（AIF_STOP）的不重试，半成品存成补丁，重跑时恢复。
 中断（超时、进程退出）后重启，接着白名单内留下的半成品做。原因写进 state/ERRORS_ACTIVE.md。
-退出码：0 整批完成且 full 门禁通过；1 有阻塞、环境问题或 full 门禁没过；3 按要求暂停。
+退出码：0 整批完成（且 full 门禁通过）；1 有阻塞、环境问题或 full 门禁没过；3 按要求暂停。
 """
 from __future__ import annotations
 
@@ -272,7 +272,7 @@ def run_task(root: Path, batch: str, task: dict[str, Any], preexisting: set[str]
 # ---------- 一批 ----------
 def main(argv: list[str]) -> int:
     root = Path.cwd()
-    if argv not in ([], ["--once"]):
+    if argv not in ([], ["--once"], ["--no-full"]):
         print(__doc__)
         return 1
     # 门禁通过就自动提交，不能直接落到 main 这类分支上
@@ -327,12 +327,15 @@ def main(argv: list[str]) -> int:
         save_backlog(path, meta, tasks)
         if result == "env":
             return 1
-        if argv:
+        if argv == ["--once"]:
             return 0 if result == "done" else 1
 
     if not tasks or any(t["status"] != "done" for t in tasks):
         say("没有能做的工单：" + ("队列是空的" if not tasks else "有阻塞"))
         return 1
+    if argv == ["--no-full"]:
+        say("工单全部完成")
+        return 0
     if (root / PAUSE_FILE).exists():
         say("工单全部完成，按要求暂停，整批 full 门禁下次启动再跑")
         return EXIT_PAUSED

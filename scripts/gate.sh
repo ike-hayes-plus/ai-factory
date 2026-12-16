@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 门禁入口：bash .ai-factory/scripts/gate.sh <quick|full> ["白名单路径1 白名单路径2"]
+# 门禁入口：bash .ai-factory/scripts/gate.sh <quick|full|daily> ["白名单路径1 白名单路径2"]
 # 先查改动范围，再跑画像里的 verify_commands。退出码 10 是环境问题或要全量构建，不该改代码。
 # 只由引擎调用，执行者不能自己跑。
 LEVEL="${1:-quick}"
