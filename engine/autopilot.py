@@ -597,7 +597,8 @@ class Autopilot:
         text = "；".join(f"{b} 等 {'、'.join(left)}" for b, left in missing.items())
         self.log(f"等依赖合入：{text}")
         qs.set_engine(self.wt, "depends", "、".join(sorted({d for left in missing.values() for d in left})))
-        self.sleep_until(lambda: self.missing_deps() != missing)
+        queue = read_queue(self.wt)
+        self.sleep_until(lambda: self.missing_deps() != missing or read_queue(self.wt) != queue)      # 等的时候可能往队列里加了能做的
         qs.set_engine(self.wt, "running")
         return True
 
