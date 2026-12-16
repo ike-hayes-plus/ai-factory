@@ -1385,7 +1385,7 @@ class Autopilot:
 
 PLAN_PROMPT = """你是 ai-factory 队列模式的规划步骤，本次只处理批次 {batch}（{note}）。无人值守：不要反问，不要等确认。对用户可见的文字一律用简体中文。
 
-先读（互不依赖的读取同一轮并发；大范围搜索派只读子代理，指定 sonnet 或 haiku 模型）：
+先读（互不依赖的读取同一轮并发；先搜再读，只读用得到的章节和行段；大范围搜索才派只读子代理，指定 sonnet 或 haiku 模型）：
 - .ai-factory/rules/planning.md，.ai-factory/contracts/ 下已有契约（格式照 CONTRACT.template.md）
 {read_first}
 
@@ -1418,7 +1418,7 @@ AHEAD_PROMPT = """你是 ai-factory 队列模式的提前检查步骤。下面�
 
 {batches}
 
-先读（互不依赖的读取同一轮并发；大范围搜索派只读子代理，指定 sonnet 或 haiku 模型）：
+先读（互不依赖的读取同一轮并发；先搜再读，只读用得到的章节和行段；大范围搜索才派只读子代理，指定 sonnet 或 haiku 模型）：
 {read_first}
 
 要用户定的事包括：

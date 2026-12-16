@@ -307,7 +307,8 @@ def _claude_once(root: Path, prompt: str, *, tools: list[str], model: str, timeo
     if resume:
         cmd += ["--resume", resume]
     if tools:
-        cmd += ["--allowedTools", ",".join(tools)]
+        # 只带用得到的工具：别的工具光说明就占两万多字，每一轮都要重算一遍额度（实测开场 4.3 万降到 1.7 万）
+        cmd += ["--allowedTools", ",".join(tools), "--tools", ",".join(dict.fromkeys(t.split("(")[0] for t in tools))]
     if model:
         cmd += ["--model", model]
     started = time.time()
