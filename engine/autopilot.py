@@ -20,7 +20,9 @@
 画像配了 daily_check 的，每天开新批次前在主分支上跑一次 daily 门禁（每批不跑的下游检查放这里），没过就在队列最前面加一批去修。
 暂停：touch .ai-factory/state/PAUSE（或待办页点暂停），工厂做完当前工单、队列模式走完当前一步就停（不要直接杀进程）；再启动就接着往下跑。
 要用户定的事：批次置 needs-user，写成带选项的问题存进 questions/（格式见 engine/questions.py），详情在 needs/<批次>.md。
-规划阶段卡住的批次跳过、接着跑别的批次；工厂、评审、合入阶段卡住，工作分支上有这一批没合入的提交，就原地等。
+卡住的批次不挡别的：规划阶段的直接跳过；工厂、评审、合入阶段的，有别的能做时搁到一边（提交存在 refs/aif/parked/<批次>，工单存在 parked/<批次>/，
+工作分支退回主分支），答完再取回来接着做。环境问题不搁：换一批照样会撞上。最多搁 3 批，再多变基冲突的代价太大。
+画像配了 ask_ahead 的，每做几批就提前查一次后面几批有什么要用户定，一次问完。
 进程不退出：用户在待办页（engine/hub.py）、命令行或对话里答完，它按答案改好文件接着跑。过程写在 LOG.md。
 
 项目专属的内容都在画像 .ai-factory/project-profile.yaml 的 autopilot 一节（见 project-profile.template.yaml）。
@@ -57,6 +59,8 @@ STATUSES = ("planned", "built", "reviewed", "merged", "needs-user")   # 另有 o
 DEPS_POLL = int(os.environ.get("AIF_DEPS_POLL") or 30)   # 等依赖时隔多少秒查一次主分支
 
 MARK_SIZE = 31   # 冲突标记的长度，取长一些，免得和正文里的分隔线混淆
+
+MAX_PARKED = 3   # 同时搁着等用户的批次数
 
 SELF_FIXES = 2   # 一批里计划写错自己改的次数，再停就找用户
 
@@ -157,9 +161,10 @@ class Autopilot:
         self.needs_dir = self.ap / "needs"
         self.reports_dir = self.ap / "reports"
         self.archive_dir = self.ap / "archive"
+        self.parked_dir = self.ap / "parked"
         self.asked = False       # 这一轮停下时有没有写过问题
         self.stage = "plan"      # 当前批次走到哪一步：plan、build、review、merge；问题里记着它，答完从这一步接着跑
-        for d in (self.status_dir, self.needs_dir, self.reports_dir, self.archive_dir):
+        for d in (self.status_dir, self.needs_dir, self.reports_dir, self.archive_dir, self.parked_dir):
             d.mkdir(parents=True, exist_ok=True)
         self.backlog_path = self.wt / ".ai-factory/state/BACKLOG.yaml"
         rc, common = self.sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], log=False)
@@ -241,8 +246,8 @@ class Autopilot:
         (self.status_dir / batch).write_text(st + "\n", encoding="utf-8")
         self.log(f"{batch} → {st}")
 
-    def needs_user(self, batch: str, reason: str, detail: str = "", kind: str = "decision", redo: str = "") -> None:
-        """写下详情和带选项的问题，批次置 needs-user。kind=approval 是合入前确认，选项固定。"""
+    def needs_user(self, batch: str, reason: str, detail: str = "", kind: str = "decision", redo: str = "", env: bool = False) -> None:
+        """写下详情和带选项的问题，批次置 needs-user。kind=approval 是合入前确认，选项固定；env 是环境问题，这一批不搁到一边。"""
         f = self.needs_dir / f"{batch}.md"
         head = f"# {batch} 等用户处理\n\n- 时间：{_dt.datetime.now():%Y-%m-%d %H:%M}\n- 原因：{reason}\n"
         if detail:
@@ -260,7 +265,7 @@ class Autopilot:
         for q in qs.waiting(self.wt):
             if q["batch"] == batch:
                 qs.set_state(self.wt, q["id"], "closed", "同一批有了新问题")
-        qs.create(self.wt, batch, self.stage, kind, title or reason, asks, f"needs/{batch}.md", redo)
+        qs.create(self.wt, batch, self.stage, kind, title or reason, asks, f"needs/{batch}.md", redo, env)
         self.asked = True
         self.set_status(batch, "needs-user")
         self.banner(f"{batch} 等你定", title or reason)
@@ -362,15 +367,96 @@ class Autopilot:
         meta, tasks = self.tasks()
         return meta["batch_id"] if tasks else ""
 
+    # ---------- 搁到一边、取回来 ----------
+    def parked(self, batch: str) -> bool:
+        return (self.parked_dir / batch / "BACKLOG.yaml").is_file()
+
+    def extra_commits(self, batch: str) -> list[str]:
+        """工作分支上不属于 batch、还没进主分支的提交：规划阶段的批次落实用户决定时改的文档。"""
+        _, out = self.sh(["git", "log", "--reverse", "--format=%H %s", f"{self.main_branch}..HEAD"], log=False)
+        rows = [l.split(" ", 1) for l in out.splitlines()]
+        return [h for h, title in rows if title.startswith("用户决定(") and not title.startswith(f"用户决定({batch})")]
+
+    def move_to(self, commit: str, extra: list[str]) -> None:
+        """工作分支换到 commit，再补上 extra 这几个提交（已经有的跳过）。"""
+        _, old = self.sh(["git", "rev-parse", "HEAD"], log=False)
+        if self.sh(["git", "reset", "-q", "--hard", commit])[0] != 0:
+            raise Stop(f"工作分支换不到 {commit}")
+        for c in extra:
+            if self.sh(["git", "cherry-pick", c], log=False)[0] == 0:
+                continue
+            if not self.sh(["git", "diff", "--name-only", "--diff-filter=U"], log=False)[1].strip():
+                self.sh(["git", "cherry-pick", "--skip"], log=False)
+                continue
+            self.sh(["git", "cherry-pick", "--abort"], log=False)
+            self.sh(["git", "reset", "-q", "--hard", old.strip()])
+            raise Stop(f"用户决定的提交 {c[:8]} 和 {commit[-40:]} 冲突，要人合")
+
+    def park(self, batch: str, stage: str) -> bool:
+        """把占着分支的批次搁到一边。parked/<批次> 最先写、取回时最后删，中途被杀的由 finish_moving 收尾。"""
+        if self.dirty():
+            return False
+        if self.sh(["git", "update-ref", f"refs/aif/parked/{batch}", "HEAD"])[0] != 0:
+            return False
+        extra, box = self.extra_commits(batch), self.parked_dir / batch
+        box.mkdir(exist_ok=True)
+        (box / "stage").write_text(stage, encoding="utf-8")
+        err = self.wt / ".ai-factory/state/ERRORS_ACTIVE.md"
+        if err.is_file():
+            (box / err.name).write_bytes(err.read_bytes())
+        (box / "BACKLOG.yaml").write_bytes(self.backlog_path.read_bytes())
+        try:
+            self.move_to(self.main_branch, extra)
+        except Stop:
+            self.drop_parked(batch)
+            return False
+        self.reset_backlog()
+        self.log(f"{batch} 先搁到一边，接着做别的")
+        return True
+
+    def unpark(self, batch: str) -> None:
+        box = self.parked_dir / batch
+        self.move_to(f"refs/aif/parked/{batch}", self.extra_commits(batch))
+        err = box / "ERRORS_ACTIVE.md"
+        if err.is_file():
+            (self.wt / ".ai-factory/state/ERRORS_ACTIVE.md").write_bytes(err.read_bytes())
+        self.backlog_path.write_bytes((box / "BACKLOG.yaml").read_bytes())
+        self.drop_parked(batch)
+        self.log(f"{batch} 取回来接着做")
+
+    def drop_parked(self, batch: str) -> None:
+        import shutil
+        (self.parked_dir / batch / "BACKLOG.yaml").unlink(missing_ok=True)
+        shutil.rmtree(self.parked_dir / batch, ignore_errors=True)
+        self.sh(["git", "update-ref", "-d", f"refs/aif/parked/{batch}"])
+
+    def finish_moving(self) -> None:
+        """搁到一边、取回来的中途被杀：工单还在、又记着搁置的，一律当作取回来。"""
+        hold = self.holding()
+        if hold and self.parked(hold):
+            self.unpark(hold)
+
+    def park_if_useful(self) -> bool:
+        """占着分支的批次在等用户，又有别的能做，就搁到一边。"""
+        hold = self.holding()
+        if not self.held() or sum(1 for _ in self.parked_dir.iterdir()) >= MAX_PARKED:
+            return False
+        mine = [q for q in qs.waiting(self.wt) if q["batch"] in (hold, LINE)]
+        if not mine or any(q["kind"] == "line" or q.get("env") for q in mine):
+            return False
+        missing = self.missing_deps()
+        ready = any(not self.status(b) and b not in missing for b, _ in self.queue()) or any(q["batch"] != hold for q in qs.answered(self.wt))
+        return ready and self.park(hold, mine[-1]["stage"])
+
     def apply_answers(self) -> bool:
-        """处理已回答的问题；有处理的返回 True。占着分支的批次停着时只处理它的，别的等它合入后再处理。"""
+        """处理已回答的问题；有处理的返回 True。有批次占着分支时只处理它的，别的等它合入或搁到一边后再处理；搁着的先取回来。"""
         done = False
         for q in qs.load_all(self.wt):
             # 状态被直接改掉的（临时会话处理过、删了状态文件），问题作废
             if q["state"] == "open" and q["kind"] != "line" and self.status(q["batch"]) != "needs-user":
                 qs.set_state(self.wt, q["id"], "closed", "批次已不在等用户")
-        hold = self.holding()
-        for q in qs.answered(self.wt):
+        for q in sorted(qs.answered(self.wt), key=lambda q: self.parked(q["batch"])):     # 改文档的决定先落实，再取回搁着的
+            hold = self.holding()
             if hold and q["batch"] not in (hold, LINE):
                 continue
             self.apply_answer(q)
@@ -388,13 +474,15 @@ class Autopilot:
                 raise StopLine("按你的选择停下")
             return
         if "hold" in actions:
-            # 先不做：移出本轮，批次留在 needs-user；占着分支的不能跳过，照样等
+            if self.holding() == batch and not self.park(batch, q["stage"]):
+                qs.set_state(self.wt, q["id"], "applied", "先放着")
+                raise StopLine(f"{batch} 按你的选择先放着；工作间有没提交的改动，搁不到一边，这条线停下")
             qs.set_state(self.wt, q["id"], "applied", "先放着")
-            if self.holding() == batch:
-                raise StopLine(f"{batch} 按你的选择先放着；它占着工作分支，这条线停下")
             (self.status_dir / batch).write_text("on-hold\n", encoding="utf-8")
             self.log(f"{batch} → on-hold")
             return
+        if self.parked(batch):
+            self.unpark(batch)
         if q["kind"] == "approval":
             (self.ap / f"approved-{batch}").write_text(self.approval_digest(), encoding="utf-8")
         if q.get("redo") and plain and all(a == "retry" for a in actions):
@@ -752,6 +840,8 @@ class Autopilot:
     def step_build(self, batch: str) -> None:
         if self.factory_running():
             raise Stop("这个工作间里已有工厂在跑，等它结束再启动自动驾驶")
+        if not self.dirty():
+            self.rebase_main(batch)      # 搁过一阵的先跟上主分支，冲突早点合
         for fixes in range(SELF_FIXES + 1):
             if self.build_once(batch, can_fix=fixes < SELF_FIXES):
                 return
@@ -777,10 +867,10 @@ class Autopilot:
             detail = f"## ERRORS_ACTIVE\n\n{err_text[-3000:]}\n\n## 工厂输出末尾\n\n```\n{out[-1500:]}\n```"
             if can_fix and blocked and self.fix_plan(batch, reason, detail):
                 return False
-            self.needs_user(batch, reason, detail)
+            self.needs_user(batch, reason, detail, env=not blocked and "NEED_FULL" not in detail)
             raise Stop(f"{batch} 工厂阻塞")
         if rc != 0:
-            self.needs_user(batch, f"工厂异常退出（退出码 {rc}）", f"```\n{out[-2000:]}\n```")
+            self.needs_user(batch, f"工厂异常退出（退出码 {rc}）", f"```\n{out[-2000:]}\n```", env=True)
             raise Stop(f"{batch} 工厂异常退出")
         self.set_status(batch, "built")
         return True
@@ -822,7 +912,7 @@ class Autopilot:
                 self.needs_user(batch, why or "评审发现要用户定的事", f"评审报告：`{report}`")
                 raise Stop(f"{batch} 评审要用户定")
             if verdict != "PASS":
-                self.needs_user(batch, f"评审步骤没有给出结论（退出码 {rc}）", f"```\n{out[-2000:]}\n```")
+                self.needs_user(batch, f"评审步骤没有给出结论（退出码 {rc}）", f"```\n{out[-2000:]}\n```", env=rc != 0)
                 raise Stop(f"{batch} 评审无结论")
             self.rebase_main(batch)
             rc_full, out_full = runner.gate(self.wt, "full", "", batch)
@@ -831,7 +921,7 @@ class Autopilot:
                 self.set_status(batch, "reviewed")
                 return
             if rc_full == 10:
-                self.needs_user(batch, "full 门禁报环境问题或需要全量构建（退出码 10）", f"```\n{out_full[-2000:]}\n```")
+                self.needs_user(batch, "full 门禁报环境问题或需要全量构建（退出码 10）", f"```\n{out_full[-2000:]}\n```", env="NEED_FULL" not in out_full)
                 raise Stop(f"{batch} full 门禁要人处理")
             flag.write_text(out_full, encoding="utf-8")
             fail_log = out_full[-3000:]
@@ -926,7 +1016,7 @@ class Autopilot:
                 raise Stop(f"{batch} 关键目录待登记")
             rc, out = self.sh(["git", "-C", str(self.main_repo), "merge", "--ff-only", self.branch])
             if rc != 0:
-                self.needs_user(batch, "快进合入失败", f"```\n{out[-2000:]}\n```")
+                self.needs_user(batch, "快进合入失败", f"```\n{out[-2000:]}\n```", env=True)
                 raise Stop(f"{batch} 合入失败")
             self.log(f"{batch} 已合入 {self.repo_name} {self.main_branch}")
             # 合入后命令（例如重装本机快照）：失败只通知，不挡流水线
@@ -957,6 +1047,7 @@ class Autopilot:
             self.sh(["git", "rebase", "--abort"])
             self.log("上次变基到一半中断了，已退回变基前，重新来")
         self.log(f"自动驾驶启动：{self.wt}（分支 {self.branch}）")
+        self.finish_moving()
         qs.register_line(self.wt)
         qs.set_engine(self.wt, "running")
         for q in qs.load_all(self.wt):
@@ -974,7 +1065,7 @@ class Autopilot:
                 except Stop as e:
                     self.on_stop(str(e))
                     progressed = False
-                if progressed and not self.held():
+                if progressed and not self.held() or self.park_if_useful():
                     continue
                 if qs.waiting(self.wt):
                     self.wait_for_answer()
@@ -1007,12 +1098,20 @@ class Autopilot:
             if st in ("merged", "needs-user", "on-hold"):
                 continue
             self.check_pause()
+            if self.parked(batch):       # 状态文件被直接改过，或删掉 on-hold 重新排上的
+                stage = (self.parked_dir / batch / "stage").read_text(encoding="utf-8")
+                self.unpark(batch)
+                if stage == "build":
+                    self.unblock_tasks()
+                if not st:
+                    self.resume_at(batch, stage)
+                    st = self.status(batch)
             if st == "":
                 self.stage = "plan"
                 if self.missing_deps(batch):
                     continue
-                if not self.holding() and self.daily_check():
-                    return True      # 队列最前面加了一批，从头排
+                if not self.holding() and (self.daily_check() or self.ask_ahead(batch)):
+                    return True      # 队列最前面加了一批，或多了等用户的，从头排
                 if self.step_plan(batch, note) != "READY":
                     continue
                 st = "planned"
@@ -1075,6 +1174,41 @@ class Autopilot:
         self.log(f"每日检查没过，{batch} 排到队列最前面")
         return True
 
+    def ask_ahead(self, current: str) -> bool:
+        """提前查后面几批有什么要用户定，一次问完。攒够一半没查过的才查一次；问了返回 True。"""
+        size = int(self.cfg.get("ask_ahead") or 0)
+        book = self.ap / "asked-ahead"
+        seen = set(book.read_text(encoding="utf-8").split()) if book.is_file() else set()
+        coming = [(b, note) for b, note in self.queue() if not self.status(b) and b != current][:size]
+        new = [(b, note) for b, note in coming if b not in seen]
+        if not new or len(new) < (len(coming) + 1) // 2 or self.dirty():
+            return False
+        self.rebase_main(current)
+        names = "、".join(b for b, _ in new)
+        self.log(f"提前查后面几批有什么要用户定：{names}")
+        tools = ["Read", "Grep", "Glob", "Write", "Agent", "Bash(git log:*)", "Bash(git show:*)", "Bash(git grep:*)", "Bash(ls:*)"]
+        rc, out = self.claude("ahead", current, AHEAD_PROMPT.format(
+            batches="\n".join(f"- {b}：{note or '见计划文件'}" for b, note in new), needs=self.rel(self.needs_dir),
+            read_first=self.bullets(self.cfg_list("rules_files") + self.cfg_list("plan_inputs")), needs_user=self.bullets(self.cfg_list("needs_user")),
+            self_decide=self.fill(str(self.cfg.get("self_decide") or "")), asks_format=ASKS_FORMAT), tools)
+        factory.discard(self.wt, set(self.dirty()))
+        done = self.marker(out, "AUTOPILOT_AHEAD")[0] == "DONE"
+        with open(book, "a", encoding="utf-8") as f:      # 没查成也不再查：规划时照样会问
+            f.write("".join(f"{b}\n" for b, _ in new))
+        asked = []
+        for b, _ in new:
+            if done and qs.clean_asks(qs.read_json(self.asks_file(b))):
+                self.stage = "plan"
+                self.needs_user(b, "提前查到要用户定的事")
+                asked.append(b)
+            else:
+                self.asks_file(b).unlink(missing_ok=True)
+                (self.needs_dir / f"{b}.md").unlink(missing_ok=True)
+        self.asked = False
+        self.stage = "plan"
+        self.log(f"提前查完：{'、'.join(asked) + ' 要用户定' if asked else '没有要用户定的'}" if done else f"提前查没查成（退出码 {rc}），规划时再问")
+        return bool(asked)
+
     def recover_questions(self) -> None:
         """等用户、却没有待答问题的批次（写问题时进程退出、上次选了先放着后又启动），补上问题。"""
         for batch, _ in self.queue():
@@ -1085,7 +1219,8 @@ class Autopilot:
                 q = mine[-1]
                 qs.create(self.wt, batch, q["stage"], q["kind"], q["title"], q["asks"], q["detail"])
             else:
-                self.stage = "build" if self.holding() == batch else "plan"
+                box = self.parked_dir / batch / "stage"
+                self.stage = box.read_text(encoding="utf-8") if box.is_file() else "build" if self.holding() == batch else "plan"
                 self.needs_user(batch, "上次停下时没来得及写出问题")
 
     def held(self) -> bool:
@@ -1116,7 +1251,7 @@ class Autopilot:
             if any(q["kind"] != "line" and self.status(q["batch"]) != "needs-user" for q in qs.waiting(self.wt)):
                 break
             # 等着的依赖合入了，能做的批次先做
-            if missing and not self.held() and time.time() - checked >= DEPS_POLL:
+            if missing and time.time() - checked >= DEPS_POLL:
                 checked = time.time()
                 if self.missing_deps() != missing:
                     break
@@ -1158,6 +1293,26 @@ PLAN_PROMPT = """你是 ai-factory 队列模式的规划步骤，本次只处理
      怎么拆按 planning.md 第 3 条；acceptance 第一条写清要读、要改的文件，让执行者少翻代码。
    - 只写这两类文件（契约和 BACKLOG.yaml），不改代码、不提交。
    - 最后一行输出 `AUTOPILOT_PLAN: READY`。
+
+{asks_format}
+"""
+
+AHEAD_PROMPT = """你是 ai-factory 队列模式的提前检查步骤。下面几批过一阵才做，现在只查它们有没有要用户定的事，让用户一次答完，不用到时候停下来等。无人值守：不要反问。对用户可见的文字一律用简体中文。
+
+{batches}
+
+先读（互不依赖的读取同一轮并发；大范围搜索派只读子代理，指定 sonnet 或 haiku 模型）：
+{read_first}
+
+要用户定的事包括：
+{needs_user}
+{self_decide}
+
+- 只问现在就能确定、不定就做不了的。依赖的批次还没做、到时候看代码就清楚的不问；已经定过的、文档写明了的不问。拿不准就不问，规划时还会再查。
+- 同一件事牵涉几批的，只记在最先做的那一批上。
+- 有要定的批次，各写两个文件：{needs}/<批次>.md 写问题、推荐（放第一位）、理由、代价、能不能撤回；{needs}/<批次>.asks.json 按下面的格式写。没有要定的不写。
+- 只写这两类文件，不写契约和工单，不改别的。
+- 最后一行输出 `AUTOPILOT_AHEAD: DONE`。
 
 {asks_format}
 """

@@ -78,7 +78,17 @@ if m := re.search(r"诊断步骤。批次 (\w+)", prompt):
         end("AUTOPILOT_LESSON: 白名单写全\nAUTOPILOT_DIAGNOSE: FIXED Typo-01：补了 Typo2.txt")
     asks(m[1], {"label": "补白名单", "recommended": True}, {"label": "先不做", "action": "hold"})
     end("好")
+if "提前检查步骤" in prompt:
+    called("ahead")
+    if "- Late：" in prompt:
+        (needs / "Late.md").write_text("详情")
+        asks("Late", {"label": "加", "recommended": True}, {"label": "不加"})
+    put("src/stray.txt")       # 越界改动，应当被撤掉
+    end("AUTOPILOT_AHEAD: DONE")
 if m := re.search(r"落实步骤。批次 (\w+)", prompt):
+    if m[1] == "Late":
+        put("docs/late.md", "加")
+        end("AUTOPILOT_ANSWER: PLAN 写进文档")
     if m[1] == "Ask":
         put("docs/decision.md", "加")
         if called("answer Ask") == 1:

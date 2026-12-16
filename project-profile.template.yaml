@@ -23,6 +23,7 @@ autopilot:
   review_focus: [] # 评审额外要看的重点
   docs_dirs: ["docs"] # 合入前判断片区用：这些顶层目录算文档
   docs_check_command: "" # 变基后只和主分支撞到文档时跑的检查；空则跑 quick 门禁
+  ask_ahead: 0 # 提前查后面几批有什么要用户定，一次问完；0 不查，一般填 8
   daily_check: false # true 时每天在主分支上跑一次 daily 门禁，门禁脚本要支持这个级别（README 第 3 节）
   after_merge: [] # 合入主目录后执行的命令（失败只通知，不挡流水线），例如重装本机快照
   merge_approval: # 改到关键目录时合入前停下等用户确认；不需要就删掉这一项

@@ -96,7 +96,7 @@ class EngineTest(unittest.TestCase):
         p = self.start(wt)
         self.assertEqual([o["label"] for o in self.question(wt, "Stop")["asks"][0]["options"]], ["补白名单", "先不做"])
         self.assertFalse((wt / "src/stray.txt").exists())
-        self.choose(wt, "Ask")       # Stop 还占着分支，Ask 先记着
+        self.choose(wt, "Ask")
         self.choose(wt, "Stop")
         self.finish(p, wt)
         self.assertEqual((repo / "src/Stop2.txt").read_text(), "做了一半")
@@ -147,6 +147,34 @@ class EngineTest(unittest.TestCase):
         self.finish(self.start(wt), wt)
         self.assertTrue((repo / "src/Half.txt").exists() and (repo / "src/First.txt").exists())
         self.assertEqual(qs.load_all(wt), [])
+
+    def test_park_and_ask_ahead(self):
+        """后面几批要定的提前问；卡住的搁到一边，先做不依赖它的；答完取回来，半成品、别的批次的决定都不丢；搁到一半被杀能收尾。"""
+        repo, wt = self.project("Stop", "After [Stop]", "Late", "Two")
+        profile = repo / ".ai-factory/project-profile.yaml"
+        profile.write_text(profile.read_text().replace("autopilot:", "autopilot:\n  ask_ahead: 8", 1))
+        git(repo, "commit", "-qam", "提前问")
+        git(wt, "rebase", "-q", "main")
+        p = self.start(wt)
+        self.question(wt, "Late")
+        wait_for(lambda: (repo / "src/Two.txt").exists(), "Stop 搁着时 Two 合入")
+        self.question(wt, "Stop")
+        self.assertFalse((repo / "src/After.txt").exists() or (repo / "src/stray.txt").exists() or (wt / "src/Stop.txt").exists())
+        self.assertTrue((wt / ".ai-factory/state/autopilot/parked/Stop/BACKLOG.yaml").exists())
+        (wt / ".ai-factory/state/PAUSE").touch()
+        self.finish(p, wt)
+        ap = autopilot.Autopilot(wt)
+        (wt / ".ai-factory/state/BACKLOG.yaml").write_bytes((ap.parked_dir / "Stop/BACKLOG.yaml").read_bytes())     # 搁到一半被杀
+        p = self.start(wt)
+        wait_for(lambda: "先搁到一边" not in (wt / ".ai-factory/state/autopilot/LOG.md").read_text().split("取回来接着做")[-1]
+                 and "取回来接着做" in (wt / ".ai-factory/state/autopilot/LOG.md").read_text(), "收尾")
+        self.choose(wt, "Late")
+        self.choose(wt, "Stop")
+        self.finish(p, wt)
+        self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
+        self.assertEqual((repo / "src/Stop2.txt").read_text(), "做了一半")
+        self.assertTrue((repo / "docs/late.md").exists() and (repo / "src/Late.txt").exists() and (repo / "src/After.txt").exists())
+        self.assertEqual((self.calls("ahead"), list(ap.parked_dir.iterdir()), git(wt, "for-each-ref", "refs/aif")), (1, [], ""))
 
     def test_daily_check(self):
         """每日检查：没过的排一批去修，起点留在上次通过的地方；修好后下次通过，没到时间不跑。"""
