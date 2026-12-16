@@ -70,12 +70,24 @@ if m := re.search(r"规划步骤，本次只处理批次 ([\w-]+)", prompt):
     (state / "BACKLOG.yaml").write_text(f'batch_id: "{b}"\ntasks:\n  - id: "{b}-01"\n    title: "写文件: 一"\n    status: "pending"\n'
                                         f'    depends_on: []\n    allowed_paths: ["{path}"]\n    acceptance: ["有文件"]\n')
     end("AUTOPILOT_PLAN: READY")
+if "修检查脚本步骤" in prompt:
+    copy = Path(re.search(r"脚本的副本在 (\S+)，", prompt)[1])
+    if m := re.search(r"批次：(Wide|Loose|Tool)", prompt):
+        called(f"repair {m[1]}")
+        put(str(copy / "gate.sh"), "! grep -rq 坏 src\n")
+        if m[1] == "Wide":
+            put(str(copy / "other.sh"), "越界")
+    end("AUTOPILOT_REPAIR: DONE 放行 " + m[1])
+if "检查脚本审核步骤" in prompt:
+    end("AUTOPILOT_REPAIR_REVIEW: " + ("FAIL 放宽了" if "批次：Loose" in prompt else "PASS") if "+! grep -rq 坏" in prompt else "没看到改动")
 if m := re.search(r"诊断步骤。批次 (\w+)", prompt):
     put("src/stray.txt")       # 越界改动，应当被撤掉
     if m[1] == "Typo":
         f = state / "BACKLOG.yaml"
         f.write_text(f.read_text().replace('- "src/Typo.txt"', '- "src/Typo.txt"\n      - "src/Typo2.txt"'))
         end("AUTOPILOT_LESSON: 白名单写全\nAUTOPILOT_DIAGNOSE: FIXED Typo-01：补了 Typo2.txt")
+    if m[1] in ("Tool", "Wide", "Loose") and "AUTOPILOT_DIAGNOSE: TOOL" in prompt:
+        end("AUTOPILOT_DIAGNOSE: TOOL 误判")
     asks(m[1], {"label": "补白名单", "recommended": True}, {"label": "先不做", "action": "hold"})
     end("好")
 if "提前检查步骤" in prompt:

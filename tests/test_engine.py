@@ -41,7 +41,7 @@ def wait_for(cond, what: str, seconds: int = 40):
         if got:
             return got
         time.sleep(0.2)
-    raise AssertionError(f"等不到：{what}")
+    raise AssertionError(f"等不到：{what}\n" + "".join(f.read_text()[-3500:] for f in BOX.glob("*/console.log")))
 
 
 class EngineTest(unittest.TestCase):
@@ -130,6 +130,32 @@ class EngineTest(unittest.TestCase):
         gate("B-3", 40, repeats={"mod-a": 40})
         self.assertIn("白跑了 40 秒", hub.slow_gates(wt)[1])
         self.assertEqual(hub.line_alerts(wt, autopilot.collect_status(wt)), [])     # 慢不用人处理，不打扰
+
+    def test_repairs_gate(self):
+        """停在检查脚本上：自己修好并单独提交，接着做；改了名单外的、审核没过的不采用，照旧问用户。"""
+        tools = BOX / self._testMethodName / "tools"
+        tools.mkdir(parents=True)
+        bad = "! ls src | grep -qE 'Tool|Wide|Loose' || { echo NEED_FULL; exit 10; }\n"
+        (tools / "gate.sh").write_text(bad)
+        (tools / "other.sh").write_text("原\n")
+        git(tools, "init", "-q", "-b", "main")
+        git(tools, "add", "-A")
+        git(tools, "commit", "-qm", "初始")
+        repo, wt = self.project("Wide", "Loose", "Tool")
+        profile = repo / ".ai-factory/project-profile.yaml"
+        profile.write_text(profile.read_text().replace("autopilot:", f'  - "bash {tools}/gate.sh"\nautopilot:\n  gate_repair:\n    repo: "{tools}"\n'
+                                                       '    paths: ["gate.sh"]\n    check: "bash -n gate.sh"', 1))
+        git(repo, "commit", "-qam", "会修脚本")
+        git(wt, "rebase", "-q", "main")
+        p = self.start(wt)
+        for b in ("Wide", "Loose"):
+            self.question(wt, b)
+        wait_for(lambda: (repo / "src/Tool.txt").exists(), "Tool 合入")
+        self.assertEqual((git(tools, "log", "--format=%s").splitlines(), (tools / "other.sh").read_text(), git(tools, "status", "--short")),
+                         (["检查脚本(Tool): 自动驾驶修，已审核", "初始"], "原\n", ""))
+        self.assertEqual((len(git(tools, "worktree", "list").splitlines()), self.calls("repair Wide"), self.calls("repair Loose")), (1, 1, 1))
+        (wt / ".ai-factory/state/PAUSE").touch()
+        self.finish(p, wt)
 
     def test_holding_batch_first(self):
         """重启时有做了一半的批次，先做完它，再开排在它前面的。"""
