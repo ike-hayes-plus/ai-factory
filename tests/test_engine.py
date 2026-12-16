@@ -190,6 +190,7 @@ class EngineTest(unittest.TestCase):
         hunk = lambda base, main="甲", mine="乙": f"头\n{'<' * m} 2\n{main}\n{'|' * m} 1\n{base}{'=' * m}\n{mine}\n{'>' * m} 3\n尾\n"
         self.assertEqual(autopilot.union_added(hunk("")), "头\n甲\n乙\n尾\n")
         self.assertIsNone(autopilot.union_added(hunk("原\n")))
+        self.assertIsNone(autopilot.union_added(hunk("", "<dep>\n  甲\n</dep>", "<dep>\n  乙\n</dep>")))     # 成段的配置直接拼会拼坏
         self.assertEqual(autopilot.union_added(hunk("版本 v6.9\n", "版本 v6.10", "版本 v6.9.1")), None)
         self.assertEqual(autopilot.union_added(hunk("版本 v6.8\n", "版本 v6.10", "版本 v6.9")), "头\n版本 v6.10\n尾\n")
         self.assertEqual(autopilot.union_added(hunk("x.hasSize(79);\n", "x.hasSize(81);", "x.hasSize(80);")), "头\nx.hasSize(82);\n尾\n")

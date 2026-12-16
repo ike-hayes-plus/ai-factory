@@ -15,7 +15,7 @@
   built     工厂：逐张做工单，整批收尾跑 full 门禁；工厂中途退出且没有阻塞的工单时自动重启一次；
             因为计划写错停下的（白名单漏文件、文件名不合规范等），自己改好契约和工单接着做，一批最多两次，其余才找用户
   reviewed  评审：审一轮，只修阻断项，改了代码再过 full 门禁
-  merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令。双方都是新增的冲突自动合（两边都留），
+  merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令。双方都是新增、没有重样的冲突自动合（两边都留），
             别的冲突让模型照两边的用意合，两边要求互相矛盾才找用户；变基后门禁没过，退回评审步骤修一次，仍不过才找用户
 暂停：touch .ai-factory/state/PAUSE（或待办页点暂停），工厂做完当前工单、队列模式走完当前一步就停（不要直接杀进程）；再启动就接着往下跑。
 要用户定的事：批次置 needs-user，写成带选项的问题存进 questions/（格式见 engine/questions.py），详情在 needs/<批次>.md。
@@ -99,8 +99,8 @@ def summed_count(base: list[str], main: list[str], mine: list[str]) -> list[str]
 
 
 def union_added(text: str) -> str | None:
-    """合并结果里的冲突段（zdiff3 格式）双方都是新增的，两边都留、主分支的在前；只差版本号的取较新的，只差断言里总条数的把增量相加。
-    有一段改到了别的原有内容就返回 None。"""
+    """合并结果里的冲突段（diff3 格式）双方都是新增、没有一行相同的，两边都留、主分支的在前；只差版本号的取较新的，只差断言里总条数的把增量相加。
+    有一段改到了别的原有内容就返回 None；新增的有相同的行也是：多半是成段的配置或同一件事各写了一份，直接拼会拼坏。"""
     out: list[str] = []
     part, main, base, mine = "", [], [], []
     for line in text.splitlines(keepends=True):
@@ -118,6 +118,8 @@ def union_added(text: str) -> str | None:
                 if both is None:
                     return None
                 main, mine = [], both
+            elif {l.strip() for l in main} & {l.strip() for l in mine} - {""}:
+                return None
             if main and not main[-1].endswith("\n"):
                 main[-1] += "\n"
             out += main + mine
@@ -587,7 +589,7 @@ class Autopilot:
         by_model: set[str] = set()
         session = ""
         # 工厂控制面（同步进来的 ai-factory 文件）以主分支为准：工作分支上同步过旧版本、主分支又同步了新版本时，
-        # 变基会在这些文件上冲突，取主分支的版本接着变基；别的文件双方都是新增的两边都留，改到同一处的让模型合，它说两边矛盾的才交用户
+        # 变基会在这些文件上冲突，取主分支的版本接着变基；别的文件双方都是新增、没有重样的两边都留，其余的让模型合，它说两边矛盾的才交用户
         while rc != 0:
             _, conflicted = self.sh(["git", "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U"], log=False)
             files = [f for f in conflicted.splitlines() if f.strip()]
@@ -665,7 +667,7 @@ class Autopilot:
                 if p.returncode != 0:
                     return False   # 一边删了，或两边各自新建
                 (Path(tmp) / n).write_bytes(p.stdout)
-            p = subprocess.run(["git", "merge-file", "-p", "--zdiff3", f"--marker-size={MARK_SIZE}", "2", "1", "3"], cwd=tmp,
+            p = subprocess.run(["git", "merge-file", "-p", "--diff3", f"--marker-size={MARK_SIZE}", "2", "1", "3"], cwd=tmp,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         if not 0 <= p.returncode <= 127:
             return False
