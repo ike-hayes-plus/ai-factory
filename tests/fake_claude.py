@@ -93,6 +93,17 @@ if m := re.search(r"评审步骤，批次 (\w+)", prompt):
         put("src/list.txt", Path("src/list.txt").read_text().replace("撞", "好"))
     end("AUTOPILOT_REVIEW: PASS")
 
+if m := re.search(r"合并步骤。批次 (\w+)", prompt):
+    called(f"merge {m[1]}")
+    if m[1] == "Clash":
+        end("AUTOPILOT_MERGE: CONFLICT 两边的费率不一样")
+    if "<<<<<<<" not in Path("src/Both.txt").read_text():
+        end("没看到冲突标记")
+    put("src/Both.txt", "主分支和本批\n")
+    put("README.md", "越界")
+    put("src/stray.txt")       # 越界改动，应当被撤掉
+    end("AUTOPILOT_MERGE: DONE")
+
 b = re.search(r"执行工单 (\w+)-01", prompt)[1]
 n = called(f"ticket {b}")
 if b == "Stop":
@@ -117,6 +128,12 @@ if b == "Add":       # 自己和主分支往同一份清单末尾各加一行
     put(str(main), main.read_text() + "撞\n")
     subprocess.run(["git", "-C", "../repo", "commit", "-qam", "别的线合入"], check=True)
     put("src/list.txt", Path("src/list.txt").read_text() + "Add\n")
+    end("ok")
+if b in ("Both", "Clash"):       # 自己和主分支各自新建同一个文件
+    put(f"../repo/src/{b}.txt", "主分支\n")
+    subprocess.run(["git", "-C", "../repo", "add", "src"], check=True)
+    subprocess.run(["git", "-C", "../repo", "commit", "-qm", "别的线新建"], check=True)
+    put(f"src/{b}.txt", "本批\n")
     end("ok")
 if b == "Fix":
     # 没过门禁时，接着上次的对话、带着错误来改

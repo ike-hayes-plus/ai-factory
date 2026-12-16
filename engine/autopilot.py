@@ -15,8 +15,8 @@
   built     工厂：逐张做工单，整批收尾跑 full 门禁；工厂中途退出且没有阻塞的工单时自动重启一次；
             因为计划写错停下的（白名单漏文件、文件名不合规范等），自己改好契约和工单接着做，一批最多两次，其余才找用户
   reviewed  评审：审一轮，只修阻断项，改了代码再过 full 门禁
-  merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令。双方都是新增的冲突自动合（两边都留）；
-            变基后门禁没过，退回评审步骤修一次，仍不过才找用户
+  merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令。双方都是新增的冲突自动合（两边都留），
+            别的冲突让模型照两边的用意合，两边要求互相矛盾才找用户；变基后门禁没过，退回评审步骤修一次，仍不过才找用户
 暂停：touch .ai-factory/state/PAUSE（或待办页点暂停），工厂做完当前工单、队列模式走完当前一步就停（不要直接杀进程）；再启动就接着往下跑。
 要用户定的事：批次置 needs-user，写成带选项的问题存进 questions/（格式见 engine/questions.py），详情在 needs/<批次>.md。
 规划阶段卡住的批次跳过、接着跑别的批次；工厂、评审、合入阶段卡住，工作分支上有这一批没合入的提交，就原地等。
@@ -162,6 +162,8 @@ class Autopilot:
         self.main_repo = Path(common.strip()).parent
         rc, branch = self.sh(["git", "rev-parse", "--abbrev-ref", "HEAD"], log=False)
         self.branch = branch.strip()
+        if self.branch == "HEAD" and (self.rebasing() / "head-name").is_file():   # 变基到一半被杀
+            self.branch = (self.rebasing() / "head-name").read_text(encoding="utf-8").strip().removeprefix("refs/heads/")
         self.repo_name = self.main_repo.name
         rc, main_branch = self.sh(["git", "-C", str(self.main_repo), "rev-parse", "--abbrev-ref", "HEAD"], log=False)
         self.main_branch = main_branch.strip() or "main"
@@ -572,26 +574,35 @@ class Autopilot:
         return tools
 
     def rebase_main(self, batch: str) -> bool:
-        """变基到 main；返回 main 是否带来了新提交。冲突就停。"""
+        """变基到 main；返回 main 是否带来了新提交。合不了的冲突就停。"""
         rc, before = self.sh(["git", "rev-parse", "HEAD"], log=False)
         rc, base_before = self.sh(["git", "merge-base", "HEAD", self.main_branch], log=False)
         rc, main_head = self.sh(["git", "rev-parse", self.main_branch], log=False)
         if base_before.strip() == main_head.strip():
             return False
         self.rebased_from = base_before.strip()
-        rc, out = self.sh(["git", "rebase", self.main_branch], log=False)
+        rc, out = self.sh(["git", "-c", "merge.conflictStyle=zdiff3", "rebase", self.main_branch], log=False)
         resolved: set[str] = set()
         merged: set[str] = set()
+        by_model: set[str] = set()
+        session = ""
         # 工厂控制面（同步进来的 ai-factory 文件）以主分支为准：工作分支上同步过旧版本、主分支又同步了新版本时，
-        # 变基会在这些文件上冲突，取主分支的版本接着变基；别的文件双方都是新增的两边都留，改到同一处的停下交用户
+        # 变基会在这些文件上冲突，取主分支的版本接着变基；别的文件双方都是新增的两边都留，改到同一处的让模型合，它说两边矛盾的才交用户
         while rc != 0:
             _, conflicted = self.sh(["git", "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U"], log=False)
             files = [f for f in conflicted.splitlines() if f.strip()]
             added = {f for f in files if not synced_from_factory(f) and self.merge_added(f)}
-            if not files or not all(synced_from_factory(f) or f in added for f in files):
+            hard = [f for f in files if not synced_from_factory(f) and f not in added]
+            why = "" if files else "变基失败"
+            if hard:
+                why = self.merge_by_model(batch, hard, session)
+                session = self.session      # 同一次变基后面的提交再冲突，接着这个对话合
+            if why:
                 self.sh(["git", "rebase", "--abort"], log=False)
-                self.needs_user(batch, f"变基到 {self.main_branch} 有冲突，已放弃变基", f"```\n{out[-2000:]}\n```")
+                self.needs_user(batch, f"变基到 {self.main_branch} 有冲突，已放弃变基：{why}", f"```\n{out[-2000:]}\n```")
                 raise Stop(f"{batch} 变基冲突")
+            added.update(hard)
+            by_model.update(hard)
             for f in [f for f in files if f not in added]:
                 # 主分支上已经删掉的，跟着删
                 kept = self.sh(["git", "cat-file", "-e", f"{self.main_branch}:{f}"], log=False)[0] == 0
@@ -600,17 +611,49 @@ class Autopilot:
                     self.sh(["git", "rebase", "--abort"], log=False)
                     raise Stop(f"{batch} 变基时取主分支的工厂文件失败：{f}")
             resolved.update(set(files) - added)
-            merged.update(added)
+            merged.update(added - set(hard))
             staged, _ = self.sh(["git", "diff", "--cached", "--quiet"], log=False)
             # 取主分支版本后这个提交没剩改动（纯同步提交）就跳过它
-            step = ["rebase", "--skip"] if staged == 0 else ["-c", "core.editor=true", "rebase", "--continue"]
+            step = ["rebase", "--skip"] if staged == 0 else ["-c", "core.editor=true", "-c", "merge.conflictStyle=zdiff3", "rebase", "--continue"]
             rc, out = self.sh(["git", *step], log=False)
         if resolved:
             self.log(f"{batch} 变基时 {len(resolved)} 个工厂文件冲突，按 {self.main_branch} 的版本处理")
         if merged:
             self.log(f"{batch} 变基时双方都有新增，两边都留：{'、'.join(sorted(merged))}")
+        if by_model:
+            self.log(f"{batch} 变基时两边改到同一处，已照两边的用意合好：{'、'.join(sorted(by_model))}")
         self.log(f"{batch} 已变基到 {self.main_branch} {main_head.strip()[:8]}")
         return True
+
+    def rebasing(self) -> Path:
+        """变基进行到一半时才有的目录。"""
+        return Path(self.sh(["git", "rev-parse", "--path-format=absolute", "--git-path", "rebase-merge"], log=False)[1].strip())
+
+    def merge_by_model(self, batch: str, files: list[str], session: str) -> str:
+        """让模型合好这几个冲突文件并暂存；返回空串，合不了返回原因。合得对不对由变基后的门禁把关。"""
+        self.log(f"{batch} 变基时两边改到同一处，正在合：{'、'.join(files)}")
+        _, commit = self.sh(["git", "log", "-1", "--format=%h %s", "REBASE_HEAD"], log=False)
+        tools = ["Read", "Grep", "Glob", "Edit", "Write"] + [f"Bash(git {c}:*)" for c in ("log", "show", "diff", "status", "grep", "rm")]
+        prompt = MERGE_PROMPT.format(batch=batch, main=self.main_branch, commit=commit.strip(), files=self.bullets(files),
+                                     contract=self.contract_of(batch) or "（没有）", base=self.rebased_from)
+        self.session = ""
+        rc, out = self.claude("merge", batch, prompt, tools, resume=session)
+        verdict, why = self.marker(out, "AUTOPILOT_MERGE")
+        if rc != 0 or verdict != "DONE":
+            return why or f"模型没有给出结论（退出码 {rc}）"
+        for f in files:
+            p = self.wt / f
+            if p.is_file() and re.search(rb"^(<{7}|\|{7}|>{7})( |$)", p.read_bytes(), re.M):
+                return f"{f} 里还留着冲突标记"
+            self.sh(["git", "add", "--", f] if p.is_file() else ["git", "rm", "-q", "--cached", "--ignore-unmatch", "--", f])
+        # 冲突文件以外的改动一律撤掉，别混进提交
+        _, stray = self.sh(["git", "-c", "core.quotepath=false", "diff", "--name-only"], log=False)
+        if stray.strip():
+            self.sh(["git", "checkout", "--", *stray.splitlines()])
+        _, new = self.sh(["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"], log=False)
+        for f in new.splitlines():
+            (self.wt / f).unlink(missing_ok=True)
+        return ""
 
     def merge_added(self, path: str) -> bool:
         """冲突文件双方都是在原文上新增的，两边都留并暂存；否则不动它，返回 False。"""
@@ -910,6 +953,9 @@ class Autopilot:
             print("这个工作间已有一个自动驾驶在跑。")
             return 1
         (self.wt / ".ai-factory/state/PAUSE").unlink(missing_ok=True)   # 启动就是要接着跑
+        if self.rebasing().is_dir():
+            self.sh(["git", "rebase", "--abort"])
+            self.log("上次变基到一半中断了，已退回变基前，重新来")
         self.log(f"自动驾驶启动：{self.wt}（分支 {self.branch}）")
         qs.register_line(self.wt)
         qs.set_engine(self.wt, "running")
@@ -1100,6 +1146,18 @@ REVIEW_PROMPT = """你是 ai-factory 队列模式的评审步骤，批次 {batch
 - 否则最后一行输出 `AUTOPILOT_REVIEW: PASS`。
 
 {asks_format}
+"""
+
+MERGE_PROMPT = """你是 ai-factory 队列模式的合并步骤。批次 {batch} 正在变基到 {main}，放到提交 `{commit}` 时有冲突。无人值守：不要反问。对用户可见的文字一律用简体中文。
+
+冲突的文件：
+{files}
+
+文件里 <<<<<<< 到 ||||||| 是 {main} 的，||||||| 到 ======= 是共同的原文，======= 到 >>>>>>> 是本批的。
+1. 先弄清两边各自为什么改：主分支看 `git log -p {base}..{main} -- <文件>`，本批看 `git show REBASE_HEAD` 和契约 {contract}。
+2. 两边的功能都保留，合成本来就该写成的样子，删掉全部冲突标记。清单、计数、版本号按合并后的实际内容写；同一件事两边各做了一份的，留主分支的，本批的调用改过去。不许删改、放宽任何一边的测试断言来迁就。
+3. 只改上面这些文件；一边删了、确实该删的用 `git rm`。不提交，不动变基，也不跑构建和测试：合完由引擎统一跑。
+4. 最后一行输出 `AUTOPILOT_MERGE: DONE`。只有两边的业务规则、接口或数据含义互相矛盾，留哪个要人来定时，才输出 `AUTOPILOT_MERGE: CONFLICT <矛盾在哪，一句话>`。
 """
 
 FIX_PROMPT = """评审后整批 full 门禁没过，日志末尾如下。把列出的问题一次改完，规则和上次一样，评审报告补上这一轮改了什么，最后一行照旧输出结论。

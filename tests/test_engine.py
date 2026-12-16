@@ -170,6 +170,21 @@ class EngineTest(unittest.TestCase):
         self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
         self.assertEqual((self.calls("plan Skip"), self.calls("plan Next")), (2, 1))
 
+    def test_conflict_merged_by_model(self):
+        """改到同一处的冲突让模型合，越界改动撤掉；两边要求矛盾的才找用户；变基到一半被杀，重启后重来。"""
+        repo, wt = self.project("Both", "Clash")
+        p = self.start(wt)
+        self.question(wt, "Clash")
+        self.assertIn("两边的费率不一样", (wt / ".ai-factory/state/autopilot/needs/Clash.md").read_text())
+        self.assertEqual((repo / "src/Both.txt").read_text(), "主分支和本批\n")
+        self.assertEqual(((repo / "README.md").read_text(), (repo / "src/stray.txt").exists()), ("原文\n", False))
+        (wt / ".ai-factory/state/PAUSE").touch()
+        self.finish(p, wt)
+        self.assertNotEqual(subprocess.run(["git", "-C", str(wt), "rebase", "main"], capture_output=True).returncode, 0)
+        self.assertEqual(autopilot.Autopilot(wt).branch, "work")
+        p = self.start(wt)
+        wait_for(lambda: git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip() == "work", "退回变基前")
+
     def test_union_only_when_both_added(self):
         m = autopilot.MARK_SIZE
         hunk = lambda base, main="甲", mine="乙": f"头\n{'<' * m} 2\n{main}\n{'|' * m} 1\n{base}{'=' * m}\n{mine}\n{'>' * m} 3\n尾\n"

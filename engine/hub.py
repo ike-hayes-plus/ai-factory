@@ -108,6 +108,8 @@ def stuck_deps(lines: list[dict]) -> list[dict]:
         for dep in filter(None, (st["engine"].get("note") or "").split("、")):
             owners = [(o, q) for o in lines for q in o["queue"] if q["batch"] == dep and q["status"] != "merged"]
             for o, q in owners[:1]:
+                if o is st:
+                    continue    # 等自己后面的批次，根子在它等的别的线上
                 if not o["autopilot"] or q["status"] == "on-hold" or waits(o):
                     why = "先放着了" if q["status"] == "on-hold" else "所在的线也在等别的批次" if o["autopilot"] else "所在的线没在跑"
                     out.append({"id": f"deps-{st['name']}-{dep}-{st['engine'].get('at')}", "kind": "deps", "line": st["name"],
