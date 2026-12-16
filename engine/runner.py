@@ -176,7 +176,10 @@ def gate(root: Path, level: str, allow: str, batch: str, item: str = "") -> tupl
                        text=True, errors="replace")
     ok = p.returncode == 0
     steps = {name: int(sec) for name, sec in re.findall(r"^\[STEP\] (\S+) (\d+)$", p.stdout, re.M)}
-    record(root, started, step="gate", batch=batch, item=item, level=level, ok=ok, steps=steps, rules={} if ok else broken_rules(p.stdout))
+    repeats: dict[str, int] = {}             # 门禁脚本报出的白跑：同样内容、同样参数又构建了一次
+    for name, sec in re.findall(r"^\[REPEAT\] (\S+) (\d+)$", p.stdout, re.M):
+        repeats[name] = repeats.get(name, 0) + int(sec)
+    record(root, started, step="gate", batch=batch, item=item, level=level, ok=ok, steps=steps, repeats=repeats, rules={} if ok else broken_rules(p.stdout))
     return p.returncode, p.stdout
 
 

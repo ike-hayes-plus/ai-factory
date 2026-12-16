@@ -111,7 +111,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((fix["tickets"], fix["first_pass"], fix["cost"]), (1, 0, 2.0))   # 规划、两次执行、评审各 0.5
 
     def test_learns(self):
-        """计划写错的自己改好接着做，不问用户，并记给后面的规划；犯过两次的规则写进工单提示；慢的门禁列为异常。"""
+        """计划写错的自己改好接着做，不问用户，并记给后面的规划；犯过两次的规则写进工单提示；慢的、白跑的门禁列为异常。"""
         repo, wt = self.project("Typo", "Two")
         self.finish(self.start(wt), wt)
         self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
@@ -133,6 +133,8 @@ class EngineTest(unittest.TestCase):
         self.assertIn("maven 6 分钟", slow[0]["text"])
         hub.mark_seen([slow[0]["id"]])
         self.assertEqual(hub.slow_gates(wt), [])
+        gate("B-5", 40, repeats={"mod-a": 40})
+        self.assertIn("白跑了 40 秒", hub.slow_gates(wt)[0]["text"])
 
     def test_holding_batch_first(self):
         """重启时有做了一半的批次，先做完它，再开排在它前面的。"""
@@ -274,7 +276,7 @@ class EngineTest(unittest.TestCase):
             self.assertNotRegex(text, runner.UNREACHABLE)
 
     def test_build_lanes(self):
-        """两条道的构建能同时跑，同一条道排队；独占的等它们都结束；内存不够就等别的跑完。"""
+        """两条道的构建能同时跑，同一条道排队；内存不够就等别的跑完。"""
         box = BOX / self._testMethodName
         box.mkdir()
         out = box / "out"
@@ -290,11 +292,8 @@ class EngineTest(unittest.TestCase):
         wait_for(lambda: "+b" in marks(), "b 同时跑")
         self.assertNotIn("-a", marks())
         ps.append(run("c", *shared, "--min-free", "101", str(box / "low")))      # 内存永远不够：只能等没有别人在跑
-        ps.append(run("x", "--exclusive", str(box / "build"), hold=1))
-        self.assertEqual([p.wait(40) for p in ps], [0] * 4)
-        m = marks()
-        self.assertLess(max(m.index("-a"), m.index("-b")), min(m.index("+c"), m.index("+x")))
-        self.assertIn("".join(m[-4:]), ("+c-c+x-x", "+x-x+c-c"))
+        self.assertEqual([p.wait(40) for p in ps], [0] * 3)
+        self.assertEqual(marks()[-2:], ["+c", "-c"])
 
     def test_first_answer_wins(self):
         _, wt = self.project()

@@ -44,6 +44,7 @@ DEFAULT_PORT = 8765
 STALL_MINUTES = 45
 SLOW_MINUTES = {"quick": 5, "full": 15}   # 门禁超过这么久列为异常
 WAIT_MINUTES = 5                         # 排队超过这么久列为异常
+REPEAT_SECONDS = 30                        # 一次门禁里白跑超过这么久列为异常
 SLOW_TIMES = {"quick": 3, "full": 1}      # 连着几次都慢才列：单张工单偶尔碰上机器忙不算
 SCAN_SECONDS = 5
 REVIVE_PER_DAY = 3
@@ -76,9 +77,15 @@ def line_alerts(wt: Path, st: dict) -> list[dict]:
 
 
 def slow_gates(wt: Path) -> list[dict]:
-    """最近几次门禁都跑得太久或排队太久。下一次正常了，或点过"知道了"，异常就消失。"""
+    """最近几次门禁都跑得太久或排队太久，或最近一次白跑了没变的内容。下一次正常了，或点过"知道了"，异常就消失。"""
     out, seen = [], set(qs.read_json(qs.HUB_DIR / "seen.json") or [])
     gates = [r for r in runner.runs(wt) if r["step"] == "gate"]
+    for r in gates[-1:]:
+        repeats = r.get("repeats") or {}
+        if sum(repeats.values()) >= REPEAT_SECONDS and f"repeat-{wt.name}-{r['at']}" not in seen:
+            out.append({"id": f"repeat-{wt.name}-{r['at']}", "kind": "slow", "line": wt.name,
+                        "text": f"{r['item'] or r['batch']} 的 {r['level']} 门禁白跑了 {sum(repeats.values())} 秒，内容和参数都没变又跑了一次："
+                                + "、".join(repeats) + "。不影响继续跑，要开会话查原因"})
     for level, limit in SLOW_MINUTES.items():
         rows = [r for r in gates if r["level"] == level][-SLOW_TIMES[level]:]
         if len(rows) < SLOW_TIMES[level] or any(r["seconds"] <= limit * 60 and r["wait_seconds"] <= WAIT_MINUTES * 60 for r in rows):

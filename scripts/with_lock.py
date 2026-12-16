@@ -3,8 +3,7 @@
 
     python3 with_lock.py [选项] <锁文件> <日志文件> <命令> [参数 ...]
 
-  --shared <文件>    同时拿这个文件的共享锁：几条道上的构建可以一起跑，用 --exclusive 换构件的命令和它们互斥
-  --exclusive        独占 <锁文件>，等所有共享持有者结束；等待期间新来的排在它后面，不会一直等不到
+  --shared <文件>    同时拿这个文件的共享锁：几条道上的构建可以一起跑，也据此知道有没有别的构建在跑
   --min-free <百分比> 已有别的构建在跑时，空闲内存不低于它才开跑；没有别的构建在跑就不看内存
   --nice <数>        降低命令的 CPU 优先级，让给同时在跑的短任务
 
@@ -50,23 +49,16 @@ def free_percent() -> int:
         return 0
 
 
-def ready_shared(shared, gate, min_free: int) -> bool:
-    """试着拿共享锁。有独占的在等（占着 gate）就让它先来。"""
-    if not grab(gate, fcntl.LOCK_EX):
+def ready_shared(shared, min_free: int) -> bool:
+    """试着拿共享锁；别的构建在跑、空闲内存又不够时不拿。"""
+    if not grab(shared, fcntl.LOCK_EX) and min_free and free_percent() < min_free:
         return False
-    try:
-        alone = grab(shared, fcntl.LOCK_EX)
-        if not alone and min_free and free_percent() < min_free:
-            return False
-        return grab(shared, fcntl.LOCK_SH)
-    finally:
-        fcntl.flock(gate, fcntl.LOCK_UN)
+    return grab(shared, fcntl.LOCK_SH)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(usage=__doc__)
     ap.add_argument("--shared", default="")
-    ap.add_argument("--exclusive", action="store_true")
     ap.add_argument("--min-free", type=int, default=0)
     ap.add_argument("--nice", type=int, default=0)
     ap.add_argument("lock")
@@ -84,14 +76,11 @@ def main() -> int:
                 mark.write_text(json.dumps({"pid": os.getpid(), "start": start}))
             time.sleep(POLL)
 
-    if a.exclusive:
-        gate = opened(a.lock + ".gate")
-        wait(lambda: grab(gate, fcntl.LOCK_EX))
     lock = opened(a.lock)
     wait(lambda: grab(lock, fcntl.LOCK_EX))
     if a.shared:
-        shared, shared_gate = opened(a.shared), opened(a.shared + ".gate")
-        wait(lambda: ready_shared(shared, shared_gate, a.min_free))
+        shared = opened(a.shared)
+        wait(lambda: ready_shared(shared, a.min_free))
     if mark is not None:
         mark.write_text(json.dumps({"pid": os.getpid(), "start": start, "end": time.time()}))
     began = time.time()

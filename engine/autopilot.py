@@ -14,7 +14,7 @@
   planned   规划：查重、起草契约并自动冻结、拆工单
   built     工厂：逐张做工单，整批收尾跑 full 门禁；工厂中途退出且没有阻塞的工单时自动重启一次；
             因为计划写错停下的（白名单漏文件、文件名不合规范等），自己改好契约和工单接着做，一批最多两次，其余才找用户
-  reviewed  评审：审一轮，只修阻断项，改了代码再过 full 门禁
+  reviewed  评审：审一轮，只修阻断项，改了代码再过 full 门禁；重跑 full 门禁前先同步主分支
   merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令。双方都是新增、没有重样的冲突自动合（两边都留），
             别的冲突让模型照两边的用意合，两边要求互相矛盾才找用户；变基后门禁没过，退回评审步骤修一次，仍不过才找用户
 暂停：touch .ai-factory/state/PAUSE（或待办页点暂停），工厂做完当前工单、队列模式走完当前一步就停（不要直接杀进程）；再启动就接着往下跑。
@@ -793,6 +793,8 @@ class Autopilot:
         tools = self.profile_tools()
         fail_log = flag.read_text(encoding="utf-8")[-3000:] if flag.is_file() else ""
         session = ""
+        if flag.is_file():
+            self.rebase_main(batch)      # 没过的可能是主分支后来修好的旧问题，先拿到再修、再跑
         for attempt in (1, 2, 3):
             prompt = FIX_PROMPT.format(fail=fail_log) if session else REVIEW_PROMPT.format(
                 batch=batch, contract=contract or "（无）", union=" ".join(union), main=self.main_branch,
@@ -828,6 +830,8 @@ class Autopilot:
                 # 评审没改代码，工厂收尾时 full 门禁已过，不重复构建
                 self.set_status(batch, "reviewed")
                 return
+            flag.write_text("评审改过代码，full 门禁还没过\n", encoding="utf-8")      # 中途停下再接着跑时不会漏掉
+            self.rebase_main(batch)
             rc_full, out_full = runner.gate(self.wt, "full", "", batch)
             if rc_full == 0:
                 flag.unlink(missing_ok=True)
@@ -836,6 +840,7 @@ class Autopilot:
             if rc_full == 10:
                 self.needs_user(batch, "full 门禁报环境问题或需要全量构建（退出码 10）", f"```\n{out_full[-2000:]}\n```")
                 raise Stop(f"{batch} full 门禁要人处理")
+            flag.write_text(out_full, encoding="utf-8")
             fail_log = out_full[-3000:]
             self.log(f"{batch} 评审后 full 门禁没过（第 {attempt} 轮）")
         self.needs_user(batch, "评审修了三轮，full 门禁仍没过", f"```\n{fail_log}\n```")
