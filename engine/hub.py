@@ -43,7 +43,7 @@ DEFAULT_PORT = 8765
 # 单步最长是规划、评审的 40 分钟时限；超过它日志还没动静，就是卡住了
 STALL_MINUTES = 45
 SLOW_MINUTES = {"quick": 5, "full": 15}   # 门禁超过这么久列为异常
-WAIT_MINUTES = 5                         # 排队超过这么久列为异常
+WAIT_MINUTES = {"quick": 5, "full": 20}    # 排队超过这么久列为异常；整批的一次只跑一个，几条线撞上时等别人跑完一次是正常的
 REPEAT_SECONDS = 30                        # 一次门禁里白跑超过这么久列为异常
 SLOW_TIMES = {"quick": 3, "full": 1}      # 连着几次都慢才列：单张工单偶尔碰上机器忙不算
 SCAN_SECONDS = 5
@@ -88,14 +88,14 @@ def slow_gates(wt: Path) -> list[dict]:
                                 + "、".join(repeats) + "。不影响继续跑，要开会话查原因"})
     for level, limit in SLOW_MINUTES.items():
         rows = [r for r in gates if r["level"] == level][-SLOW_TIMES[level]:]
-        if len(rows) < SLOW_TIMES[level] or any(r["seconds"] <= limit * 60 and r["wait_seconds"] <= WAIT_MINUTES * 60 for r in rows):
+        if len(rows) < SLOW_TIMES[level] or any(r["seconds"] <= limit * 60 and r["wait_seconds"] <= WAIT_MINUTES[level] * 60 for r in rows):
             continue
         r = rows[-1]
         if f"slow-{wt.name}-{level}-{r['at']}" in seen:
             continue
         steps = sorted((r.get("steps") or {}).items(), key=lambda s: -s[1])[:2]
         out.append({"id": f"slow-{wt.name}-{level}-{r['at']}", "kind": "slow", "line": wt.name,
-                    "text": f"{r['item'] or r['batch']} 的 {level} 门禁跑了 {r['seconds'] // 60} 分钟（上限 {limit}），排队 {r['wait_seconds'] // 60} 分钟（上限 {WAIT_MINUTES}）"
+                    "text": f"{r['item'] or r['batch']} 的 {level} 门禁跑了 {r['seconds'] // 60} 分钟（上限 {limit}），排队 {r['wait_seconds'] // 60} 分钟（上限 {WAIT_MINUTES[level]}）"
                             + (f"，最慢的是 {'、'.join(f'{n} {s // 60} 分钟' for n, s in steps)}" if steps else "") + "。不影响继续跑，要开会话查原因"})
     return out
 
