@@ -492,6 +492,8 @@ def cmd_status() -> int:
             continue
         merged = sum(q["status"] == "merged" for q in st["queue"])
         state = ("已要求暂停，正在收尾" if st["paused"] else "在跑") if st["autopilot"] else "没在跑"
+        if not st["autopilot"] and st["engine"].get("state") == "finished":
+            state = f"做完停下了（{st['engine'].get('note')}）"
         if st["autopilot"] and st["engine"].get("state") == "waiting":
             state = "停着等你定"
         elif st["autopilot"] and st["engine"].get("state") == "depends":
