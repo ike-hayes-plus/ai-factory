@@ -157,6 +157,25 @@ class EngineTest(unittest.TestCase):
         (wt / ".ai-factory/state/PAUSE").touch()
         self.finish(p, wt)
 
+    def test_auto_answer(self):
+        """到点前不问人：按推荐项定；撤不回的、要全量的、建议放着的、合入前确认的留着；同一批最多几次；关了就不动。"""
+        _, wt = self.project("A")
+        ask = lambda detail, action="": [{"question": "？", "options": [{"label": "甲", "detail": detail, "recommended": True, "action": action}, {"label": "乙"}]}]
+        add = lambda b, detail="可撤回，不用跑全量", kind="decision", action="": qs.create(wt, b, "plan", kind, b, ask(detail, action))
+        for b, detail in (("OK", "可撤回，不用跑全量"), ("Undo", "撤不回"), ("Full", "要跑一次全量")):
+            add(b, detail)
+        add("Hold", action="hold")
+        add("Key", kind="approval")
+        self.addCleanup(lambda: hub.cmd_auto(["off"]))
+        self.assertEqual(hub.auto_answer(wt), [])
+        hub.cmd_auto([time.strftime("%H:%M", time.localtime(time.time() + 3600))])
+        self.assertEqual(len(hub.auto_answer(wt)), 1)
+        self.assertEqual({q["batch"] for q in qs.waiting(wt)}, {"Undo", "Full", "Hold", "Key"})
+        for _ in range(hub.AUTO_PER_BATCH):
+            add("OK")
+            hub.auto_answer(wt)
+        self.assertIn("OK", {q["batch"] for q in qs.waiting(wt)})
+
     def test_holding_batch_first(self):
         """重启时有做了一半的批次，先做完它，再开排在它前面的。"""
         repo, wt = self.project("First", "Half")

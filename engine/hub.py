@@ -11,6 +11,7 @@
     hub.py pause [线]       暂停：做完手上这一步停下
     hub.py list [--json]    列出等你定的事和异常
     hub.py slow             列出最近一天跑得太久、排队太久、白跑了的门禁，开会话的人据此改；不影响继续跑，不列到待办页
+    hub.py auto [时:分|off]  到这个时刻之前不问人，有问题自动按推荐项定；撤不回的、要全量的、花钱的、合入前确认的仍留着，其他批次照跑
     hub.py answer           在终端里逐个回答
     hub.py answer <编号> <选项序号 或 "你的决定"> [第二个问题的 ...]   直接回答一个问题
 
@@ -47,6 +48,8 @@ WAIT_MINUTES = {"quick": 5, "full": 20}    # 排队超过这么久算慢；整�
 REPEAT_SECONDS = 30                        # 一次门禁里白跑超过这么久才列
 SCAN_SECONDS = 5
 REVIVE_PER_DAY = 3
+AUTO_PER_BATCH = 3        # 自动按推荐定，同一批最多几次；还停在那里就留给人
+NOT_AUTO = re.compile(r"(撤不回|不能撤回|无法撤回|不可撤|不能恢复|删库|删除数据|付费|花钱|收费|推送|作废|(?<!不跑)(?<!不用跑)(?<!不用)全量)")
 LABEL = "com.ai-factory.hub"
 PLIST = Path.home() / f"Library/LaunchAgents/{LABEL}.plist"
 
@@ -218,6 +221,46 @@ def revive(data: dict) -> list[str]:
 
 
 # ---------- 提醒 ----------
+def auto_until() -> float:
+    return float((qs.read_json(qs.HUB_DIR / "auto.json") or {}).get("until") or 0)
+
+
+def auto_answer(wt: Path) -> list[str]:
+    """用户说了到点前别问：等用户的问题按推荐项定。拿不准能不能撤回的不碰，留在待办页。"""
+    auto = qs.read_json(qs.HUB_DIR / "auto.json") or {}
+    if time.time() >= auto_until():
+        return []
+    done = []
+    for q in qs.waiting(wt):
+        used = sum(1 for x in qs.load_all(wt) if x["batch"] == q["batch"] and (x["answer"] or {}).get("via", "").startswith("自动") and x["answer"]["at"] >= auto["at"])
+        wait = 300 * used if q["kind"] == "line" or q.get("env") else 0       # 环境问题隔一阵再试
+        if q["kind"] == "approval" or used >= AUTO_PER_BATCH or time.time() - _dt.datetime.fromisoformat(q["created"]).timestamp() < wait:
+            continue
+        picks = [next((i for i, o in enumerate(a["options"]) if o["recommended"]), None) for a in q["asks"]]
+        if any(i is None or a["options"][i]["action"] in ("hold", "stop") or NOT_AUTO.search(a["options"][i]["label"] + a["options"][i]["detail"]) for i, a in zip(picks, q["asks"])):
+            continue
+        try:
+            qs.answer(wt, q["id"], [{"option": i} for i in picks], "自动按推荐（用户说到点前不要问）")
+        except qs.AnswerError:
+            continue
+        done.append(f"{wt.name} {q['batch']} {q['title']}：按推荐定了")
+    return done
+
+
+def cmd_auto(args: list[str]) -> int:
+    f = qs.HUB_DIR / "auto.json"
+    if args and args[0] == "off":
+        f.unlink(missing_ok=True)
+    elif args:
+        now = _dt.datetime.now()
+        end = now.replace(hour=int(args[0].split(":")[0]), minute=int(args[0].split(":")[1]), second=0, microsecond=0)
+        end += _dt.timedelta(days=end <= now)
+        qs.write_json(f, {"until": end.timestamp(), "at": qs.now()})
+    left = auto_until()
+    print(f"{_dt.datetime.fromtimestamp(left):%m-%d %H:%M} 之前自动按推荐定" if left > time.time() else "没开，有问题照常等人")
+    return 0
+
+
 def events(data: dict) -> list[dict]:
     """要告诉用户的事：新问题和异常。"""
     out = [{"id": a["id"], "line": a["line"], "text": f"{a['line']}：{a['text']}"} for a in data["alerts"]]
@@ -272,6 +315,8 @@ class Hub:
             time.sleep(SCAN_SECONDS)
             try:
                 data = self.refresh()
+                for line in [x for wt in qs.lines() for x in auto_answer(wt)]:
+                    print(f"{qs.now()} {line}", flush=True)
                 if back := revive(data):
                     print(f"{qs.now()} 意外退出，已自动重启：{'、'.join(back)}", flush=True)
                     data = self.refresh()
@@ -594,6 +639,8 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "list":
         return cmd_list("--json" in rest)
+    if cmd == "auto":
+        return cmd_auto(rest)
     if cmd == "answer":
         return cmd_answer(rest)
     print(__doc__)
