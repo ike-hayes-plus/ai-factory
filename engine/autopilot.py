@@ -583,7 +583,8 @@ class Autopilot:
                  "Bash(git status:*)", "Bash(git grep:*)", "Bash(ls:*)"]
         check = self.fill(str(self.cfg.get("docs_check_command") or "").strip())
         fail = ""
-        before = set(self.dirty())
+        # 上次落实到一半进程没了（断电、死机）留下的，算这一次的，一并提交
+        before = {p for p in self.dirty() if not factory.within(p, allowed)}
         stage, why = "", ""
         for _ in (1, 2):
             rc, out = self.claude("answer", batch, ANSWER_PROMPT.format(
