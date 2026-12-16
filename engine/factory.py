@@ -260,10 +260,13 @@ def run_task(root: Path, batch: str, task: dict[str, Any], preexisting: set[str]
         # 门禁输出放最后：喂回模型和写进诊断的都是末尾一段
         note = gate_out if session else f"{out[-600:]}\n{gate_out}"
         if rc_gate == 10 or attempt == ATTEMPTS:
-            dropped = discard(root, mine())
             env = rc_gate == 10
+            saved = env and save_patch(root, mine(), stopped_patch(root, tid))      # 代码没错，原因处理好接着用
+            dropped = discard(root, mine())
             write_error(root, f"{tid} {'遇到环境问题，或要全量构建（退出码 10）' if env else f'阻塞：修了 {ATTEMPTS - 1} 次仍没过'}",
-                        撤掉的文件=dropped, 执行输出=f"{RUNTIME}/logs/task-{tid}-attempt*.log", 末尾输出=f"\n\n```\n{note[-1500:]}\n```")
+                        撤掉的文件=dropped,
+                        半成品=f"存在 {stopped_patch(root, tid).relative_to(root)}，重跑时自动恢复" if saved else "",
+                        执行输出=f"{RUNTIME}/logs/task-{tid}-attempt*.log", 末尾输出=f"\n\n```\n{note[-1500:]}\n```")
             say(f"{tid} " + ("环境问题，暂停" if env else "修不过，阻塞"))
             return "env" if env else "blocked"
     raise AssertionError("走不到这里")
@@ -314,7 +317,7 @@ def main(argv: list[str]) -> int:
                 note = "执行中断过，留下了半成品。"
             restored = restore_patch(root, tid)
             if restored:
-                note = "上次声明做不了而停下，原因已处理（白名单、验收可能改过，以现在的为准），半成品已恢复。"
+                note = "上次停下的原因已处理（白名单、验收可能改过，以现在的为准），半成品已恢复。"
             if own or restored:
                 say(f"{tid} 接着上次留下的 {len(own | restored)} 个文件做")
             preexisting = before - own

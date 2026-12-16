@@ -153,6 +153,7 @@ class EngineTest(unittest.TestCase):
         wait_for(lambda: (repo / "src/Tool.txt").exists(), "Tool 合入")
         self.assertEqual((git(tools, "log", "--format=%s").splitlines(), (tools / "other.sh").read_text(), git(tools, "status", "--short")),
                          (["检查脚本(Tool): 自动驾驶修，已审核", "初始"], "原\n", ""))
+        self.assertIn("Tool-01 接着上次留下的 1 个文件做", (wt / ".ai-factory/state/autopilot/LOG.md").read_text())     # 停在检查脚本上，写好的代码不丢
         self.assertEqual((len(git(tools, "worktree", "list").splitlines()), self.calls("repair Wide"), self.calls("repair Loose")), (1, 1, 1))
         (wt / ".ai-factory/state/PAUSE").touch()
         self.finish(p, wt)
