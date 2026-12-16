@@ -25,6 +25,7 @@ os.environ.update(BOX=str(BOX), AIF_HUB_DIR=str(BOX / "hub"), AIF_DEPS_POLL="1",
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SRC / "engine"))
 import autopilot  # noqa: E402
+import factory  # noqa: E402
 import hub  # noqa: E402
 import questions as qs  # noqa: E402
 import runner  # noqa: E402
@@ -130,6 +131,119 @@ class EngineTest(unittest.TestCase):
         gate("B-3", 40, repeats={"mod-a": 40})
         self.assertIn("白跑了 40 秒", hub.slow_gates(wt)[1])
         self.assertEqual(hub.line_alerts(wt, autopilot.collect_status(wt)), [])     # 慢不用人处理，不打扰
+
+    def test_plan_fixed_when_gate_needs_full(self):
+        """门禁要全量时停下的工单是 pending：诊断步骤换好做法的照样算数，接着做，不问用户。"""
+        repo, wt = self.project("Whole")
+        profile = repo / ".ai-factory/project-profile.yaml"
+        profile.write_text(profile.read_text().replace("autopilot:", '  - "! grep -rq 总配置 src || { echo NEED_FULL; exit 10; }"\nautopilot:', 1))
+        git(repo, "commit", "-qam", "全量")
+        git(wt, "rebase", "-q", "main")
+        self.finish(self.start(wt), wt)
+        self.assertEqual(((repo / "src/Whole.txt").read_text(), qs.load_all(wt)), ("小改", []))
+
+    def test_unusable_claude_stops_once(self):
+        """没登录这类一上来就报错的：整条线只停一次，不算工单阻塞，不一批一批地问；好了接着跑。"""
+        repo, wt = self.project("U1", "U2")
+        (BOX / "logout").touch()
+        self.addCleanup(lambda: (BOX / "logout").unlink(missing_ok=True))
+        p = self.start(wt)
+        q = self.question(wt, autopilot.LINE)
+        self.assertIn("Not logged in", q["title"])
+        time.sleep(3)
+        self.assertEqual((len(qs.load_all(wt)), self.calls("logout")), (1, 1))
+        task = {"id": "T-01", "title": "t", "allowed_paths": ["src"], "acceptance": [], "out_of_scope": [], "depends_on": []}
+        (wt / "src/half.txt").write_text("半成品")
+        self.assertEqual(factory.run_task(wt, "T", task, set(), ""), "env")
+        self.assertEqual((self.calls("logout"), factory.changed_files(wt)), (2, {}))       # 只试一次，半成品存好、不留在原地
+        self.assertEqual(factory.restore_patch(wt, "T-01"), {"src/half.txt"})
+        factory.discard(wt, {"src/half.txt"})
+        (BOX / "logout").unlink()
+        self.choose(wt, autopilot.LINE)
+        self.finish(p, wt)
+        self.assertTrue((repo / "src/U1.txt").exists() and (repo / "src/U2.txt").exists())
+
+    def test_skip_without_dependency_asks(self):
+        """规划说还不能做、又没说等哪一批：问用户，不悄悄当成跑完。"""
+        _, wt = self.project("Vague")
+        p = self.start(wt)
+        self.assertEqual(self.question(wt, "Vague")["kind"], "decision")
+        (wt / ".ai-factory/state/PAUSE").touch()
+        self.finish(p, wt)
+
+    def test_crash_leftovers(self):
+        """死机、断电留下的半截东西：没提交的契约重新规划，评审改到一半的接着审，写了半行的运行记录跳过，都不找用户。"""
+        repo, wt = self.project("P1", "R1")
+        state = wt / ".ai-factory/state"
+        (wt / ".ai-factory/contracts/CONTRACT-P1-x.md").write_text("写了一半")
+        (state / "BACKLOG.yaml").write_text('batch_id: "P1"\ntasks:\n  - id: "P1-01"\n    title: "半截"\n    status: "pending"\n    allowed_paths: ["docs"]\n')
+        (state / "runs.jsonl").write_text('{"step": "ga')
+        self.finish(self.start(wt), wt)
+        self.assertEqual((self.calls("plan P1"), (repo / "src/P1.txt").exists(), qs.load_all(wt)), (1, True, []))
+        self.assertIn(".ai-factory/contracts/CONTRACT-P1-x.md", git(repo, "ls-files"))
+        self.assertEqual({s["batch"] for s in autopilot.collect_status(wt)["stats"]}, {"P1", "R1"})
+
+        (state / "autopilot/QUEUE").write_text("R2 说明\n")
+        (state / "BACKLOG.yaml").write_text('batch_id: "R2"\ntasks:\n  - id: "R2-01"\n    title: "写"\n    status: "done"\n    allowed_paths: ["src"]\n    acceptance: ["有"]\n')
+        (state / "autopilot/status/R2").write_text("built\n")
+        (wt / ".ai-factory/contracts/CONTRACT-R2-x.md").write_text("契约")
+        git(wt, "add", ".ai-factory/contracts")
+        git(wt, "commit", "-qm", "契约(R2): 起草")
+        (wt / "src/R1.txt").write_text("评审改到一半")
+        (wt / "README.md").write_text("越界")
+        (repo / "src/other.txt").write_text("别的线")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "别的线合入")
+        self.finish(self.start(wt), wt)
+        self.assertEqual(((repo / "src/R1.txt").read_text(), (repo / "README.md").read_text(), qs.load_all(wt)), ("评审改到一半", "原文\n", []))
+
+    def test_killed_while_unparking(self):
+        """取回搁着的批次、落实用户决定，做到一半被杀：重启后重来，不在半路的分支上开别的批次，也不重复问用户。"""
+        _, wt = self.project("A", "B")
+        ap = autopilot.Autopilot(wt)
+        (wt / "src/a.txt").write_text("本批")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-qm", "feat(A-01)")
+        factory.save_backlog(ap.backlog_path, {"batch_id": "A"}, [{"id": "A-01", "title": "t", "status": "blocked", "allowed_paths": ["src"]}])
+        self.assertTrue(ap.park("A", "build"))
+        self.assertEqual((ap.holding(), (wt / "src/a.txt").exists()), ("", False))
+        reset, ap.drop_parked = ap.drop_parked, lambda b: (_ for _ in ()).throw(KeyboardInterrupt)
+        self.assertRaises(KeyboardInterrupt, ap.unpark, "A")
+        ap.drop_parked = reset
+        self.assertEqual(ap.holding(), "A")
+        ap.finish_moving()
+        self.assertEqual((ap.holding(), (wt / "src/a.txt").exists(), ap.parked("A")), ("A", True, False))
+
+        ap.reset_backlog()
+        ap.status_dir.joinpath("Ask").write_text("needs-user\n")
+        q = qs.create(wt, "Ask", "plan", "decision", "问", [{"question": "问", "options": [{"label": "加"}]}])
+        qs.answer(wt, q["id"], [{"option": 0}], "测试")
+        resume, ap.resume_at = ap.resume_at, lambda *a: (_ for _ in ()).throw(KeyboardInterrupt)
+        self.assertRaises(KeyboardInterrupt, ap.apply_answer, qs.answered(wt)[0])
+        ap.resume_at = resume
+        self.assertEqual([x["id"] for x in qs.answered(wt)], [q["id"]])
+        ap.apply_answers()
+        self.assertEqual((qs.answered(wt), qs.waiting(wt), ap.status("Ask")), ([], [], ""))
+
+    def test_half_done_work_survives_main_moving(self):
+        """半成品存着时主分支又改了同一个文件：不同处的合上；同一处的不丢，告诉执行者补丁在哪。"""
+        _, wt = self.project()
+        f, lines = wt / "src/f.txt", [f"第{i}行" for i in range(12)]
+        write = lambda **at: f.write_text("\n".join(at.get(f"l{i}", l) for i, l in enumerate(lines)) + "\n")
+        write()
+        git(wt, "add", "-A")
+        git(wt, "commit", "-qm", "原")
+        write(l5="本单改的")
+        self.assertTrue(factory.save_patch(wt, {"src/f.txt"}, factory.stopped_patch(wt, "T-01")))
+        write(l7="主分支改的")
+        git(wt, "commit", "-qam", "近处变了")
+        self.assertEqual(factory.restore_patch(wt, "T-01"), {"src/f.txt"})
+        self.assertTrue("本单改的" in f.read_text() and "主分支改的" in f.read_text() and "<<<" not in f.read_text())
+        factory.save_patch(wt, {"src/f.txt"}, factory.stopped_patch(wt, "T-01"))
+        write(l5="主分支也改了这一行")
+        git(wt, "commit", "-qam", "同一处变了")
+        self.assertEqual((factory.restore_patch(wt, "T-01"), git(wt, "status", "--porcelain", "-uno")), (set(), ""))
+        self.assertTrue(factory.rejected_patch(wt, "T-01").is_file())
 
     def test_repairs_gate(self):
         """停在检查脚本上：自己修好并单独提交，接着做；改了名单外的、审核没过的不采用，照旧问用户。"""

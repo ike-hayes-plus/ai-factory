@@ -157,8 +157,9 @@ class Autopilot:
         self.session = ""        # 最近一次正常结束的 Claude 对话
         self.rebased_from = ""   # 最近一次变基前的分叉点，合入前判断要不要重跑门禁
         self.subjects: tuple[str, list[str]] = ("", [])   # 主分支的提交标题，按主分支位置缓存
-        self.extra_deps: dict[str, list[str]] = {}   # 规划步骤发现的、队列里没写的依赖
         self.ap = self.wt / ".ai-factory/state/autopilot"
+        deps = qs.read_json(self.ap / "extra-deps.json")
+        self.extra_deps: dict[str, list[str]] = deps if isinstance(deps, dict) else {}   # 规划步骤发现的、队列里没写的依赖
         self.status_dir = self.ap / "status"
         self.needs_dir = self.ap / "needs"
         self.reports_dir = self.ap / "reports"
@@ -245,7 +246,7 @@ class Autopilot:
 
     def set_status(self, batch: str, st: str) -> None:
         assert st in STATUSES
-        (self.status_dir / batch).write_text(st + "\n", encoding="utf-8")
+        qs.write_text(self.status_dir / batch, st + "\n")
         self.log(f"{batch} → {st}")
 
     def needs_user(self, batch: str, reason: str, detail: str = "", kind: str = "decision", redo: str = "", env: bool = False) -> None:
@@ -293,6 +294,8 @@ class Autopilot:
         self.log(f"{batch} 停下：{reason[:200]}；正在查原因，计划写错的自己改")
         contract = self.contract_of(batch)
         before, backlog = set(self.dirty()), self.backlog_path.read_text(encoding="utf-8")
+        # 门禁要全量时工厂当场停下，那张工单留在 pending，不是 blocked
+        halted = (factory.next_task(self.tasks()[1]) or {}).get("id", "") if "NEED_FULL" in detail else ""
         tools = ["Read", "Grep", "Glob", "Edit", "Write", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)",
                  "Bash(git status:*)", "Bash(git grep:*)", "Bash(ls:*)"]
         _, out = self.claude("diagnose", batch, SELF_FIX_PROMPT.format(
@@ -311,7 +314,7 @@ class Autopilot:
         factory.discard(self.wt, mine - {contract})
         _, tasks = self.tasks() if self.backlog_ok() else ({}, [])
         stuck = {t["id"] for t in tasks if t["status"] == "blocked"}
-        roots = {t["id"] for t in tasks if t["id"] in stuck and not stuck & set(t["depends_on"])}
+        roots = {t["id"] for t in tasks if t["id"] in stuck and not stuck & set(t["depends_on"])} | ({halted} if tasks and halted else set())
         fixed = {i for i in roots if re.search(rf"{re.escape(i)}(?!\d)", why)}
         if verdict != "FIXED" or not fixed:
             factory.discard(self.wt, mine)
@@ -488,11 +491,16 @@ class Autopilot:
 
     def unpark(self, batch: str) -> None:
         box = self.parked_dir / batch
-        self.move_to(batch, f"refs/aif/parked/{batch}", self.extra_commits(batch))
+        # 先占住分支再换提交：中途被杀的由 finish_moving 重来，不会在半路的分支上开别的批次
+        factory.atomic_write(self.backlog_path, (box / "BACKLOG.yaml").read_text(encoding="utf-8"))
+        try:
+            self.move_to(batch, f"refs/aif/parked/{batch}", self.extra_commits(batch))
+        except Stop:
+            self.reset_backlog()
+            raise
         err = box / "ERRORS_ACTIVE.md"
         if err.is_file():
             (self.wt / ".ai-factory/state/ERRORS_ACTIVE.md").write_bytes(err.read_bytes())
-        self.backlog_path.write_bytes((box / "BACKLOG.yaml").read_bytes())
         self.drop_parked(batch)
         self.log(f"{batch} 取回来接着做")
 
@@ -610,8 +618,8 @@ class Autopilot:
             if stage:
                 break
         mine = set(self.dirty()) - before
-        qs.set_state(self.wt, q["id"], "applied" if stage else "closed", why)
         if not stage:
+            qs.set_state(self.wt, q["id"], "closed", why)
             factory.discard(self.wt, mine)
             self.needs_user(batch, f"按你的决定（{qs.answer_text(q)[:80]}）改文件没成功：{(why or fail).strip()[:300]}", redo=q["id"])
             return
@@ -626,6 +634,7 @@ class Autopilot:
             if stage == "build":
                 self.unblock_tasks()
         self.resume_at(batch, stage)
+        qs.set_state(self.wt, q["id"], "applied", why)       # 最后才记：中途被杀的重启后再落实一遍，不会又来问用户
 
     def queue(self) -> list[tuple[str, str]]:
         if not (self.ap / "QUEUE").is_file():
@@ -662,6 +671,8 @@ class Autopilot:
     def wait_for_deps(self) -> bool:
         """没有别的可做时等依赖合入；没有在等依赖的批次返回 False。"""
         missing = self.missing_deps()
+        if not self.holding() and any(b in self.extra_deps and not self.status(b) and b not in missing for b, _ in self.queue()):
+            return True         # 规划时等的批次刚合入，马上能重新规划
         if not missing:
             return False
         lost = {d for left in missing.values() for d in left} - self.known_batches()
@@ -731,6 +742,8 @@ class Autopilot:
             runner.record(self.wt, step=step, batch=batch, item="", attempt=1, ok=rc == 0, **use)
         if rc != 0:
             self.log(f"{batch} 调用 Claude 失败（{rc}）：{out[-500:]}")
+        if runner.unusable(rc, use) and not resume:      # 换哪一批都一样，整条线停下问一次，不一批一批地问
+            raise Stop(f"Claude 命令行用不了：{out.strip()[-200:]}")
         return rc, out
 
     def profile_tools(self) -> list[str]:
@@ -805,7 +818,10 @@ class Autopilot:
         prompt = MERGE_PROMPT.format(batch=batch, main=self.main_branch, commit=commit.strip(), files=self.bullets(files),
                                      contract=self.contract_of(batch) or "（没有）", base=self.rebased_from)
         self.session = ""
-        rc, out = self.claude("merge", batch, prompt, tools, resume=session)
+        try:
+            rc, out = self.claude("merge", batch, prompt, tools, resume=session)
+        except Stop as e:       # 先让外面退回变基前
+            return str(e)
         verdict, why = self.marker(out, "AUTOPILOT_MERGE")
         if rc != 0 or verdict != "DONE":
             return why or f"模型没有给出结论（退出码 {rc}）"
@@ -849,6 +865,11 @@ class Autopilot:
     # ---------- 四步 ----------
     def step_plan(self, batch: str, note: str) -> str:
         """返回 READY / SKIP / NEEDS_USER。"""
+        drafts = {p for p in self.dirty() if p.startswith(".ai-factory/contracts/")}
+        if drafts:          # 没提交的契约是上次规划到一半被杀留下的，不能当成定好的用
+            self.log(f"{batch} 上次规划到一半中断了，重新规划")
+            factory.discard(self.wt, drafts)
+            self.reset_backlog()
         meta, tasks = self.tasks()
         if tasks and meta.get("batch_id") == batch:
             self.log(f"{batch} 已有工单，沿用")
@@ -885,7 +906,12 @@ class Autopilot:
         if verdict == "SKIP":
             # 队列里漏写的依赖：说明里提到的、还没合入的批次，记下来等它
             named = [b for b in self.known_batches() if b != batch and re.search(rf"(?<![\w-]){re.escape(b)}(?![\w-])", why)]
-            self.extra_deps[batch] = self.unmerged(named)
+            left = self.unmerged(named)
+            if not left and (not named or batch in self.extra_deps):      # 没有能等的批次，跳过就再也轮不到它
+                self.needs_user(batch, f"规划时说还不能做，但没有在等的批次：{why}")
+                return "NEEDS_USER"
+            self.extra_deps[batch] = left
+            qs.write_json(self.ap / "extra-deps.json", self.extra_deps)
             self.log(f"{batch} 跳过：{why}")
             return "SKIP"
         if verdict == "NEEDS_USER":
@@ -957,6 +983,15 @@ class Autopilot:
         tools = self.profile_tools()
         fail_log = flag.read_text(encoding="utf-8")[-3000:] if flag.is_file() else ""
         session = ""
+        left = set(self.dirty())
+        if left:        # 上次评审到一半被杀留下的：白名单内的先提交，由这一轮连同整批一起审；别的存成补丁撤掉
+            outside = {p for p in left if not factory.within(p, union)}
+            factory.save_patch(self.wt, outside, self.reports_dir / f"{batch}-outside.patch")
+            factory.discard(self.wt, outside)
+            if left - outside:
+                self.sh(["git", "add", "-A"])
+                self.sh(["git", "commit", "-q", "-m", f"评审修正({batch}): 上次评审中断时留下的（自动驾驶）"])
+            self.log(f"{batch} 上次评审到一半中断了，接着评审")
         self.rebase_main(batch)      # 评审和门禁都对着最新的主分支，不会卡在它已经修好的旧问题上
         for attempt in (1, 2, 3):
             prompt = FIX_PROMPT.format(fail=fail_log) if session else REVIEW_PROMPT.format(
@@ -1123,7 +1158,6 @@ class Autopilot:
             self.sh(["git", "rebase", "--abort"])
             self.log("上次变基到一半中断了，已退回变基前，重新来")
         self.log(f"自动驾驶启动：{self.wt}（分支 {self.branch}）")
-        self.finish_moving()
         qs.register_line(self.wt)
         qs.set_engine(self.wt, "running")
         for q in qs.load_all(self.wt):
@@ -1133,6 +1167,7 @@ class Autopilot:
             while True:
                 self.asked = False
                 try:
+                    self.finish_moving()
                     self.recover_questions()
                     progressed = self.apply_answers()
                     progressed = self.one_round() or progressed
@@ -1580,7 +1615,7 @@ def collect_status(wt: Path) -> dict:
         st = (ap / "status" / b).read_text().strip() if (ap / "status" / b).is_file() else ""
         d["queue"].append({"batch": b, "deps": deps, "note": note, "status": st})
 
-    rows = [m for m in map(_LOG_RE.match, (ap / "LOG.md").read_text(encoding="utf-8").splitlines()) if m] if (ap / "LOG.md").is_file() else []
+    rows = [m for m in map(_LOG_RE.match, (ap / "LOG.md").read_text(encoding="utf-8", errors="replace").splitlines()) if m] if (ap / "LOG.md").is_file() else []
     if rows:
         d["last"] = {"at": rows[-1][1], "minutes": _minutes(rows[-1][1]), "text": rows[-1][2]}
 

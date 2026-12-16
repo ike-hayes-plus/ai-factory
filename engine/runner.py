@@ -81,7 +81,7 @@ def queueing(root: Path) -> bool:
 
 # ---------- 实时动态和运行记录 ----------
 def set_live(root: Path, **data) -> None:
-    write_json(root / LIVE, {"pid": os.getpid(), "at": time.time(), **data})
+    write_json(root / LIVE, {"pid": os.getpid(), "at": time.time(), **data}, sync=False)
 
 
 def record(root: Path, started: float, **data) -> None:
@@ -94,13 +94,20 @@ def record(root: Path, started: float, **data) -> None:
     row = {"at": now(), **data, "seconds": round(time.time() - started - wait), "wait_seconds": round(wait)}
     f = root / RUNS
     f.parent.mkdir(parents=True, exist_ok=True)
+    torn = f.is_file() and f.read_bytes()[-1:] not in (b"", b"\n")      # 死机时只写进去半行的，另起一行
     with open(f, "a", encoding="utf-8") as out:
-        out.write(json.dumps(row, ensure_ascii=False) + "\n")
+        out.write("\n" * torn + json.dumps(row, ensure_ascii=False) + "\n")
 
 
 def runs(root: Path) -> list[dict]:
-    f = root / RUNS
-    return [json.loads(l) for l in f.read_text(encoding="utf-8").splitlines() if l.strip()] if f.is_file() else []
+    """读不出来的行（死机时写了一半）跳过，不连累别的。"""
+    f, out = root / RUNS, []
+    for line in f.read_text(encoding="utf-8", errors="replace").splitlines() if f.is_file() else []:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
 
 
 def stats(root: Path) -> list[dict]:
@@ -185,6 +192,11 @@ def gate(root: Path, level: str, allow: str, batch: str, item: str = "", base: s
 
 
 # ---------- Claude ----------
+def unusable(rc: int, use: dict) -> bool:
+    """命令行一上来就报错、什么都没做（没登录、参数不对）：重试没用，也不是工单或批次的问题。"""
+    return rc not in (0, 124) and not use.get("tools")
+
+
 def _describe(tool: str, args: dict) -> str:
     """把一次工具调用说成一句话。"""
     name = Path(str(args.get("file_path") or args.get("path") or "")).name

@@ -4,7 +4,8 @@
     python3 .ai-factory/engine/factory.py [--once | --no-full]     在工作分支上跑；--once 只做一张，--no-full 不跑整批 full 门禁（队列模式评审后再跑）
 
 每张工单：让 Claude 写完 → 引擎跑 quick 门禁 → 通过就提交白名单内的改动。执行者自己不能构建；没过就把错误发回同一个对话再修，
-最多修 4 次，仍不过就撤掉改动、置 blocked，依赖它的也置 blocked，别的接着做。执行者声明做不了（AIF_STOP）的不重试，半成品存成补丁，重跑时恢复。
+最多修 4 次，仍不过就置 blocked，依赖它的也置 blocked，别的接着做。执行者声明做不了（AIF_STOP）的不重试。没做完就停下的，
+不管什么原因，写好的代码都存成补丁，重跑时恢复；主分支变了打不回去的，告诉执行者补丁在哪，照着它改。
 中断（超时、进程退出）后重启，接着白名单内留下的半成品做。原因写进 state/ERRORS_ACTIVE.md。
 退出码：0 整批完成（且 full 门禁通过）；1 有阻塞、环境问题或 full 门禁没过；3 按要求暂停。
 """
@@ -146,17 +147,26 @@ def stopped_patch(root: Path, tid: str) -> Path:
     return root / RUNTIME / "stopped" / f"{tid}.patch"
 
 
+def rejected_patch(root: Path, tid: str) -> Path:
+    return stopped_patch(root, tid).with_suffix(".rejected")
+
+
 def restore_patch(root: Path, tid: str) -> set[str]:
-    """把上次停下时存的半成品打回工作区；打不上就把补丁改名留着，从头做。"""
+    """把上次停下时存的半成品打回工作区；同一处后来又改过的，按三方合并；还是打不上就把补丁改名留着。"""
     patch = stopped_patch(root, tid)
     if not patch.is_file():
         return set()
     before = set(changed_files(root))
     rc, out = runner.sh(["git", "apply", "--binary", str(patch)], root)
     if rc != 0:
-        patch.rename(patch.with_suffix(".rejected"))
-        say(f"{tid} 上次停下时的半成品打不回去，从头做；补丁留在 {patch.with_suffix('.rejected').relative_to(root)}：{out.strip()[:200]}")
-        return set()
+        rc, _ = runner.sh(["git", "apply", "--3way", "--binary", str(patch)], root)
+        mine = set(changed_files(root)) - before
+        if rc != 0:
+            discard(root, mine)
+            patch.replace(rejected_patch(root, tid))
+            say(f"{tid} 上次停下时的半成品打不回去，让执行者照着补丁改；补丁在 {rejected_patch(root, tid).relative_to(root)}：{out.strip()[:200]}")
+            return set()
+        runner.sh(["git", "reset", "-q", "--", *sorted(mine)], root)
     patch.unlink()
     return set(changed_files(root)) - before
 
@@ -215,17 +225,24 @@ def run_task(root: Path, batch: str, task: dict[str, Any], preexisting: set[str]
     tools = str_list(cfg.get("allowed_tools"))
     session = ""        # 上次正常结束的对话：接着它改，不用重读契约和代码
     mine = lambda: set(changed_files(root)) - preexisting
+
+    def shelve() -> dict[str, Any]:
+        """停下前把写好的代码存成补丁、撤出工作区：留在原地会被后面的工单当成别人的改动。"""
+        saved = save_patch(root, mine(), stopped_patch(root, tid))
+        return {"撤掉的文件": discard(root, mine()), "半成品": f"存在 {stopped_patch(root, tid).relative_to(root)}，重跑时自动恢复" if saved else ""}
+
     for attempt in range(1, ATTEMPTS + 1):
         say(f"{tid} {'开始执行' if attempt == 1 else f'第 {attempt - 1} 次修复'}：{task['title']}")
         log = root / RUNTIME / f"logs/task-{tid}-attempt{attempt}.log"
         rel = log.relative_to(root)
+        resumed = bool(session)
         prompt = fix_prompt(tid, note) if session else ticket_prompt(root, batch, task, attempt, note)
         rc, out, use = runner.claude(root, prompt, tools=tools, model=str(cfg.get("model") or ""), timeout=exec_timeout(),
                                      batch=batch, item=tid, log=log, resume=session, say=lambda text: say(f"{tid} {text}"))
         session = use.get("session", "") if rc == 0 else ""
-        if rc == 127:
-            write_error(root, f"{tid} 没执行", 原因=out)
-            say(out)
+        if runner.unusable(rc, use) and not resumed:      # 接着上次对话做时报错的，下一次换新对话再试
+            write_error(root, f"{tid} 没执行：Claude 命令行用不了", 原因=out[-600:], **shelve())
+            say(f"{tid} 没执行，Claude 命令行用不了：{out.strip()[-200:]}")
             return "env"
 
         def finish(ok: bool) -> None:
@@ -233,11 +250,8 @@ def run_task(root: Path, batch: str, task: dict[str, Any], preexisting: set[str]
 
         stop = STOP_RE.findall(out)
         if stop:
-            saved = save_patch(root, mine(), stopped_patch(root, tid))
-            dropped = discard(root, mine())
             finish(False)
-            write_error(root, f"{tid} 阻塞：执行者声明做不了", 原因=stop[-1], 撤掉的文件=dropped,
-                        半成品=f"存在 {stopped_patch(root, tid).relative_to(root)}，重跑时自动恢复" if saved else "",
+            write_error(root, f"{tid} 阻塞：执行者声明做不了", 原因=stop[-1], **shelve(),
                         执行输出=rel, 执行者的说明=f"\n\n```\n{out[-1500:]}\n```")
             say(f"{tid} 执行者声明做不了，阻塞：{stop[-1]}")
             return "blocked"
@@ -252,21 +266,18 @@ def run_task(root: Path, batch: str, task: dict[str, Any], preexisting: set[str]
         if ok:
             committed, msg = commit(root, task, mine())
             if committed:
+                rejected_patch(root, tid).unlink(missing_ok=True)
                 say(f"{tid} 完成：{msg}")
                 return "done"
-            write_error(root, f"{tid} 提交失败", 原因=msg, 执行输出=rel)
+            write_error(root, f"{tid} 提交失败", 原因=msg, 执行输出=rel, **shelve())
             say(f"{tid} 提交失败：{msg[:200]}")
             return "blocked"
         # 门禁输出放最后：喂回模型和写进诊断的都是末尾一段
         note = gate_out if session else f"{out[-600:]}\n{gate_out}"
         if rc_gate == 10 or attempt == ATTEMPTS:
             env = rc_gate == 10
-            saved = env and save_patch(root, mine(), stopped_patch(root, tid))      # 代码没错，原因处理好接着用
-            dropped = discard(root, mine())
             write_error(root, f"{tid} {'遇到环境问题，或要全量构建（退出码 10）' if env else f'阻塞：修了 {ATTEMPTS - 1} 次仍没过'}",
-                        撤掉的文件=dropped,
-                        半成品=f"存在 {stopped_patch(root, tid).relative_to(root)}，重跑时自动恢复" if saved else "",
-                        执行输出=f"{RUNTIME}/logs/task-{tid}-attempt*.log", 末尾输出=f"\n\n```\n{note[-1500:]}\n```")
+                        **shelve(), 执行输出=f"{RUNTIME}/logs/task-{tid}-attempt*.log", 末尾输出=f"\n\n```\n{note[-1500:]}\n```")
             say(f"{tid} " + ("环境问题，暂停" if env else "修不过，阻塞"))
             return "env" if env else "blocked"
     raise AssertionError("走不到这里")
@@ -318,6 +329,8 @@ def main(argv: list[str]) -> int:
             restored = restore_patch(root, tid)
             if restored:
                 note = "上次停下的原因已处理（白名单、验收可能改过，以现在的为准），半成品已恢复。"
+            elif rejected_patch(root, tid).is_file():
+                note = f"上次写好的代码因为主分支变了打不回来，补丁在 {rejected_patch(root, tid).relative_to(root)}，先读它，照着改到现在的代码上，不从头想。"
             if own or restored:
                 say(f"{tid} 接着上次留下的 {len(own | restored)} 个文件做")
             preexisting = before - own

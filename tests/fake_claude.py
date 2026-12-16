@@ -40,6 +40,11 @@ def put(path: str, text: str = "x") -> None:
     Path(path).write_text(text)
 
 
+if (box / "logout").exists():       # 没登录：一上来就报错
+    called("logout")
+    emit({"type": "result", "is_error": True, "result": "Not logged in · Please run /login", "num_turns": 1, "session_id": "x"})
+    sys.exit(1)
+
 emit({"type": "assistant", "message": {"id": "m1", "usage": {"output_tokens": 3},
                                        "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/a/b.txt"}}]}})
 
@@ -65,6 +70,8 @@ if m := re.search(r"规划步骤，本次只处理批次 ([\w-]+)", prompt):
         end("AUTOPILOT_PLAN: NEEDS_USER 缺规则")
     if b == "Skip" and not Path("src/Dep.txt").exists():
         end("AUTOPILOT_PLAN: SKIP Dep 还没合入")
+    if b == "Vague":
+        end("AUTOPILOT_PLAN: SKIP 定稿还没写定")
     put(f".ai-factory/contracts/CONTRACT-{b}-x.md")
     path = {"Key": "key/k.txt", "Add": "src/list.txt"}.get(b, "src" if b.startswith("DAILY") else f"src/{b}.txt")
     (state / "BACKLOG.yaml").write_text(f'batch_id: "{b}"\ntasks:\n  - id: "{b}-01"\n    title: "写文件: 一"\n    status: "pending"\n'
@@ -86,6 +93,10 @@ if m := re.search(r"诊断步骤。批次 (\w+)", prompt):
         f = state / "BACKLOG.yaml"
         f.write_text(f.read_text().replace('- "src/Typo.txt"', '- "src/Typo.txt"\n      - "src/Typo2.txt"'))
         end("AUTOPILOT_LESSON: 白名单写全\nAUTOPILOT_DIAGNOSE: FIXED Typo-01：补了 Typo2.txt")
+    if m[1] == "Whole":     # 换成不用全量的做法；这张工单停下时是 pending，不是 blocked
+        f = state / "BACKLOG.yaml"
+        f.write_text(f.read_text().replace('"有文件"', '"不改总配置"'))
+        end("AUTOPILOT_LESSON: 无\nAUTOPILOT_DIAGNOSE: FIXED Whole-01：换了做法")
     if m[1] in ("Tool", "Wide", "Loose") and "AUTOPILOT_DIAGNOSE: TOOL" in prompt:
         end("AUTOPILOT_DIAGNOSE: TOOL 误判")
     asks(m[1], {"label": "补白名单", "recommended": True}, {"label": "先不做", "action": "hold"})
@@ -144,6 +155,9 @@ if b == "Typo":
     if "Typo2.txt" not in prompt:
         end("AIF_STOP: 白名单缺 src/Typo2.txt")
     put("src/Typo2.txt")
+    end("ok")
+if b == "Whole":
+    put("src/Whole.txt", "小改" if "不改总配置" in prompt else "总配置")
     end("ok")
 if b == "Kill":
     if n == 1:

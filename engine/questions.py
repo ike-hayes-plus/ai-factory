@@ -24,12 +24,20 @@ def now() -> str:
     return f"{_dt.datetime.now():%Y-%m-%d %H:%M:%S}"
 
 
-def write_json(path: Path, data) -> None:
+def write_text(path: Path, text: str, sync: bool = True) -> None:
+    """先写完整再换上去，断电、死机不会留下半截文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write(text)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
     os.replace(tmp, path)
+
+
+def write_json(path: Path, data, sync: bool = True) -> None:
+    write_text(path, json.dumps(data, ensure_ascii=False, indent=2), sync)
 
 
 def read_json(path: Path):

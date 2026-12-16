@@ -150,7 +150,7 @@ def tail_log(wt: Path, n: int = 12) -> list[str]:
     f = qs.ap_dir(wt) / "LOG.md"
     if not f.is_file():
         return []
-    rows = [l[2:] for l in f.read_text(encoding="utf-8").splitlines() if re.match(r"^- \d{4}-", l)]
+    rows = [l[2:] for l in f.read_text(encoding="utf-8", errors="replace").splitlines() if re.match(r"^- \d{4}-", l)]
     return [r[:300] for r in rows[-n:]]
 
 
