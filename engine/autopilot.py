@@ -442,15 +442,22 @@ class Autopilot:
         rows = [l.split(" ", 1) for l in out.splitlines()]
         return [h for h, title in rows if title.startswith("用户决定(") and not title.startswith(f"用户决定({batch})")]
 
-    def move_to(self, commit: str, extra: list[str]) -> None:
-        """工作分支换到 commit，再补上 extra 这几个提交（已经有的跳过）。"""
+    def move_to(self, batch: str, commit: str, extra: list[str]) -> None:
+        """工作分支换到 commit，再补上 extra 这几个提交（已经有的跳过）；冲突的合法和变基时一样。"""
         _, old = self.sh(["git", "rev-parse", "HEAD"], log=False)
         if self.sh(["git", "reset", "-q", "--hard", commit])[0] != 0:
             raise Stop(f"工作分支换不到 {commit}")
+        self.rebased_from = self.sh(["git", "merge-base", "HEAD", old.strip()], log=False)[1].strip()
         for c in extra:
-            if self.sh(["git", "cherry-pick", c], log=False)[0] == 0:
+            if self.sh(["git", "-c", "merge.conflictStyle=zdiff3", "cherry-pick", c], log=False)[0] == 0:
                 continue
-            if not self.sh(["git", "diff", "--name-only", "--diff-filter=U"], log=False)[1].strip():
+            files = self.sh(["git", "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U"], log=False)[1].splitlines()
+            hard = [f for f in files if not self.merge_added(f)]
+            if files and not (hard and self.merge_by_model(batch, hard, "")) \
+                    and self.sh(["git", "-c", "core.editor=true", "cherry-pick", "--continue"], log=False)[0] == 0:
+                continue
+            if not files or self.sh(["git", "diff", "--cached", "--quiet"], log=False)[0] == 0 and not self.sh(
+                    ["git", "diff", "--name-only", "--diff-filter=U"], log=False)[1].strip():       # 内容已经在里面了
                 self.sh(["git", "cherry-pick", "--skip"], log=False)
                 continue
             self.sh(["git", "cherry-pick", "--abort"], log=False)
@@ -471,7 +478,7 @@ class Autopilot:
             (box / err.name).write_bytes(err.read_bytes())
         (box / "BACKLOG.yaml").write_bytes(self.backlog_path.read_bytes())
         try:
-            self.move_to(self.main_branch, extra)
+            self.move_to(batch, self.main_branch, extra)
         except Stop:
             self.drop_parked(batch)
             return False
@@ -481,7 +488,7 @@ class Autopilot:
 
     def unpark(self, batch: str) -> None:
         box = self.parked_dir / batch
-        self.move_to(f"refs/aif/parked/{batch}", self.extra_commits(batch))
+        self.move_to(batch, f"refs/aif/parked/{batch}", self.extra_commits(batch))
         err = box / "ERRORS_ACTIVE.md"
         if err.is_file():
             (self.wt / ".ai-factory/state/ERRORS_ACTIVE.md").write_bytes(err.read_bytes())
@@ -792,7 +799,7 @@ class Autopilot:
     def merge_by_model(self, batch: str, files: list[str], session: str) -> str:
         """让模型合好这几个冲突文件并暂存；返回空串，合不了返回原因。合得对不对由变基后的门禁把关。"""
         self.log(f"{batch} 变基时两边改到同一处，正在合：{'、'.join(files)}")
-        _, commit = self.sh(["git", "log", "-1", "--format=%h %s", "REBASE_HEAD"], log=False)
+        _, commit = self.sh(["git", "log", "-1", "--format=%h %s", "REBASE_HEAD" if self.rebasing().is_dir() else "CHERRY_PICK_HEAD"], log=False)
         tools = ["Read", "Grep", "Glob", "Edit", "Write"] + [f"Bash(git {c}:*)" for c in ("log", "show", "diff", "status", "grep", "rm")]
         prompt = MERGE_PROMPT.format(batch=batch, main=self.main_branch, commit=commit.strip(), files=self.bullets(files),
                                      contract=self.contract_of(batch) or "（没有）", base=self.rebased_from)
@@ -1313,6 +1320,12 @@ class Autopilot:
         while True:
             self.check_pause()
             hold = self.holding()
+            # 整条线停下的，只有答了它才接着跑：没落实成的回答还留着，拿它当新回答会每秒重来一遍
+            if any(q["kind"] == "line" for q in qs.waiting(self.wt)):
+                if any(q["kind"] == "line" for q in qs.answered(self.wt)):
+                    break
+                time.sleep(2)
+                continue
             if any(not hold or q["batch"] in (hold, LINE) for q in qs.answered(self.wt)):
                 break
             # 状态文件被直接删改（临时会话处理过）也接着跑

@@ -216,6 +216,47 @@ class EngineTest(unittest.TestCase):
         self.assertTrue((repo / "docs/late.md").exists() and (repo / "src/Late.txt").exists() and (repo / "src/After.txt").exists())
         self.assertEqual((self.calls("ahead"), list(ap.parked_dir.iterdir()), git(wt, "for-each-ref", "refs/aif")), (1, [], ""))
 
+    def test_unpark_conflict_and_line_wait(self):
+        """取回搁着的批次时和用户决定的提交冲突：合好接着做；合不了只停一次，没答它就一直等。"""
+        repo, wt = self.project("A")
+        (repo / "docs").mkdir(exist_ok=True)
+        (repo / "docs/v.md").write_text("头\n原文\n尾\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "文档")
+        git(wt, "rebase", "-q", "main")
+        ap = autopilot.Autopilot(wt)
+        def commit(text, title):
+            (wt / "docs/v.md").write_text(text)
+            git(wt, "commit", "-qam", title)
+        commit("头\n本批改的\n尾\n", "feat(A-01)")
+        git(wt, "update-ref", "refs/aif/parked/A", "HEAD")
+        git(wt, "reset", "-q", "--hard", "main")
+        commit("头\n用户定的\n尾\n", "用户决定(B): 甲")
+        extra, before = ap.extra_commits("A"), git(wt, "rev-parse", "HEAD")
+        ap.merge_by_model = lambda *a: "两边矛盾"
+        self.assertRaises(autopilot.Stop, ap.move_to, "A", "refs/aif/parked/A", extra)
+        self.assertEqual((git(wt, "rev-parse", "HEAD"), git(wt, "status", "--porcelain", "-uno")), (before, ""))
+        def merged(batch, files, session):
+            (wt / files[0]).write_text("头\n本批改的，用户定的\n尾\n")
+            git(wt, "add", files[0])
+            return ""
+        ap.merge_by_model = merged
+        ap.move_to("A", "refs/aif/parked/A", extra)
+        self.assertEqual(git(wt, "log", "--format=%s", "-2").split("\n")[:2], ["用户决定(B): 甲", "feat(A-01)"])
+        self.assertIn("本批改的，用户定的", (wt / "docs/v.md").read_text())
+
+        asks = [{"question": "？", "options": [{"label": "甲", "recommended": True}]}]
+        done = qs.create(wt, "A", "build", "decision", "没落实成的", asks)
+        qs.answer(wt, done["id"], [{"option": 0}], "测试")
+        ap.on_stop("停了")
+        t = threading.Thread(target=ap.wait_for_answer, daemon=True)
+        t.start()
+        t.join(3)
+        self.assertTrue(t.is_alive())
+        qs.answer(wt, next(q["id"] for q in qs.waiting(wt) if q["kind"] == "line"), [{"option": 0}], "测试")
+        t.join(5)
+        self.assertFalse(t.is_alive())
+
     def test_daily_check(self):
         """每日检查：没过的排一批去修，起点留在上次通过的地方；修好后下次通过，没到时间不跑。"""
         repo, wt = self.project("One")
