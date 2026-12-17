@@ -100,19 +100,26 @@ def slow_gates(wt: Path) -> list[str]:
 
 
 def stuck_deps(lines: list[dict]) -> list[dict]:
-    """等别的批次合入、但那个批次没有人在做的线：对方的线没在跑、那一批先放着了，或几条线互相等。"""
+    """等别的批次合入、但一路等下去没有一条线在干活：对方的线没在跑、那一批先放着了，或几条线互相等。有线在干活的是正常排队。"""
     out = []
     waits = lambda st: st["autopilot"] and st["engine"].get("state") == "depends"
+    deps = lambda st: [d for d in (st["engine"].get("note") or "").split("、") if d]
+    owner = {q["batch"]: (o, q) for o in reversed(lines) for q in o["queue"] if q["status"] != "merged"}
+
+    def moving(st: dict, seen: tuple[str, ...] = ()) -> bool:
+        if not waits(st):
+            return bool(st["autopilot"])
+        return st["name"] not in seen and any(q["status"] != "on-hold" and moving(o, (*seen, st["name"])) for o, q in (owner[d] for d in deps(st) if d in owner))
+
     for st in filter(waits, lines):
-        for dep in filter(None, (st["engine"].get("note") or "").split("、")):
-            owners = [(o, q) for o in lines for q in o["queue"] if q["batch"] == dep and q["status"] != "merged"]
-            for o, q in owners[:1]:
-                if o is st:
-                    continue    # 等自己后面的批次，根子在它等的别的线上
-                if not o["autopilot"] or q["status"] == "on-hold" or waits(o):
-                    why = "先放着了" if q["status"] == "on-hold" else "所在的线也在等别的批次" if o["autopilot"] else "所在的线没在跑"
-                    out.append({"id": f"deps-{st['name']}-{dep}-{st['engine'].get('at')}", "kind": "deps", "line": st["name"],
-                                "text": f"在等 {dep} 合入，但它{why}（{o['name']}）"})
+        for dep in deps(st):
+            o, q = owner.get(dep, (st, None))
+            if o is st:
+                continue    # 等自己后面的批次，根子在它等的别的线上
+            if q["status"] == "on-hold" or not moving(o):
+                why = "先放着了" if q["status"] == "on-hold" else "所在的线也在等别的批次" if o["autopilot"] else "所在的线没在跑"
+                out.append({"id": f"deps-{st['name']}-{dep}-{st['engine'].get('at')}", "kind": "deps", "line": st["name"],
+                            "text": f"在等 {dep} 合入，但它{why}（{o['name']}）"})
     return out
 
 

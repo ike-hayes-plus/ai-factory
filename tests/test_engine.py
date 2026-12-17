@@ -142,6 +142,15 @@ class EngineTest(unittest.TestCase):
         finally:
             qs.pid_alive = alive
 
+    def test_waiting_chain(self):
+        """A 等 B、B 等 C：C 在干活就是正常排队；C 没在跑、几条线互相等，才算异常。"""
+        def line(name, batch, state, note=""):
+            return {"name": name, "autopilot": state != "off", "engine": {"state": state, "note": note, "at": "x"}, "queue": [{"batch": batch, "status": ""}]}
+        a, b = line("a", "A", "depends", "B"), line("b", "B", "depends", "C")
+        self.assertEqual(hub.stuck_deps([a, b, line("c", "C", "running")]), [])
+        self.assertEqual({x["line"] for x in hub.stuck_deps([a, b, line("c", "C", "off")])}, {"a", "b"})
+        self.assertEqual({x["line"] for x in hub.stuck_deps([a, b, line("c", "C", "depends", "A")])}, {"a", "b", "c"})
+
     def test_unknown_status_is_not_skipped(self):
         """模型补的工单状态写错了（如 todo）当成待做，不悄悄跳过。"""
         f = BOX / "unknown-status.yaml"
