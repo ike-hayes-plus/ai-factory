@@ -4,6 +4,7 @@
     python3 with_lock.py [选项] <锁文件> <日志文件> <命令> [参数 ...]
 
   --shared <文件>    同时拿这个文件的共享锁：几条道上的构建可以一起跑，也据此知道有没有别的构建在跑
+  --spare <文件>     自己的锁有人占着时，这个锁空着、也没有人在排它，就借来用；给"短任务借用空着的长任务道"用
   --min-free <百分比> 已有别的构建在跑时，空闲内存不低于它才开跑；没有别的构建在跑就不看内存
   --nice <数>        降低命令的 CPU 优先级，让给同时在跑的短任务
 
@@ -56,9 +57,26 @@ def ready_shared(shared, min_free: int) -> bool:
     return grab(shared, fcntl.LOCK_SH)
 
 
+def line(path: str) -> str:
+    """排队登记：排着某个锁的人都拿着这个文件的共享锁，借用的人据此知道有没有主人在等。"""
+    return path + ".queue"
+
+
+def borrow(path: str):
+    """借用别的道：空着、没有主人在排队才拿，返回锁文件；借不到返回 None。"""
+    queue, lock = opened(line(path)), opened(path)
+    if grab(queue, fcntl.LOCK_EX) and grab(lock, fcntl.LOCK_EX):
+        queue.close()
+        return lock
+    queue.close()
+    lock.close()
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(usage=__doc__)
     ap.add_argument("--shared", default="")
+    ap.add_argument("--spare", default="")
     ap.add_argument("--min-free", type=int, default=0)
     ap.add_argument("--nice", type=int, default=0)
     ap.add_argument("lock")
@@ -76,8 +94,20 @@ def main() -> int:
                 mark.write_text(json.dumps({"pid": os.getpid(), "start": start}))
             time.sleep(POLL)
 
-    lock = opened(a.lock)
-    wait(lambda: grab(lock, fcntl.LOCK_EX))
+    held = []       # 锁文件开着锁才在，拿到的那个一直留到命令跑完
+
+    def lane() -> bool:
+        if grab(lock, fcntl.LOCK_EX):
+            return True
+        if a.spare and (other := borrow(a.spare)):
+            held.append(other)
+            return True
+        return False
+
+    lock, queue = opened(a.lock), opened(line(a.lock))
+    fcntl.flock(queue, fcntl.LOCK_SH)
+    wait(lane)
+    queue.close()
     if a.shared:
         shared = opened(a.shared)
         wait(lambda: ready_shared(shared, a.min_free))

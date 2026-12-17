@@ -628,6 +628,30 @@ class EngineTest(unittest.TestCase):
         self.assertEqual([p.wait(40) for p in ps], [0] * 3)
         self.assertEqual(marks()[-2:], ["+c", "-c"])
 
+    def test_borrow_idle_lane(self):
+        """自己那条道有人在跑，另一条空着就借来用；那条道的主人在排队时不借。"""
+        box = BOX / self._testMethodName
+        box.mkdir()
+        out = box / "out"
+        quick, full = str(box / "quick"), str(box / "full")
+
+        def run(name: str, *opts: str, hold: float = 1) -> subprocess.Popen:
+            return subprocess.Popen([sys.executable, str(SRC / "scripts/with_lock.py"), *opts, str(box / f"{name}.log"), "sh", "-c",
+                                     f"echo +{name} >> {out}; sleep {hold}; echo -- -{name} >> {out}"], cwd=box)
+        marks = lambda: out.read_text().replace("-- ", "").split() if out.exists() else []
+        ps = [run("a", "--spare", full, quick, hold=9)]
+        wait_for(lambda: "+a" in marks(), "a 开跑")
+        ps.append(run("b", "--spare", full, quick, hold=4))
+        wait_for(lambda: "+b" in marks(), "b 借用 full 道")
+        ps.append(run("f", full))
+        time.sleep(1)
+        ps.append(run("c", "--spare", full, quick))
+        self.assertEqual([p.wait(40) for p in ps], [0] * 4)
+        got = marks()
+        self.assertLess(got.index("+b"), got.index("-a"))
+        self.assertLess(got.index("-b"), got.index("+f"))
+        self.assertLess(got.index("+f"), got.index("+c"))       # f 先来排队，c 不插它的队
+
     def test_first_answer_wins(self):
         _, wt = self.project()
         q = qs.create(wt, "A", "plan", "decision", "t", [{"question": "q", "options": [{"label": "a"}, {"label": "b"}]}])
