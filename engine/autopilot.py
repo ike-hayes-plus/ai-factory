@@ -996,7 +996,8 @@ class Autopilot:
                 self.sh(["git", "commit", "-q", "-m", f"评审修正({batch}): 上次评审中断时留下的（自动驾驶）"])
             self.log(f"{batch} 上次评审到一半中断了，接着评审")
         self.rebase_main(batch)      # 评审和门禁都对着最新的主分支，不会卡在它已经修好的旧问题上
-        for attempt in (1, 2, 3):       # 第 1 轮评审，后两轮只修门禁报的错；第 3 轮实测 6 次过了 4 次
+        attempt, spare = 1, 2           # 第 1 轮评审，后两轮只修门禁报的错；第 3 轮实测 6 次过了 4 次
+        while attempt <= 3:
             prompt = FIX_PROMPT.format(fail=fail_log) if session else REVIEW_PROMPT.format(
                 batch=batch, contract=contract or "（无）", union=" ".join(union), main=self.main_branch,
                 read_first=self.bullets(self.cfg_list("rules_files")),
@@ -1040,6 +1041,10 @@ class Autopilot:
             flag.write_text(out_full, encoding="utf-8")
             fail_log = out_full[-3000:]
             self.log(f"{batch} 整批 full 门禁没过（第 {attempt} 轮）")
+            if spare and re.search(r"^STATIC_FAIL: ", out_full, re.M):      # 格式、命名这类小错，还没构建就拦下了：不占轮次
+                spare -= 1
+            else:
+                attempt += 1
         self.needs_user(batch, "评审修了三轮，full 门禁仍没过", f"```\n{fail_log}\n```")
         raise Stop(f"{batch} full 门禁修不过")
 

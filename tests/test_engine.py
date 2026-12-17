@@ -132,6 +132,20 @@ class EngineTest(unittest.TestCase):
         self.assertIn("白跑了 40 秒", hub.slow_gates(wt)[1])
         self.assertEqual(hub.line_alerts(wt, autopilot.collect_status(wt)), [])     # 慢不用人处理，不打扰
 
+    def test_static_fail_is_not_a_round(self):
+        """整批门禁在静态检查就停下的不占评审轮次，最多让两次；真正的失败照常算轮。"""
+        repo, wt = self.project("Style")
+        (repo / "src/list.txt").write_text("好")
+        (repo / "check.sh").write_text('[ "$AIF_GATE_LEVEL" = full ] || exit 0\nn=$(cat $BOX/full 2>/dev/null || echo 0); echo $((n+1)) > $BOX/full\n'
+                                       'case $n in 0|2) echo "STATIC_FAIL: 规范"; exit 1;; 1|3) echo 用例没过; exit 1;; esac\n')
+        profile = repo / ".ai-factory/project-profile.yaml"
+        profile.write_text(profile.read_text().replace('"! grep -r 坏 src"', '"bash check.sh"'))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "检查")
+        self.finish(self.start(wt), wt)
+        self.assertEqual(((BOX / "full").read_text().strip(), qs.load_all(wt)), ("5", []))
+        self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
+
     def test_queueing_is_not_stall(self):
         """排队等构建的时间不算没进展。"""
         st = {"engine": {"state": "running", "pid": os.getpid()}, "last": {"at": "x", "minutes": 50, "text": "评审"}, "live": {"wait_seconds": 1800}}
