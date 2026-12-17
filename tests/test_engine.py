@@ -142,6 +142,12 @@ class EngineTest(unittest.TestCase):
         finally:
             qs.pid_alive = alive
 
+    def test_unknown_status_is_not_skipped(self):
+        """模型补的工单状态写错了（如 todo）当成待做，不悄悄跳过。"""
+        f = BOX / "unknown-status.yaml"
+        f.write_text('batch_id: "A"\ntasks:\n  - id: "A-01"\n    status: "done"\n  - id: "A-02"\n    status: "todo"\n', encoding="utf-8")
+        self.assertEqual([t["status"] for t in factory.load_backlog(f)[1]], ["done", "pending"])
+
     def test_spending_by_step(self):
         """按步骤汇总花费；门禁、没有费用的记录不算。"""
         root = BOX / "spending"

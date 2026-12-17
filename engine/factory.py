@@ -37,6 +37,7 @@ SAY = "[工厂] "                             # 队列模式把带这个前缀�
 ATTEMPTS = 5        # 不再减：677 张次实测，第 3～5 次仍各有一半修成，多是新错误；每次约 0.1 美元，停下来查原因、代答一次约 2 美元
 DEFAULT_TIMEOUT = 1200
 EXIT_PAUSED = 3
+STATUSES = ("pending", "running", "done", "blocked")
 
 
 def say(text: str) -> None:
@@ -69,8 +70,9 @@ def load_backlog(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     tasks = []
     for item in parsed.get("tasks") or []:
         if isinstance(item, dict) and item.get("id"):
+            status = str(item.get("status") or "").strip()
             tasks.append({**item, "id": str(item["id"]).strip(), "title": str(item.get("title") or "").strip(),
-                          "status": str(item.get("status") or "pending").strip(),
+                          "status": status if status in STATUSES else "pending",      # 模型写成 todo 之类的当待做，不悄悄跳过
                           **{k: str_list(item.get(k)) for k in ("depends_on", "allowed_paths", "out_of_scope", "acceptance")}})
     return {"batch_id": str(parsed.get("batch_id") or "NONE")}, tasks
 
