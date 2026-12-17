@@ -1309,7 +1309,7 @@ class Autopilot:
         log = self.needs_dir / f"{batch}.log"
         log.write_text(out[-8000:], encoding="utf-8")
         queue = self.ap / "QUEUE"
-        queue.write_text(f"{batch} 主分支的每日检查没过，修好它。没有计划文件，失败信息在 {self.rel(log)}\n" + queue.read_text(encoding="utf-8"), encoding="utf-8")
+        factory.atomic_write(queue, f"{batch} 主分支的每日检查没过，修好它。没有计划文件，失败信息在 {self.rel(log)}\n" + queue.read_text(encoding="utf-8"))
         self.log(f"每日检查没过，{batch} 排到队列最前面")
         return True
 

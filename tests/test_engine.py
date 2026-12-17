@@ -422,16 +422,16 @@ class EngineTest(unittest.TestCase):
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "弄坏下游")
         queue, book = wt / ".ai-factory/state/autopilot/QUEUE", wt.parent / "locks/aif-daily-repo.json"
-        queue.write_text(queue.read_text() + "Two 说明\n")
+        factory.atomic_write(queue, queue.read_text() + "Two 说明\n")
         self.finish(self.start(wt), wt)
         self.assertFalse((wt.parent / "daily").exists())       # 没到一天
         qs.write_json(book, {**qs.read_json(book), "at": 0})
-        queue.write_text(queue.read_text() + "Three 说明\n")
+        factory.atomic_write(queue, queue.read_text() + "Three 说明\n")
         self.finish(self.start(wt), wt)
         self.assertRegex(queue.read_text(), r"^DAILY-\d{8} ")
         self.assertEqual(((repo / "src/Low.txt").read_text(), qs.read_json(book)["passed"]), ("好", first))
         qs.write_json(book, {**qs.read_json(book), "at": 0})
-        queue.write_text(queue.read_text() + "Four 说明\n")
+        factory.atomic_write(queue, queue.read_text() + "Four 说明\n")
         self.finish(self.start(wt), wt)
         self.assertEqual((wt.parent / "daily").read_text().split(), [first, first])
         self.assertNotEqual(qs.read_json(book)["passed"], first)
@@ -474,7 +474,7 @@ class EngineTest(unittest.TestCase):
         def deliver(text: str, dep: str) -> None:
             engine.write_text(text)
             git(repo, "commit", "-qam", f"引擎 {dep}")
-            queue.write_text(queue.read_text().replace(f" [{dep}]", ""))     # 依赖去掉，下一批马上能做
+            factory.atomic_write(queue, queue.read_text().replace(f" [{dep}]", ""))     # 依赖去掉，下一批马上能做
 
         p = self.start(wt)
         wait_for(lambda: (qs.read_json(wt / ".ai-factory/state/autopilot/engine.json") or {}).get("state") == "depends", "等依赖")
@@ -492,7 +492,7 @@ class EngineTest(unittest.TestCase):
         queue, log = wt / ".ai-factory/state/autopilot/QUEUE", wt / ".ai-factory/state/autopilot/LOG.md"
         p = self.start(wt)
         wait_for(lambda: log.is_file() and "MoveA 规划开始" in log.read_text(), "第一批开工")
-        queue.write_text("MoveA 说明\n")
+        factory.atomic_write(queue, "MoveA 说明\n")
         self.finish(p, wt)
         self.assertEqual((self.calls("plan MoveA"), (repo / "src/MoveB.txt").exists()), (1, False))
         self.assertNotIn("MoveB 规划开始", log.read_text())
