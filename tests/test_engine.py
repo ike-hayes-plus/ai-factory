@@ -132,6 +132,16 @@ class EngineTest(unittest.TestCase):
         self.assertIn("白跑了 40 秒", hub.slow_gates(wt)[1])
         self.assertEqual(hub.line_alerts(wt, autopilot.collect_status(wt)), [])     # 慢不用人处理，不打扰
 
+    def test_queueing_is_not_stall(self):
+        """排队等构建的时间不算没进展。"""
+        st = {"engine": {"state": "running", "pid": os.getpid()}, "last": {"at": "x", "minutes": 50, "text": "评审"}, "live": {"wait_seconds": 1800}}
+        alive, qs.pid_alive = qs.pid_alive, lambda *_: True
+        try:
+            self.assertEqual(hub.line_alerts(BOX, st), [])
+            self.assertEqual([a["kind"] for a in hub.line_alerts(BOX, {**st, "live": None})], ["stall"])
+        finally:
+            qs.pid_alive = alive
+
     def test_spending_by_step(self):
         """按步骤汇总花费；门禁、没有费用的记录不算。"""
         root = BOX / "spending"

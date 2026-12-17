@@ -72,9 +72,10 @@ def line_alerts(wt: Path, st: dict) -> list[dict]:
         return [{"id": f"crash-{wt.name}-{eng.get('pid')}", "kind": "crash", "line": wt.name,
                  "text": "意外退出了，点启动会从断的地方接着跑"}]
     last = st["last"]
-    if state == "running" and last and last["minutes"] >= STALL_MINUTES:
+    idle = last["minutes"] - (st["live"] or {}).get("wait_seconds", 0) // 60 if last else 0     # 排队等构建不算没进展
+    if state == "running" and idle >= STALL_MINUTES:
         return [{"id": f"stall-{wt.name}-{last['at']}", "kind": "stall", "line": wt.name,
-                 "text": f"已经 {last['minutes']} 分钟没有进展，最后一条：{last['text'][:120]}"}]
+                 "text": f"已经 {idle} 分钟没有进展，最后一条：{last['text'][:120]}"}]
     return []
 
 
