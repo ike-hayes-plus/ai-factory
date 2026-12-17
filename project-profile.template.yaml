@@ -14,7 +14,7 @@ autopilot:
   model: "" # 规划和评审用的模型，空则用 claude 命令的默认模型
   claude_timeout_seconds: 2400 # 规划、评审每次调用的时限
   lock_dir: "~/.ai-factory/locks" # 合入锁目录；同一仓库的几个工作间、在主目录上直接提交的工具共用
-  rules_files: [] # 规划、评审除仓库 CLAUDE.md 外还要读的规则，例如 "工作区 /path/CLAUDE.md 的开发方式一节"
+  rules_files: [] # 规划、评审还要读的规则；仓库和上级目录的 CLAUDE.md 会自动加载，不用写
   plan_inputs: [] # 规划还要读的：计划文件、需求登记、文档索引
   needs_user: [] # 哪些情况要停下问用户（规划、评审共用口径）
   answer_paths: ["docs", "plan"] # 用户回答后，允许把决定写进哪些路径（契约和工单总是可以）

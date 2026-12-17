@@ -34,7 +34,7 @@ PAUSE_FILE = ".ai-factory/state/PAUSE"      # 有这个文件就做完当前工�
 RUNTIME = ".ai-factory/runtime"
 IGNORED = (".ai-factory/runtime/", ".ai-factory/state/")
 SAY = "[工厂] "                             # 队列模式把带这个前缀的行记进进度日志
-ATTEMPTS = 5
+ATTEMPTS = 5        # 不再减：677 张次实测，第 3～5 次仍各有一半修成，多是新错误；每次约 0.1 美元，停下来查原因、代答一次约 2 美元
 DEFAULT_TIMEOUT = 1200
 EXIT_PAUSED = 3
 

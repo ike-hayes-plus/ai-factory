@@ -132,6 +132,15 @@ class EngineTest(unittest.TestCase):
         self.assertIn("白跑了 40 秒", hub.slow_gates(wt)[1])
         self.assertEqual(hub.line_alerts(wt, autopilot.collect_status(wt)), [])     # 慢不用人处理，不打扰
 
+    def test_spending_by_step(self):
+        """按步骤汇总花费；门禁、没有费用的记录不算。"""
+        root = BOX / "spending"
+        rows = [("plan", 1, 2.0), ("ticket", 1, 5.0), ("ticket", 2, 0.5), ("diagnose", 1, 1.0), ("answer", 1, 0.75), ("merge", 1, 0.25)]
+        for step, attempt, cost in rows:
+            runner.record(root, time.time(), step=step, batch="A", attempt=attempt, cost=cost)
+        runner.record(root, time.time(), step="gate", batch="A", ok=True)
+        self.assertEqual(list(runner.spending(root).items()), [("写工单", 5.0), ("规划", 2.0), ("停下来问", 1.75), ("返工", 0.5), ("其他", 0.25)])
+
     def test_plan_fixed_when_gate_needs_full(self):
         """门禁要全量时停下的工单是 pending：诊断步骤换好做法的照样算数，接着做，不问用户。"""
         repo, wt = self.project("Whole")

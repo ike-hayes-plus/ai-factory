@@ -996,7 +996,7 @@ class Autopilot:
                 self.sh(["git", "commit", "-q", "-m", f"评审修正({batch}): 上次评审中断时留下的（自动驾驶）"])
             self.log(f"{batch} 上次评审到一半中断了，接着评审")
         self.rebase_main(batch)      # 评审和门禁都对着最新的主分支，不会卡在它已经修好的旧问题上
-        for attempt in (1, 2, 3):
+        for attempt in (1, 2, 3):       # 第 1 轮评审，后两轮只修门禁报的错；第 3 轮实测 6 次过了 4 次
             prompt = FIX_PROMPT.format(fail=fail_log) if session else REVIEW_PROMPT.format(
                 batch=batch, contract=contract or "（无）", union=" ".join(union), main=self.main_branch,
                 read_first=self.bullets(self.cfg_list("rules_files")),
@@ -1680,6 +1680,9 @@ def print_stats(wt: Path) -> int:
     for s in rows:
         print(f"| {s['batch']} | {s['tickets']} | {s['first_pass']} | {s['claude_minutes']:.0f} | {s['gate_minutes']:.0f} | "
               f"{s['wait_minutes']:.0f} | {s['output_tokens']} | {s['cost']:.2f} | {'、'.join(s['models'])} |")
+    spent = runner.spending(wt)
+    total = sum(spent.values())
+    print(f"\n合计 {total:.0f} 美元：" + "、".join(f"{k} {v / total:.0%}" for k, v in spent.items()) if total else "")
     return 0
 
 

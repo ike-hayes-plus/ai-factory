@@ -133,6 +133,16 @@ def stats(root: Path) -> list[dict]:
     return list(out.values())
 
 
+def spending(root: Path) -> dict[str, float]:
+    """钱花在哪一步，折合美元，多的在前。"""
+    names = {"plan": "规划", "review": "评审", "diagnose": "停下来问", "answer": "停下来问", "ahead": "停下来问"}
+    out: dict[str, float] = {}
+    for r in runs(root):
+        name = names.get(r["step"], "其他") if r["step"] != "ticket" else "写工单" if r["attempt"] == 1 else "返工"
+        out[name] = out.get(name, 0) + (r.get("cost") or 0)
+    return dict(sorted(((k, v) for k, v in out.items() if v), key=lambda x: -x[1]))
+
+
 # ---------- 常犯的错 ----------
 def broken_rules(out: str) -> dict[str, str]:
     """门禁输出里违反的规则：{规则: 一句例子}。"""
