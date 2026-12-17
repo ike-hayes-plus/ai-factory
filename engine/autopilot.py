@@ -674,8 +674,8 @@ class Autopilot:
     def wait_for_deps(self) -> bool:
         """没有别的可做时等依赖合入；没有在等依赖的批次返回 False。"""
         missing = self.missing_deps()
-        if not self.holding() and any(b in self.extra_deps and not self.status(b) and b not in missing for b, _ in self.queue()):
-            return True         # 规划时等的批次刚合入，马上能重新规划
+        if not self.holding() and any(not self.status(b) and b not in missing for b, _ in self.queue()):
+            return True         # 等的批次在过队列的这一会儿合入了，再过一遍
         if not missing:
             return False
         lost = {d for left in missing.values() for d in left} - self.known_batches()

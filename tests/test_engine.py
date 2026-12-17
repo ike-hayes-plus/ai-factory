@@ -486,6 +486,14 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((log.read_text().count("换上新引擎"), log.read_text().count("自动驾驶启动")), (1, 2))
         self.assertTrue((repo / "src/NewB.txt").exists())
 
+    def test_dep_merged_in_between(self):
+        """过完一遍队列才合入的依赖：回头再过一遍，不当成没事可做就收工。"""
+        _, wt = self.project("Ready")
+        self.assertTrue(autopilot.Autopilot(wt).wait_for_deps())
+        (wt / ".ai-factory/state/autopilot/status").mkdir(exist_ok=True)
+        (wt / ".ai-factory/state/autopilot/status/Ready").write_text("merged")
+        self.assertFalse(autopilot.Autopilot(wt).wait_for_deps())
+
     def test_batch_moved_away(self):
         """在跑的时候把后面的批次挪给别的线：这条线不再做它。"""
         repo, wt = self.project("MoveA", "MoveB")
