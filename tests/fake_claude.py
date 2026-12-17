@@ -124,7 +124,8 @@ if m := re.search(r"评审步骤，批次 ([\w-]+)", prompt):
     called(f"review {m[1]}")
     end("AUTOPILOT_REVIEW: PASS")
 if prompt.startswith("整批 full 门禁没过"):
-    called("fix full")
+    if "撞" in Path("src/list.txt").read_text():
+        called("fix full")
     put("src/list.txt", Path("src/list.txt").read_text().replace("撞", "好"))
     end("AUTOPILOT_REVIEW: PASS")
 
