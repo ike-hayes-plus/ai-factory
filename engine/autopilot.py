@@ -1232,8 +1232,8 @@ class Autopilot:
                 return progressed
             if self.holding() not in ("", batch):
                 continue        # 占着分支、没做完的那一批先做，排在它前面的等它合入
-            if st in ("merged", "needs-user", "on-hold"):
-                continue
+            if st in ("merged", "needs-user", "on-hold") or not st and batch not in dict(self.queue()):
+                continue        # 后一种是跑着的时候被挪给别的线了
             self.check_pause()
             if self.parked(batch):       # 状态文件被直接改过，或删掉 on-hold 重新排上的
                 stage = (self.parked_dir / batch / "stage").read_text(encoding="utf-8")

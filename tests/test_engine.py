@@ -486,6 +486,17 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((log.read_text().count("换上新引擎"), log.read_text().count("自动驾驶启动")), (1, 2))
         self.assertTrue((repo / "src/NewB.txt").exists())
 
+    def test_batch_moved_away(self):
+        """在跑的时候把后面的批次挪给别的线：这条线不再做它。"""
+        repo, wt = self.project("MoveA", "MoveB")
+        queue, log = wt / ".ai-factory/state/autopilot/QUEUE", wt / ".ai-factory/state/autopilot/LOG.md"
+        p = self.start(wt)
+        wait_for(lambda: log.is_file() and "MoveA 规划开始" in log.read_text(), "第一批开工")
+        queue.write_text("MoveA 说明\n")
+        self.finish(p, wt)
+        self.assertEqual((self.calls("plan MoveA"), (repo / "src/MoveB.txt").exists()), (1, False))
+        self.assertNotIn("MoveB 规划开始", log.read_text())
+
     def test_conflict_merged_by_model(self):
         """改到同一处的冲突让模型合，越界改动撤掉；两边要求矛盾的才找用户；变基到一半被杀，重启后重来。"""
         repo, wt = self.project("Both", "Clash")
