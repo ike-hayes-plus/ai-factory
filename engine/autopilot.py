@@ -20,6 +20,7 @@
 画像配了 gate_repair 的，停下是因为检查脚本时自己修，只限两种：落实用户已经选过的决定，或修正脚本误判；不许借机放宽。在临时副本里改，
 只许改名单里的文件，再由另一次对话审核，都过了才单独提交到脚本所在的仓库；有一关没过就照旧找用户。
 画像配了 daily_check 的，每天开新批次前在主分支上跑一次 daily 门禁（每批不跑的下游检查放这里），没过就在队列最前面加一批去修。
+主分支上换了新引擎的，做完手上这批自己换上，不用停线；新引擎起不来就用旧的接着跑。
 暂停：touch .ai-factory/state/PAUSE（或待办页点暂停），工厂做完当前工单、队列模式走完当前一步就停（不要直接杀进程）；再启动就接着往下跑。
 要用户定的事：批次置 needs-user，写成带选项的问题存进 questions/（格式见 engine/questions.py），详情在 needs/<批次>.md。
 卡住的批次不挡别的：规划阶段的直接跳过；工厂、评审、合入阶段的，有别的能做时搁到一边（提交存在 refs/aif/parked/<批次>，工单存在 parked/<批次>/，
@@ -170,6 +171,8 @@ class Autopilot:
         for d in (self.status_dir, self.needs_dir, self.reports_dir, self.archive_dir, self.parked_dir):
             d.mkdir(parents=True, exist_ok=True)
         self.backlog_path = self.wt / ".ai-factory/state/BACKLOG.yaml"
+        self.engine = self.engine_files()            # 启动时的引擎，开新批次前和主分支上的比
+        self.bad_engine: dict[str, bytes] = {}       # 试过起不来的，不再试
         rc, common = self.sh(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], log=False)
         if rc != 0:
             raise SystemExit(f"错误: {self.wt} 不是 Git 工作间")
@@ -1197,6 +1200,28 @@ class Autopilot:
         self.banner("自动驾驶跑完一轮", msg)
         return 0
 
+    def engine_files(self) -> dict[str, bytes]:
+        return {f.name: f.read_bytes() for f in sorted((self.wt / ".ai-factory/engine").glob("*.py"))}
+
+    def renew_engine(self, batch: str) -> None:
+        """换引擎不停线：开新批次前跟上主分支，引擎和启动时不一样了就原地重启自己（进程号不变）。新引擎先试跑一次，起不来就接着用旧的。"""
+        if self.dirty():
+            return
+        self.rebase_main(batch)
+        now = self.engine_files()
+        if now in (self.engine, self.bad_engine):
+            return
+        rc, out = self.sh([sys.executable, ".ai-factory/engine/autopilot.py", "--status", "."], log=False)
+        if rc != 0:
+            self.bad_engine = now
+            self.log(f"新引擎起不来，先用旧的接着跑：{out.strip()[-200:]}")
+            self.notify("自动驾驶：新引擎起不来", "在用旧的接着跑，修好后再同步一次")
+            return
+        self.check_pause()
+        self.log("换上新引擎，接着跑")
+        sys.stdout.flush()
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
     def one_round(self) -> bool:
         """把队列过一遍；有批次合入返回 True。占着分支的批次在等用户时不往下做。"""
         progressed = False
@@ -1221,6 +1246,8 @@ class Autopilot:
                 self.stage = "plan"
                 if self.missing_deps(batch):
                     continue
+                if not self.holding():
+                    self.renew_engine(batch)
                 if not self.holding() and (self.daily_check() or self.ask_ahead(batch)):
                     return True      # 队列最前面加了一批，或多了等用户的，从头排
                 if self.step_plan(batch, note) != "READY":

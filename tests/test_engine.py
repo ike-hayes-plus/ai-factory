@@ -426,6 +426,32 @@ class EngineTest(unittest.TestCase):
         self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
         self.assertEqual((self.calls("plan Skip"), self.calls("plan Next")), (2, 1))
 
+    def test_new_engine_without_stopping(self):
+        """主分支上换了引擎：在跑的线做完手上这批就自己换上，不用停线；新引擎起不来的不换，旧的接着跑。"""
+        repo, wt = self.project("NewA [DepA]", "NewB [DepB]")
+        other = wt.parent / "wt2"                                             # 依赖排在另一条没在跑的线上
+        git(repo, "worktree", "add", "-q", "-b", "work2", str(other))
+        (other / ".ai-factory/state/autopilot").mkdir(parents=True)
+        (other / ".ai-factory/state/autopilot/QUEUE").write_text("DepA 说明\nDepB 说明\n")
+        qs.register_line(other)
+        engine, queue = repo / ".ai-factory/engine/autopilot.py", wt / ".ai-factory/state/autopilot/QUEUE"
+        log, good = wt / ".ai-factory/state/autopilot/LOG.md", engine.read_text()
+
+        def deliver(text: str, dep: str) -> None:
+            engine.write_text(text)
+            git(repo, "commit", "-qam", f"引擎 {dep}")
+            queue.write_text(queue.read_text().replace(f" [{dep}]", ""))     # 依赖去掉，下一批马上能做
+
+        p = self.start(wt)
+        wait_for(lambda: (qs.read_json(wt / ".ai-factory/state/autopilot/engine.json") or {}).get("state") == "depends", "等依赖")
+        deliver("raise SystemExit('坏的引擎')\n", "DepA")
+        wait_for(lambda: "NewA → merged" in log.read_text(), "坏引擎不影响接着做")
+        self.assertEqual((log.read_text().count("新引擎起不来"), log.read_text().count("自动驾驶启动")), (1, 1))
+        deliver(good + "# 新的\n", "DepB")
+        self.finish(p, wt)                                                    # 同一个进程跑到底
+        self.assertEqual((log.read_text().count("换上新引擎"), log.read_text().count("自动驾驶启动")), (1, 2))
+        self.assertTrue((repo / "src/NewB.txt").exists())
+
     def test_conflict_merged_by_model(self):
         """改到同一处的冲突让模型合，越界改动撤掉；两边要求矛盾的才找用户；变基到一半被杀，重启后重来。"""
         repo, wt = self.project("Both", "Clash")
