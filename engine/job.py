@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""一个作业进程的外壳（规格 5.13、6.7）：从上次做到的地方接着做，跑对应的步骤，持续报动静。
+
+用法：python3 engine/job.py <项目目录> <作业编号>
+"""
+import os
+import sys
+import time
+from pathlib import Path
+
+import config
+import git
+import questions
+import store
+import watchdog
+from stages import deliver, design, develop, requirement, review
+
+
+ALIVE = 5 * 60      # 两次动静之间最多隔多久，秒。会话每两秒报一次；git 操作可能慢一些
+
+
+class Job:
+    def __init__(self, project: Path, key: str) -> None:
+        self.project, self.id = project, key
+        row = store.load(project, "jobs", key)
+        self.kind, self.target = row["kind"], row["target"]
+        self.wt: Path = project
+        self.cfg: dict = {}
+
+    def beat(self, doing: str, pid: int = 0, within: int = ALIVE) -> None:
+        """报动静：在做什么。within 秒内没有下一次动静就算失联；pid 是刚起的子进程，记下来，处置时一起结束。"""
+        def edit(j: dict) -> None:
+            j.update(doing=doing, beat=time.time(), deadline=time.time() + within)
+            if pid:
+                j["children"] = watchdog.living(j.get("children", [])) + [pid]
+        store.change(self.project, "jobs", self.id, edit)
+
+    paused = staticmethod(lambda: paused())
+
+    def waited(self) -> float:
+        """排队等通道一共等了多少秒：不算进时限。"""
+        row = store.load(self.project, "jobs", self.id) or {}
+        return row.get("waited", 0) + (time.time() - row["waiting_since"] if row.get("waiting_since") else 0)
+
+
+def paused() -> bool:
+    """用户按了暂停：不派新活，在跑的做完手上这一步停下。"""
+    return bool((store.read_json(store.HOME / "service.json") or {}).get("paused"))
+
+
+def new(project: Path, kind: str, target: str) -> str:
+    return store.create(project, "jobs", "J", {"kind": kind, "target": target, "state": "queued", "holds_slot": True, "waited": 0})
+
+
+def _on_batch(job: Job, stage) -> tuple[bool, str]:
+    """在批次的工作间里跑一段；卡住的进待决策池，这一批搁置。"""
+    project, key = job.project, job.target
+    job.wt = git.take(project, "batches", key, job.cfg["main"])
+    job.cfg = config.load(job.wt)
+    git.sh(job.wt, "rebase", "--abort")         # 上次变基到一半断的，退回去重来
+    try:
+        return True, stage() or ""
+    except questions.Stuck as stuck:
+        store.change(project, "batches", key, {"state": "held", "note": stuck.why, "question": questions.hold(project, stuck, batch=key)})
+        return False, stuck.why
+
+
+def _batch(job: Job) -> tuple[bool, str]:
+    def stage() -> str:
+        delivered, note = False, ""
+        while not delivered:        # 交付时代码又改过的，回头重新评审
+            did = develop.run(job)
+            if did == "paused" or did == "done" and job.paused():       # 暂停：做完手上这一步就停，回到就绪等恢复
+                store.change(job.project, "batches", job.target, {"state": "ready"})
+                return "暂停了"
+            if did == "dropped":
+                note = "被新需求取代，没有留下的工单"
+                break
+            review.run(job)
+            delivered, note = deliver.run(job)
+        git.give(job.project, "batches", job.target)
+        store.change(job.project, "batches", job.target, {"state": "delivered", "note": note, "delivered": store.now(), "strikes": 0})
+        if note and did != "dropped":        # 合入了但没推上去：不只是这一批的事
+            questions.hold(job.project, questions.Stuck(note, scope="global"))
+        return note
+
+    store.change(job.project, "batches", job.target, {"state": "running", "note": ""})
+    return _on_batch(job, stage)
+
+
+def _apply(job: Job) -> tuple[bool, str]:
+    return _on_batch(job, lambda: design.apply(job))
+
+
+def _on_requirement(job: Job, state: str, resume_as: str, stage) -> tuple[bool, str]:
+    """跑需求的一段；卡住的进待决策池，答了以后从 resume_as 这个状态重来。"""
+    project, key = job.project, job.target
+    store.change(project, "requirements", key, {"state": state, "note": ""})
+    try:
+        stage()
+        return True, ""
+    except questions.Stuck as stuck:
+        questions.hold(project, stuck, requirement=key)
+        store.change(project, "requirements", key, {"state": "held", "resume_as": resume_as, "note": stuck.why})
+        return False, stuck.why
+
+
+def _requirement(job: Job) -> tuple[bool, str]:
+    return _on_requirement(job, "analyzing", "new", lambda: requirement.run(job))
+
+
+def _in_worktree(job: Job, stage) -> None:
+    """在需求自己的工作间里跑。做完由 stage 交还；等用户回答时留着，接着原会话要在同一个目录。"""
+    job.wt = git.take(job.project, "requirements", job.target, job.cfg["main"])
+    git.sh(job.wt, "rebase", "--abort")
+    stage()
+
+
+def _design(job: Job) -> tuple[bool, str]:
+    def stage() -> None:
+        r = store.load(job.project, "requirements", job.target)
+        if not r.get("base"):
+            store.change(job.project, "requirements", job.target, {"base": git.sh(job.project, "rev-parse", job.cfg["main"])[1]})
+        if design.plan(job, requirement.document(r)):       # 否则是先问用户，答完再来
+            deliver.land(job)
+            design.release(job)
+            git.give(job.project, "requirements", job.target)
+    return _on_requirement(job, "designing", "confirmed", lambda: _in_worktree(job, stage))
+
+
+def _check(job: Job) -> tuple[bool, str]:
+    def stage() -> None:
+        git.sh(job.wt, "merge", "-q", "--ff-only", job.cfg["main"])        # 检查的是合入后的主分支
+        review.check(job)
+        git.give(job.project, "requirements", job.target)
+    return _on_requirement(job, "checking", "checking", lambda: _in_worktree(job, stage))
+
+
+KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply": _apply, "check": _check}
+
+
+def main() -> int:
+    project, key = Path(sys.argv[1]).resolve(), sys.argv[2]
+    job = Job(project, key)
+    store.change(project, "jobs", key, {"state": "running", "pid": os.getpid(), "started": time.time(), "children": []})
+    job.beat("开工")
+    job.cfg = config.load(project)
+    ok, why = KINDS[job.kind](job)
+    store.change(project, "jobs", key, {"state": "done" if ok else "failed", "note": why, "ended": time.time(), "children": []})
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

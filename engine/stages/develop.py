@@ -1,0 +1,113 @@
+"""做一批里的工单（规格 6.3、6.4）：一张一张来，写代码、自测、过门禁；没过接着原会话修，修不过交给架构。"""
+import re
+import time
+
+import gate
+import git
+import questions
+import records
+import session
+import store
+from stages import design
+
+FIXES = 3       # 自己最多修几次
+STOP = re.compile(r"^\W*FACTORY_STOP[:：]\s*(.+?)\W*$", re.M)
+TOOLS = session.READ_ONLY + session.EDIT
+
+
+def _prompt(batch: dict, t: dict, leftover: bool) -> str:
+    parts = [
+        f"执行工单 {t['id']}：{t['title']}",
+        f"契约：{batch['contract']}。先读和本工单有关的部分。" if batch.get("contract") else "",
+        "验收标准：\n" + "\n".join(f"- {a}" for a in t["acceptance"]),
+        "不做：\n" + "\n".join(f"- {a}" for a in t["out_of_scope"]) if t.get("out_of_scope") else "",
+        "用户对这一批做过的决定：\n" + "\n".join(f"- {d['question']} → {d['decision']}{'；' + d['note'] if d['note'] else ''}" for d in batch["decisions"])
+        if batch.get("decisions") else "",
+        f"只许改这些路径：{' '.join(t['allowed_paths'])}",
+        f"写完运行 `python3 {session.GATE}` 自测，它会跑你改到的模块的单元测试。没过就接着改，过了再结束。只能用这个命令跑测试。",
+        "工作间里有本工单上次没做完的改动，先看 `git diff`，接着做，不从头重写。" if leftover else "",
+        "在允许的路径和约束内确实做不了的（要改别处、契约自相矛盾、缺必需的东西），不反复尝试："
+        "写清卡在哪和建议的解法，最后单独一行写 `FACTORY_STOP: <一句话原因>`。能解决的错误不许用它。",
+    ]
+    return "\n\n".join(p for p in parts if p)
+
+
+def _signature(problem: str) -> str:
+    """一次失败的特征：出错的那几行，去掉数字（行号、耗时每次不一样）。"""
+    lines = [l for l in problem.splitlines() if re.search(r"error|fail|错|没过|不合规|超出", l, re.I)] or problem.splitlines()[-5:]
+    return re.sub(r"\d+", "#", "\n".join(lines[:8]))
+
+
+def _set(job, tid: str, **fields) -> None:
+    def edit(b: dict) -> None:
+        next(t for t in b["tickets"] if t["id"] == tid).update(fields)
+    store.change(job.project, "batches", job.target, edit)
+
+
+def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> None:
+    """让开发把一张工单做到过门禁并提交。problem 是要它解决的问题，resume 是接着哪次会话。
+    自己修不过的交给架构接手一次；还不行抛出 Stuck。"""
+    tid, batch = t["id"], store.load(job.project, "batches", job.target)
+    patch = store.state(job.project) / "patches" / f"{tid}.patch"
+    if not git.restore_patch(job.wt, patch):
+        problem += f"\n上次存下的半截改动打不回去，照着补丁重做：{patch}"
+    env = {"FACTORY_PROJECT": str(job.project), "FACTORY_BATCH": batch["id"], "FACTORY_TICKET": tid, "FACTORY_JOB": job.id}
+    last = ""
+    for attempt in range(1, FIXES + 2):
+        prompt = (f"工单 {tid} 还有下面的问题。一次改完，同类问题在本工单的改动里一并查，改完再自测。\n\n```\n{problem[-8000:]}\n```" if resume
+                  else _prompt(batch, t, bool(git.changed(job.wt))) + (f"\n\n要解决的问题：\n{problem[-8000:]}" if problem else ""))
+        rc, out, use = session.run(job.wt, prompt, skill=t["role"], models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, "ticket"),
+                                   env=env, resume=resume, log=store.state(job.project) / "logs" / f"{tid}-{job.id}-{attempt}.log",
+                                   beat=lambda doing, **more: job.beat(f"{tid} {doing}", **more), waited=job.waited)
+        if session.unusable(rc, use) and not resume:
+            git.save_patch(job.wt, patch)
+            raise questions.Stuck(f"Claude 命令行用不了：{out.strip()[-300:]}", scope="global")
+        files = set(git.changed(job.wt))
+        stop = STOP.findall(out)
+        if stop:
+            ok, problem = False, stop[-1]
+        elif not files:
+            ok, problem = False, "没有改动任何文件。"
+        else:
+            job.beat(f"{tid} 过门禁")
+            ok, problem = gate.check(job.project, job.wt, files, allowed=t["allowed_paths"], job=job.id)
+            ok = ok and rc == 0
+        records.add(job.project, step="ticket", batch=batch["id"], ticket=tid, attempt=attempt, ok=ok, **use)
+        if ok:
+            done, why = git.commit(job.wt, message, files)
+            if done:
+                _set(job, tid, session=use["session"], attempts=attempt)
+                return
+            problem, stop = f"提交失败：{why[-300:]}", [why]
+        same = _signature(problem) == last
+        if stop or same or attempt == FIXES + 1:
+            git.save_patch(job.wt, patch)
+            why = (f"开发说做不了：{problem}" if stop else f"同一个错连续出现，不再原样重试：\n{problem[-1500:]}" if same
+                   else f"修了 {FIXES} 次仍没过：\n{problem[-1500:]}")
+            design.rescue(job, f"工单 {tid}（{t['title']}）{why}", message, patch)
+            return
+        last, resume = _signature(problem), use.get("session", "") if rc == 0 else ""
+
+
+def run(job) -> str:
+    """把批次里没做完的工单做完，返回 done。每做完一张看一眼：
+    用户暂停了就返回 paused；改需求让这一批停下的（结构 7.7），没开始的工单不做了，一张都没留下返回 dropped。"""
+    while True:
+        batch = store.load(job.project, "batches", job.target)
+        if batch.get("stop"):
+            batch = store.change(job.project, "batches", job.target, lambda b: b.update(tickets=[t for t in b["tickets"] if t["status"] != "todo"]))
+            if not batch["tickets"]:
+                return "dropped"
+        done = {t["id"] for t in batch["tickets"] if t["status"] == "done"}
+        t = next((t for t in batch["tickets"] if t["status"] != "done" and set(t.get("depends_on", [])) <= done), None)
+        if t is None:
+            if len(done) < len(batch["tickets"]):
+                raise questions.Stuck(f"工单之间的依赖成了环，做不下去：{[t['id'] for t in batch['tickets'] if t['status'] != 'done']}")
+            return "done"
+        if job.paused():
+            return "paused"
+        message = f"{t['id']}: {t['title']}"
+        if not git.sh(job.wt, "log", "--format=%s", "--fixed-strings", f"--grep={message}", f"{job.cfg['main']}..HEAD")[1]:     # 上次提交了、没来得及记账就断了的不重做
+            _set(job, t["id"], status="doing", started=time.time())
+            work(job, t, message)
+        _set(job, t["id"], status="done")

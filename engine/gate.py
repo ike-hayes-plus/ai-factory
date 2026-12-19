@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""门禁和自测的同一个入口（规格 5.3、6.3、6.11）：先查改动合不合规，再按模块查构建索引，该跑的才跑。
+
+开发会话自测时在工作间里直接运行本文件；引擎在工单做完、整批做完、变基之后调用 check()。
+"""
+import os
+import re
+import sys
+from pathlib import Path
+
+import build
+import config
+import git
+import store
+
+SECRET = re.compile(rb"(AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY"
+                    rb"|(^|[^a-zA-Z0-9])sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{30,}|xox[baprs]-[a-zA-Z0-9-]{10,})")
+FROZEN = ("docs/requirements/", "docs/design/", "factory.toml")     # 已确认的需求、契约和项目配置，开发不许改
+
+
+def violations(wt: Path, files: set[str], allowed: list[str]) -> list[str]:
+    out = []
+    for f in sorted(files):
+        p = wt / f
+        if p.is_file() and SECRET.search(p.read_bytes()):
+            out.append(f"{f} 里有疑似密钥")
+        if f.startswith(FROZEN):
+            out.append(f"{f} 是已确认的文档或项目配置，不许改")
+        elif not git.within(f, allowed):
+            out.append(f"{f} 超出本工单允许修改的范围：{' '.join(allowed)}")
+    return out
+
+
+def allowed(batch: dict, ticket: str = "") -> list[str]:
+    """一张工单允许改的路径；不指定工单就是整批的。"""
+    return sorted({p for t in batch["tickets"] if not ticket or t["id"] == ticket for p in t["allowed_paths"]})
+
+
+def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, whole: bool = False, job: str = "") -> tuple[bool, str]:
+    """files 是要验的改动。allowed 给了就查白名单（工单）；whole 时连依赖它们的模块一起验（整批）。"""
+    cfg = config.load(wt)
+    bad = violations(wt, files, allowed) if allowed is not None else []
+    if bad:
+        return False, "改动不合规：\n" + "\n".join(f"- {b}" for b in bad)
+    names = {n for n in (config.owner(cfg, f) for f in files) if n}
+    lines = []
+    for name in config.ordered(cfg, config.downstream(cfg, names) if whole else names):
+        for kind in ("build", "test"):
+            if not cfg["modules"][name][kind]:
+                continue
+            ok, out, skipped = build.run(project, wt, cfg, name, kind, job)
+            lines.append(f"[{name} {kind}] " + ("内容没变，上次已通过，跳过" if skipped else "通过" if ok else "没过"))
+            if not ok:
+                return False, "\n".join(lines) + f"\n\n{out[-6000:]}"
+    return True, "\n".join(lines) or "没有改到需要构建或测试的模块"
+
+
+def main() -> int:
+    """开发会话的自测：验当前工单没提交的改动。"""
+    project, batch, ticket = (os.environ.get(k) for k in ("FACTORY_PROJECT", "FACTORY_BATCH", "FACTORY_TICKET"))
+    if not (project and batch):
+        print("只能在工厂派的活里运行")
+        return 2
+    wt = Path.cwd()
+    ok, text = check(Path(project), wt, set(git.changed(wt)), allowed=allowed(store.load(Path(project), "batches", batch), ticket or ""),
+                     job=os.environ.get("FACTORY_JOB", ""))
+    print(text)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

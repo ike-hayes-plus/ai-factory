@@ -1,0 +1,218 @@
+"""工作间领用和交还、提交、变基、冲突自动合、合入、推送（规格 6.10）。"""
+import subprocess
+import tempfile
+from pathlib import Path
+
+import store
+
+MARK = 31       # 冲突标记的长度：比文件里可能出现的 <<<<<<< 长，认不错
+
+
+def sh(cwd: Path, *args: str) -> tuple[int, str]:
+    p = subprocess.run(["git", "-c", "core.quotepath=false", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, errors="replace")
+    return p.returncode, p.stdout.strip()
+
+
+# ---------- 工作间里的改动 ----------
+def changed(wt: Path) -> dict[str, bool]:
+    """没提交的改动：路径 → 是不是新文件。"""
+    out = subprocess.run(["git", "status", "--porcelain", "-z", "-uall", "--no-renames"], cwd=wt, stdout=subprocess.PIPE, text=True).stdout
+    return {e[3:]: e[:2] == "??" for e in out.split("\0") if len(e) > 3}
+
+
+def within(path: str, allowed: list[str]) -> bool:
+    return any(path == a.rstrip("/") or path.startswith(a.rstrip("/") + "/") for a in allowed)
+
+
+def discard(wt: Path, paths: set[str]) -> None:
+    """撤掉这些文件的改动，新文件直接删。"""
+    for p in sorted(paths & set(changed(wt))):
+        if sh(wt, "cat-file", "-e", f"HEAD:{p}")[0] == 0:
+            sh(wt, "checkout", "-q", "HEAD", "--", p)
+        else:
+            sh(wt, "rm", "-q", "--cached", "--ignore-unmatch", "--", p)
+            (wt / p).unlink(missing_ok=True)
+
+
+def save_patch(wt: Path, patch: Path) -> None:
+    """把没提交的改动存成补丁、撤出工作间：半截的工单不留在原地，免得被当成别的工单的改动。"""
+    files = changed(wt)
+    if not files:
+        return
+    new = [p for p, untracked in files.items() if untracked]
+    if new:
+        sh(wt, "add", "-N", "--", *new)
+    diff = subprocess.run(["git", "diff", "--binary", "HEAD"], cwd=wt, stdout=subprocess.PIPE).stdout
+    if new:
+        sh(wt, "reset", "-q", "--", *new)
+    patch.parent.mkdir(parents=True, exist_ok=True)
+    patch.write_bytes(diff)
+    discard(wt, set(files))
+
+
+def restore_patch(wt: Path, patch: Path) -> bool:
+    """把存下的半截改动打回工作间；打不上返回 False，补丁留着给接手的人看。"""
+    if not patch.is_file():
+        return True
+    ok = sh(wt, "apply", "--binary", str(patch))[0] == 0 or sh(wt, "apply", "--3way", "--binary", str(patch))[0] == 0
+    if ok:
+        sh(wt, "reset", "-q")
+        patch.unlink()
+    return ok
+
+
+def commit(wt: Path, message: str, paths: set[str]) -> tuple[bool, str]:
+    for args in (("add", "--", *sorted(paths)), ("commit", "-q", "-m", message, "--", *sorted(paths))):
+        rc, out = sh(wt, *args)
+        if rc != 0:
+            return False, out
+    return True, ""
+
+
+# ---------- 工作间 ----------
+OWNERS = ("batches", "requirements")       # 谁会占工作间：做批次的，做设计的
+
+
+def take(project: Path, kind: str, key: str, main: str) -> Path:
+    """领一个工作间：它原来用的那个，或一个空着的，都没有就新建。分支是 factory/<编号>，从主分支拉。"""
+    folder = store.state(project) / "worktrees"
+    exclude = Path(sh(project, "rev-parse", "--path-format=absolute", "--git-common-dir")[1]) / "info/exclude"
+    if ".factory/" not in (exclude.read_text().split() if exclude.is_file() else []):      # 工厂的状态目录不进项目的版本库
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with open(exclude, "a") as f:
+            f.write(".factory/\n")
+    with store.locked(folder):
+        using = {x["worktree"]: x["id"] for k in OWNERS for x in store.every(project, k) if x.get("worktree")}
+        mine = next((w for w, owner in using.items() if owner == key), None)
+        free = [w.name for w in sorted(folder.glob("W*")) if w.is_dir() and w.name not in using]
+        wt = folder / (mine or (free[0] if free else f"W{len(list(folder.glob('W*'))) + 1}"))
+        branch = f"factory/{key}"
+        if not wt.is_dir():
+            rc, out = sh(project, "worktree", "add", "-q", "--detach", str(wt), main)
+            if rc != 0:
+                raise RuntimeError(f"建工作间失败：{out}")
+        if sh(wt, "rev-parse", "--abbrev-ref", "HEAD")[1] != branch:
+            exists = sh(project, "rev-parse", "-q", "--verify", f"refs/heads/{branch}")[0] == 0
+            rc, out = sh(wt, "checkout", "-q", branch) if exists else sh(wt, "checkout", "-q", "-b", branch, main)
+            if rc != 0:
+                raise RuntimeError(f"切到 {branch} 失败：{out}")
+        store.change(project, kind, key, {"worktree": wt.name})
+    return wt
+
+
+def give(project: Path, kind: str, key: str) -> None:
+    """交还工作间：留着目录和里面的构建产物给下一个用，只把分支放掉。"""
+    wt = store.state(project) / "worktrees" / ((store.load(project, kind, key) or {}).get("worktree") or "-")
+    if wt.is_dir():
+        sh(wt, "checkout", "-q", "--detach")
+        sh(project, "branch", "-q", "-D", f"factory/{key}")
+    store.change(project, kind, key, {"worktree": ""})
+
+
+# ---------- 变基和冲突 ----------
+def union_added(text: str) -> str | None:
+    """冲突段（diff3 格式）双方都是在原文上新增、没有一行相同的，两边都留，主分支的在前。
+    改到了原有内容、或新增的有相同的行（多半是同一件事各写了一份），返回 None，不自动合。"""
+    out: list[str] = []
+    part, main, base, mine = "", [], [], []
+    for line in text.splitlines(keepends=True):
+        mark = line[:MARK + 1].rstrip()
+        if not part and mark == "<" * MARK:
+            part, main, base, mine = "main", [], [], []
+        elif part == "main" and mark == "|" * MARK:
+            part = "base"
+        elif part == "base" and mark == "=" * MARK:
+            part = "mine"
+        elif part == "mine" and mark == ">" * MARK:
+            if "".join(base).strip() or {l.strip() for l in main} & {l.strip() for l in mine} - {""}:
+                return None
+            if main and not main[-1].endswith("\n"):
+                main[-1] += "\n"
+            out += main + mine
+            part = ""
+        else:
+            {"": out, "main": main, "base": base, "mine": mine}[part].append(line)
+    return None if part else "".join(out)
+
+
+def _keep_both(wt: Path, path: str) -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        for n in "123":     # 变基时 1 是共同的原文，2 是主分支的，3 是本批的
+            p = subprocess.run(["git", "show", f":{n}:{path}"], cwd=wt, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if p.returncode != 0:
+                return False        # 一边删了，或两边各自新建
+            (Path(tmp) / n).write_bytes(p.stdout)
+        merged = subprocess.run(["git", "merge-file", "-p", "--diff3", f"--marker-size={MARK}", "2", "1", "3"], cwd=tmp,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        text = union_added(merged.stdout.decode("utf-8")) if 0 <= merged.returncode <= 127 else None
+    except UnicodeDecodeError:
+        text = None
+    if text is None:
+        return False
+    (wt / path).write_text(text, encoding="utf-8")
+    return sh(wt, "add", "--", path)[0] == 0
+
+
+def rebase(wt: Path, main: str, resolve=None) -> str:
+    """变基到主分支。冲突先自动合；合不了的交给 resolve(文件列表)，它返回空串表示合好并已暂存。
+    成功返回空串；失败退回变基前，返回原因。"""
+    rc, out = sh(wt, "rebase", main)
+    while rc != 0:
+        files = [f for f in sh(wt, "diff", "--name-only", "--diff-filter=U")[1].splitlines() if f.strip()]
+        hard = [f for f in files if not _keep_both(wt, f)]
+        why = "" if files else f"变基失败：{out[-500:]}"
+        if hard:
+            why = resolve(hard) if resolve else f"和主分支改到了同一处：{'、'.join(hard)}"
+        if why:
+            sh(wt, "rebase", "--abort")
+            return why
+        rc, out = sh(wt, "-c", "core.editor=true", "rebase", "--continue")
+    return ""
+
+
+# ---------- 主分支和远程 ----------
+def _remote(project: Path) -> str:
+    return "origin" if "origin" in sh(project, "remote")[1].split() else ""
+
+
+def _advance(project: Path, main: str, to: str) -> str:
+    """把主分支快进到 to。主目录正好停在主分支上时连文件一起更新。"""
+    if sh(project, "merge-base", "--is-ancestor", main, to)[0] != 0:
+        return f"{main} 不能快进到 {to}"
+    if sh(project, "rev-parse", "--abbrev-ref", "HEAD")[1] == main:
+        rc, out = sh(project, "merge", "-q", "--ff-only", to)
+    else:
+        rc, out = sh(project, "update-ref", f"refs/heads/{main}", to)
+    return "" if rc == 0 else out
+
+
+def sync_main(project: Path, main: str) -> str:
+    """合入前先跟上远程的主分支。本地和远程各走各的了返回原因。"""
+    remote = _remote(project)
+    if not remote:
+        return ""
+    rc, out = sh(project, "fetch", "-q", remote, main)
+    if rc != 0:
+        return f"拉取远程失败：{out[-300:]}"
+    theirs = f"{remote}/{main}"
+    if sh(project, "merge-base", "--is-ancestor", theirs, main)[0] == 0:
+        return ""
+    why = _advance(project, main, theirs)
+    return why and f"本地 {main} 跟不上远程，要人来理：{why}"
+
+
+def merge(project: Path, main: str, branch: str) -> str:
+    return _advance(project, main, branch)
+
+
+def push(project: Path, main: str, source: str) -> tuple[str, str]:
+    """把 source 推成远程的主分支。返回 (ok / rejected / failed / none, 输出)。rejected 是远程比本地新；none 是没配远程。"""
+    remote = _remote(project)
+    if not remote:
+        return "none", ""
+    rc, out = sh(project, "push", "-q", remote, f"{source}:refs/heads/{main}")
+    if rc == 0:
+        return "ok", ""
+    return ("rejected" if "rejected" in out or "fetch first" in out or "non-fast-forward" in out else "failed"), out[-500:]

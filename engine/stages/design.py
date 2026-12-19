@@ -1,0 +1,234 @@
+"""架构职责的活（规格 5.11、6.2、6.4、6.7，结构 7.5）：设计、拆任务、分批并由程序校验；落实用户的决定；
+接手开发解决不了的问题和合不了的变基冲突。"""
+from pathlib import Path
+
+import gate
+import git
+import questions
+import records
+import session
+import store
+
+TOOLS = session.READ_ONLY + session.EDIT
+ROLES = ("backend", "frontend")
+CODING, WHOLE = 3 * 3600, 4 * 3600      # 一批的上限：预计写代码多久、整批多久，秒
+
+
+def _session(job, prompt: str, step: str, resume: str = "") -> tuple[int, str, dict]:
+    env = {"FACTORY_PROJECT": str(job.project), "FACTORY_BATCH": job.target, "FACTORY_JOB": job.id}
+    rc, out, use = session.run(job.wt, prompt, skill="architect", models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, step),
+                               env=env, resume=resume, log=store.state(job.project) / "logs" / f"{job.target}-{step}-{job.id}.log",
+                               beat=lambda doing, **more: job.beat(f"架构 {doing}", **more), waited=job.waited)
+    records.add(job.project, step=step, batch=job.target, ok=rc == 0, **use)
+    return rc, out, use
+
+
+def rescue(job, problem: str, message: str, patch: Path | None = None) -> None:
+    """架构接手一次：在本批允许的路径内改好就提交；改不好就抛出 Stuck，带上它起草的问题。
+    patch 是开发留下的半截改动，先打回来给它看，没解决再存回去。"""
+    batch = store.load(job.project, "batches", job.target)
+    paths = gate.allowed(batch)
+    if patch:
+        git.restore_patch(job.wt, patch)
+    rc, out, use = _session(job, "\n\n".join([
+        f"批次 {batch['id']} 里开发解决不了下面的问题，交给你接手一次。",
+        f"```\n{problem[-6000:]}\n```",
+        f"契约：{batch['contract']}" if batch.get("contract") else "",
+        f"只许改这些路径：{' '.join(paths)}",
+        f"改完运行 `python3 {session.GATE}` 自测。解决不了的按技能里的格式提一个要用户决定的问题。"]), "rescue")
+    draft = (session.reply_json(out) or {}).get("question")
+    if isinstance(draft, dict) and questions.flaws(draft) and use.get("session"):      # 问题不合格：退回补一次
+        _, out, _ = _session(job, f"你提的问题不合格：{'；'.join(questions.flaws(draft))}。补全后按同样的格式重新给出。", "rescue", use["session"])
+        draft = (session.reply_json(out) or {}).get("question")
+    files = set(git.changed(job.wt))
+    if files and not draft:
+        ok, text = gate.check(job.project, job.wt, files, allowed=paths, job=job.id)
+        if ok:
+            done, why = git.commit(job.wt, message, files)
+            if done:
+                return
+            text = f"提交失败：{why[-300:]}"
+        problem = f"{problem}\n\n架构接手后门禁仍没过：\n{text[-1500:]}"
+    git.save_patch(job.wt, patch or store.state(job.project) / "patches" / f"{batch['id']}-rescue.patch")
+    raise questions.Stuck(problem, draft if isinstance(draft, dict) else None)
+
+
+def resolve(job, files: list[str]) -> str:
+    """变基时自动合不了的冲突交给架构。合好返回空串，否则返回原因。"""
+    _session(job, "变基到主分支时这些文件有冲突，自动合不了：" + "、".join(files) + "\n\n"
+             "两边的意图都要保留：读冲突标记两边的内容和各自的提交，改成两边的功能都在的样子，去掉冲突标记。"
+             "两边在业务上互相矛盾、不能都保留的，不要硬合，说明矛盾在哪。", "resolve")
+    left = [f for f in files if any(line.startswith(("<<<<<<<", ">>>>>>>")) for line in (job.wt / f).read_text(errors="replace").splitlines())]
+    if left:
+        return f"和主分支的改动合不到一起：{'、'.join(left)}"
+    return git.sh(job.wt, "add", "--", *files)[1]
+
+
+# ---------- 设计、拆任务、分批 ----------
+def _ticket_flaws(t, where: str) -> list[str]:
+    if not isinstance(t, dict):
+        return [f"{where} 不是对象"]
+    strings = lambda v: isinstance(v, list) and all(isinstance(s, str) and s.strip() for s in v)
+    return [f"{where} {why}" for bad, why in (
+        (not t.get("title"), "缺 title"),
+        (t.get("role") not in ROLES, f"的 role 只能是 {' 或 '.join(ROLES)}"),
+        (not strings(t.get("acceptance")) or not t.get("acceptance"), "至少一条 acceptance"),
+        (not strings(t.get("allowed_paths")) or not t.get("allowed_paths"), "至少一个 allowed_paths"),
+        (strings(t.get("allowed_paths")) and any(p.startswith(gate.FROZEN) for p in t["allowed_paths"]), "的 allowed_paths 不能包含需求、设计文档和项目配置"),
+        (not strings(t.get("out_of_scope", [])), "的 out_of_scope 是字符串列表"),
+    ) if bad]
+
+
+def _plan_flaws(job, plan: dict) -> list[str]:
+    """程序校验设计的产出：字段齐全、依赖成立、批次大小、只动了设计文档。"""
+    if plan.get("questions"):       # 有要用户定的：这一次只提问题
+        return [f"第 {i} 个问题：{'；'.join(questions.flaws(q))}" for i, q in enumerate(plan["questions"]) if not isinstance(q, dict) or questions.flaws(q)] \
+            if isinstance(plan["questions"], list) else ["questions 是列表"]
+    out, known = [], {b["id"]: b for b in store.every(job.project, "batches")}
+    batches = plan.get("batches") if isinstance(plan.get("batches"), list) else []
+    if not batches and not plan.get("revise"):
+        out.append("batches 至少一个")
+    ticket, review = records.expected(job.project, "ticket"), records.expected(job.project, "review")
+    for i, b in enumerate(batches):
+        tickets = b.get("tickets") if isinstance(b, dict) and isinstance(b.get("tickets"), list) else []
+        if not tickets or not b.get("title"):
+            out.append(f"第 {i} 批要有 title 和至少一张工单")
+        if not all(d in known if isinstance(d, str) else isinstance(d, int) and 0 <= d < i for d in (b.get("depends") or [] if isinstance(b, dict) else [])):
+            out.append(f"第 {i} 批的 depends 只能是前面批次的序号或已有的批次号")
+        for n, t in enumerate(tickets):
+            out += _ticket_flaws(t, f"第 {i} 批第 {n} 张工单")
+            if isinstance(t, dict) and not all(isinstance(d, int) and 0 <= d < n for d in t.get("depends_on") or []):
+                out.append(f"第 {i} 批第 {n} 张工单的 depends_on 只能是本批前面工单的序号")
+        if len(tickets) * ticket > CODING or len(tickets) * ticket + review > WHOLE:
+            out.append(f"第 {i} 批有 {len(tickets)} 张工单，预计写代码 {len(tickets) * ticket // 60} 分钟，超过上限（写代码 3 小时、整批 4 小时）："
+                       "拆成有先后依赖的几批")
+    for rv in plan.get("revise") or []:
+        b = known.get(rv.get("batch")) if isinstance(rv, dict) else None
+        if not b or b["state"] not in ("waiting", "ready") or any(t["status"] != "todo" for t in b["tickets"]):
+            out.append(f"revise 只能改还没开工的批次：{rv.get('batch') if isinstance(rv, dict) else rv}")
+        else:
+            out += [f for n, t in enumerate(rv.get("tickets") or [None]) for f in _ticket_flaws(t, f"{b['id']} 改后的第 {n} 张工单")]
+    out += [f"stop 只能停进行中的批次：{s}" for s in plan.get("stop") or [] if s not in known or known[s]["state"] not in ("running", "held")]
+    doc = str(plan.get("design_doc") or "")
+    if not doc.startswith("docs/design/") or not (job.wt / doc).is_file():
+        out.append("design_doc 要是 docs/design/ 下已经写好的文件")
+    out += [f"只许改 docs/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("docs/design/")]
+    return out
+
+
+def plan(job, document: str) -> bool:
+    """做一个需求的设计。要用户定的技术决策先进池、返回 False，等答完接着原会话做；否则把校验合格的计划记下、设计文档提交，返回 True。"""
+    project, rid = job.project, job.target
+    r = store.load(project, "requirements", rid)
+    if r.get("plan"):       # 上次做完设计、还没建批次就断了
+        return True
+    doc = f"docs/requirements/{rid}.md"
+    if not (job.wt / doc).is_file():
+        store.write_text(job.wt / doc, document)
+        git.commit(job.wt, f"{rid}: 需求文档", {doc})
+    unfinished = [b for b in store.every(project, "batches") if b["state"] != "delivered"]
+    news = "\n\n".join(p for p in [
+        "用户的决定：\n" + "\n".join(f"- {d['question']} → {d['decision']}{'；' + d['note'] if d['note'] else ''}" for d in r["decisions"]) if r.get("decisions") else "",
+        "这个需求的批次都交付了，整体检查发现下面的问题，出修正批次：\n" + "\n".join(f"- {f.get('file', '')} {f['problem']}（违反：{f['violates']}）" for f in r["findings"])
+        if r.get("findings") else "",
+        "未完成的批次：\n" + "\n".join(f"- {b['id']} {b.get('title', '')}（{b['state']}）：" + "；".join(f"{t['title']}[{t['status']}]" for t in b["tickets"])
+                                    for b in unfinished) if unfinished else ""] if p)
+    fresh = "\n\n".join(p for p in [
+        f"给需求 {rid} 做设计、拆任务、分批。需求文档：{doc}",
+        "项目的模块：\n" + "\n".join(f"- {n}：{m['path']}（{m['role']}）" for n, m in job.cfg["modules"].items()), news] if p)
+    data = None
+    # 用户答完问题、整体检查交回来的，接着原来的设计会话做；接不上（会话没了）就从头来
+    for prompt, resume in ([(f"接着做 {rid} 的设计。\n\n{news}", r["design_session"])] if r.get("design_session") else []) + [(fresh, "")]:
+        if data is None:
+            data, sid, why = session.ask(
+                job.wt, prompt, resume=resume, check=lambda d: _plan_flaws(job, d), skill="architect", models=job.cfg["models"],
+                tools=session.READ_ONLY + ["Edit", "Write"], limit=records.limit(project, "design"),
+                env={"FACTORY_PROJECT": str(project), "FACTORY_REQUIREMENT": rid}, log=store.state(project) / "logs" / f"{rid}-design-{job.id}.log",
+                beat=lambda doing, **more: job.beat(f"设计 {doing}", **more), waited=job.waited,
+                record=lambda ok, use: records.add(project, step="design", requirement=rid, ok=ok, **use))
+    if data is None:
+        git.discard(job.wt, set(git.changed(job.wt)))
+        store.change(project, "requirements", rid, {"design_session": ""})
+        raise questions.Stuck(f"{rid} 的设计没通过校验：{why}")
+    if data.get("questions"):
+        for q in data["questions"]:
+            questions.ask(project, q, requirement=rid)
+        store.change(project, "requirements", rid, {"design_session": sid, "state": "held", "resume_as": "confirmed", "note": "等你回答设计里的问题"})
+        return False
+    if git.changed(job.wt):
+        git.commit(job.wt, f"{rid}: 设计", set(git.changed(job.wt)))
+    store.change(project, "requirements", rid, {"design_session": sid, "plan": data, "findings": []})
+    return True
+
+
+def release(job) -> None:
+    """设计文档合入以后，把计划变成批次池里的批次。"""
+    project, rid = job.project, job.target
+    r = store.load(project, "requirements", rid)
+    data, mine = r["plan"], [b for b in store.every(project, "batches") if b.get("requirement") == rid]
+    ids: list[str] = []
+    for b in data.get("batches") or []:
+        old = next((x["id"] for x in mine if x["title"] == b["title"]), None)      # 上次建到一半断了的，不重复建
+        ids.append(old or store.create(project, "batches", "B", {
+            "requirement": rid, "requirement_doc": f"docs/requirements/{rid}.md", "contract": data["design_doc"], "title": b["title"], "state": "waiting",
+            "depends": [ids[d] if isinstance(d, int) else d for d in b.get("depends") or []],
+            "final": not mine and len(data["batches"]) == 1, "tickets": []}))
+        if not old:
+            store.change(project, "batches", ids[-1], {"tickets": _tickets(ids[-1], b["tickets"], 0)})
+    for rv in data.get("revise") or []:
+        store.change(project, "batches", rv["batch"], {"tickets": _tickets(rv["batch"], rv["tickets"], 0), "contract": data["design_doc"]})
+    for bid in data.get("stop") or []:      # 做完手上这张工单就停，没开始的不做了
+        store.change(project, "batches", bid, {"stop": rid})
+    store.change(project, "requirements", rid, {"plan": None, "state": "running", "note": "",
+                                                "follows": sorted({*r.get("follows", []), *(rv["batch"] for rv in data.get("revise") or [])})})
+
+
+def _tickets(bid: str, drafts: list[dict], start: int) -> list[dict]:
+    return [{"id": f"{bid}-T{start + n + 1}", "title": t["title"], "role": t["role"], "status": "todo", "acceptance": t["acceptance"],
+             "out_of_scope": t.get("out_of_scope") or [], "allowed_paths": t["allowed_paths"],
+             "depends_on": [f"{bid}-T{start + d + 1}" for d in t.get("depends_on") or []]} for n, t in enumerate(drafts)]
+
+
+# ---------- 落实用户的决定 ----------
+def apply(job) -> None:
+    """用户答了一个要改东西的问题：没做的工单直接改，已做的补修正工单，契约要改的改设计文档。"""
+    project, bid = job.project, job.target
+    batch = store.load(project, "batches", bid)
+    q = store.load(project, "questions", batch["pending_change"])
+    current = {t["id"]: t for t in batch["tickets"]}
+
+    def flaws(d: dict) -> list[str]:
+        tickets = d.get("tickets") if isinstance(d.get("tickets"), list) else None
+        if tickets is None:
+            return ["tickets 是列表"]
+        out = [f for n, t in enumerate(tickets) for f in _ticket_flaws(t, f"第 {n} 张工单")]
+        out += [f"{t['id']} 不是没做的工单：已做完的不能改，要改就补一张新的" for t in tickets
+                if isinstance(t, dict) and t.get("id") and (t["id"] not in current or current[t["id"]]["status"] == "done")]
+        return out + [f"只许改 docs/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("docs/design/")]
+
+    data, _, why = session.ask(job.wt, "\n\n".join([
+        f"落实用户对批次 {bid} 的决定。", f"问题：{q['title']}\n{q['detail']}",
+        f"用户选了：{q['options'][q['choice']]['label']}（{q['options'][q['choice']]['effect']}）" + (f"\n补充说明：{q['note']}" if q.get("note") else ""),
+        f"契约：{batch.get('contract', '')}",
+        "批次现状：\n" + "\n".join(f"- {t['id']} {t['title']}：{'已做完' if t['status'] == 'done' else '没做'}" for t in batch["tickets"])]),
+        check=flaws, skill="architect", models=job.cfg["models"], tools=session.READ_ONLY + ["Edit", "Write"], limit=records.limit(project, "apply"),
+        env={"FACTORY_PROJECT": str(project), "FACTORY_BATCH": bid}, log=store.state(project) / "logs" / f"{bid}-apply-{job.id}.log",
+        beat=lambda doing, **more: job.beat(f"落实决定 {doing}", **more), waited=job.waited,
+        record=lambda ok, use: records.add(project, step="apply", batch=bid, ok=ok, **use))
+    if data is None:
+        git.discard(job.wt, set(git.changed(job.wt)))
+        raise questions.Stuck(f"{bid} 的决定没落实成：{why}")
+    if git.changed(job.wt):
+        git.commit(job.wt, f"{bid}: 落实决定 {q['id']}", set(git.changed(job.wt)))
+
+    def edit(b: dict) -> None:
+        new = [t for t in data["tickets"] if not t.get("id")]
+        for t in b["tickets"]:
+            change = next((x for x in data["tickets"] if x.get("id") == t["id"]), None)
+            if change:
+                t.update({k: change[k] for k in ("title", "role", "acceptance", "allowed_paths") if k in change}, out_of_scope=change.get("out_of_scope") or [])
+        b["tickets"] += _tickets(bid, new, len(b["tickets"]))
+        b.pop("pending_change")
+        b.get("review", {}).pop("passed", None)
+        b.update(state="ready", note="")
+    store.change(project, "batches", bid, edit)

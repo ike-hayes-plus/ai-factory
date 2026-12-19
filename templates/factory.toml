@@ -1,0 +1,24 @@
+# 工厂的项目配置。放在项目根目录，提交进版本库。
+
+main = "main"            # 主分支
+# run = "bash run.sh"    # 可选：把项目运行起来的命令，评审做最终核对时用
+
+# 每个模块：目录、依赖的模块、构建命令、单元测试命令。命令在模块目录里执行。
+# 工厂按模块内容的指纹决定跳过还是重跑，所以不用在命令里自己做增量判断。
+[modules.backend]
+path = "backend"
+role = "backend"         # backend 或 frontend：决定用哪个开发职责
+deps = []
+build = ""               # 没有单独的构建步骤就留空
+test = "mvn -q test"
+
+[modules.frontend]
+path = "frontend"
+role = "frontend"
+deps = []
+test = "npm test"
+
+# 可选：各职责用的模型。strong 给需求、架构、评审、挑漏，cheap 给开发。不写就是下面这两个。
+# [models]
+# strong = "opus"
+# cheap = "sonnet"

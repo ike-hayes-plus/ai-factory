@@ -1,0 +1,199 @@
+"""开一次 Claude 会话（规格 3、5.5、5.8）：放进技能和红线、选模型、挂护栏、管时限、报动静、记用量、连不上时原地等。"""
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import resources
+
+FACTORY = Path(__file__).resolve().parent.parent
+GATE = FACTORY / "engine/gate.py"
+STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong",
+            "backend": "cheap", "frontend": "cheap"}       # 各职责默认用强模型还是省的（规格第 3 节）
+EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责：只能通过工厂的入口跑测试
+READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)"]
+RETRY_SECONDS = int(os.environ.get("FACTORY_RETRY_SECONDS") or 60)
+# 连不上或额度用完时命令行报的错：等恢复就行。登录失效、参数不对不在内，等也没用
+UNREACHABLE = re.compile(r"^(?:API Error: (?:.*\b(?:Can't reach|Unable to connect|Connection error|Connection closed|timed out|overloaded"
+                         r"|ENOTFOUND|ECONN\w+|ETIMEDOUT|EAI_AGAIN)\b|(?:429|5\d\d)\b)|You've hit your .*limit|Claude (?:AI )?usage limit reached)", re.I)
+CONTINUE = "刚才连接断了，活没做完。先看一下已经改了什么，接着做完，要求和输出格式不变。"
+
+
+def _describe(tool: str, args: dict) -> str:
+    name = Path(str(args.get("file_path") or args.get("path") or "")).name
+    if tool in ("Edit", "Write"):
+        return f"改 {name}"
+    if tool == "Read":
+        return f"读 {name}"
+    if tool in ("Grep", "Glob"):
+        return f"搜索 {str(args.get('pattern') or '')[:60]}"
+    if tool == "Bash":
+        return "执行 " + " ".join(str(args.get("command") or "").split())[:80]
+    return tool
+
+
+class _Stream:
+    """读命令行的流式输出：最后在做什么、结论、用量。"""
+
+    def __init__(self) -> None:
+        self.doing, self.tools, self.final, self.rc, self.session, self.turns = "启动", 0, "", None, "", 0
+        self.texts: list[str] = []
+        self.other: list[str] = []      # 不是 JSON 的行：参数不对、没登录之类的报错
+        self.usage_by_message: dict[str, dict] = {}
+        self.models: dict = {}
+
+    def feed(self, line: str) -> None:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            self.other.append(line)
+            return
+        if not isinstance(d, dict):
+            return
+        self.session = str(d.get("session_id") or self.session)
+        if d.get("type") == "result":
+            self.rc = 1 if d.get("is_error") else 0
+            self.final, self.models, self.turns = str(d.get("result") or ""), d.get("modelUsage") or {}, int(d.get("num_turns") or 0)
+        elif d.get("type") == "assistant":
+            msg = d.get("message") or {}
+            self.usage_by_message[str(msg.get("id"))] = msg.get("usage") or {}
+            for part in msg.get("content") or []:
+                if part.get("type") == "tool_use":
+                    self.tools += 1
+                    self.doing = _describe(str(part.get("name")), part.get("input") or {})
+                elif part.get("type") == "text" and not d.get("parent_tool_use_id"):
+                    self.texts.append(part["text"])
+
+    def text(self) -> str:
+        return self.final or "\n".join(self.texts) or "\n".join(self.other)
+
+    def usage(self) -> dict:
+        if self.models:
+            pick = lambda k: sum(m.get(k) or 0 for m in self.models.values())
+            return {"input_tokens": pick("inputTokens") + pick("cacheReadInputTokens") + pick("cacheCreationInputTokens"),
+                    "output_tokens": pick("outputTokens"), "cost": round(pick("costUSD"), 4)}
+        pick = lambda k: sum(u.get(k) or 0 for u in self.usage_by_message.values())      # 超时被停掉的没有汇总，金额算不出
+        return {"input_tokens": pick("input_tokens") + pick("cache_read_input_tokens") + pick("cache_creation_input_tokens"),
+                "output_tokens": pick("output_tokens"), "cost": 0.0}
+
+
+def _system(skill: str) -> str:
+    return (FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + (FACTORY / f"skills/{skill}/SKILL.md").read_text(encoding="utf-8")
+
+
+def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit: int, env: dict, resume: str, beat, waited) -> tuple[int, str, dict]:
+    if not shutil.which("claude"):
+        return 127, "找不到 claude 命令，先安装并登录 Claude Code 命令行", {}
+    guard = {"hooks": {"PreToolUse": [{"matcher": "Bash|Read|Grep|Glob", "hooks": [{"type": "command", "command": f"python3 {FACTORY / 'hooks/guard.py'}"}]}]}}
+    cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
+           "--strict-mcp-config",      # 无人值守时不连外部连接器
+           "--disable-slash-commands",     # 用户装的技能一概不带：要用的那一个由工厂放进提示
+           "--append-system-prompt", _system(skill), "--settings", json.dumps(guard),
+           # 只带用得到的工具：别的工具光说明就占很多额度
+           "--allowedTools", ",".join(tools), "--tools", ",".join(dict.fromkeys(t.split("(")[0] for t in tools))]
+    cmd += ["--resume", resume] if resume else []
+    cmd += ["--model", model] if model else []
+    started = time.time()
+    p = subprocess.Popen(cmd, cwd=wt, env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, errors="replace", start_new_session=True)
+    lines: queue.Queue = queue.Queue()
+
+    def pump() -> None:
+        with p.stdout:
+            for line in p.stdout:
+                lines.put(line.rstrip("\n"))
+        lines.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+    s, timed_out, ended, base = _Stream(), False, False, waited()
+    beat(s.doing, pid=p.pid)
+    try:
+        while True:
+            beat(s.doing)
+            try:
+                line = lines.get(timeout=2)
+            except queue.Empty:
+                if time.time() - started - (waited() - base) > limit:      # 排队等构建的时间不算
+                    timed_out = True
+                    break
+                continue
+            if line is None:
+                ended = True
+                break
+            s.feed(line)
+    finally:
+        if not ended:       # 超时或引擎被中断：连它起的构建一起停掉
+            for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+                try:
+                    os.killpg(p.pid, sig)
+                    p.wait(grace)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    pass
+    rc, out = p.wait(), s.text()
+    if timed_out and s.rc is None:
+        rc, out = 124, f"{out}\n超过时限 {limit} 秒（不含排队）"
+    elif s.rc is not None:
+        rc = s.rc
+    return rc, out, {"model": model, "turns": s.turns, "tools": s.tools, "session": s.session,
+                     "seconds": round(time.time() - started - (waited() - base)), **s.usage()}
+
+
+def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], limit: int, log: Path, beat, waited=lambda: 0.0,
+        env: dict | None = None, resume: str = "") -> tuple[int, str, dict]:
+    """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做。超时是 124，没装命令行是 127。
+    连不上时一直等到恢复才返回。"""
+    model, offline = str(models.get(STRENGTH[skill]) or ""), False
+    while True:
+        rc, out, use = _once(wt, prompt, skill, model, tools, limit, env or {}, resume, beat, waited)
+        if rc in (0, 124, 127) or not UNREACHABLE.search(out.strip()):
+            break
+        offline = True
+        resources.limited()
+        beat("连不上 Claude 或被限流，等恢复后自动接着做", within=RETRY_SECONDS + 300)
+        if use["tools"] and use["session"]:     # 已经动过手的接着那次对话，不从头来
+            prompt, resume = CONTINUE, use["session"]
+        time.sleep(RETRY_SECONDS)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f"退出码 {rc}{'（中途断过网）' if offline else ''}\n\n{out}\n", encoding="utf-8")
+    return rc, out, use
+
+
+def reply_json(out: str) -> dict | None:
+    """会话最后给出的结论：输出里最后一个 JSON 对象。"""
+    decoder, found, at = json.JSONDecoder(), None, out.find("{")
+    while at != -1:
+        try:
+            value, length = decoder.raw_decode(out[at:])
+            found, at = (value if isinstance(value, dict) else found), out.find("{", at + length)
+        except ValueError:
+            at = out.find("{", at + 1)
+    return found
+
+
+def ask(wt: Path, prompt: str, *, check, record, resume: str = "", retries: int = 2, **how) -> tuple[dict | None, str, str]:
+    """要一个 JSON 结论。check(结论) 返回哪里不合格；不合格的退回原会话重给，最多 retries 次。
+    每次调用的用量交给 record(合不合格, 用量)。返回 (合格的结论或 None, 会话号, 不合格的原因)。"""
+    sid, why = resume, ""
+    for _ in range(retries + 1):
+        rc, out, use = run(wt, prompt, resume=sid, **how)
+        data = reply_json(out) if rc == 0 else None
+        bad = check(data) if isinstance(data, dict) else ["回复最后没有给出 JSON 结论"]
+        record(not bad, use)
+        if not bad:
+            return data, use["session"], ""
+        why = "；".join(bad) if rc == 0 else out.strip()[-300:]
+        if rc != 0 or not use.get("session"):
+            return None, "", why
+        sid, prompt = use["session"], f"结论不合格：{why}。改好后按同样的格式重新给出完整的结论。"
+    return None, sid, why
+
+
+def unusable(rc: int, use: dict) -> bool:
+    """命令行一上来就报错、什么都没做（没登录、参数不对）：重试没用，也不是这张工单的问题。"""
+    return rc not in (0, 124) and not use.get("tools")

@@ -1,0 +1,101 @@
+"""页面（规格第 4 节）：提需求、待确认需求池、待决策问题池、进度和交付。只在本机开放。"""
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote
+
+import job
+import questions
+import records
+import resources
+import scheduler
+import store
+from stages import requirement
+
+PORT = 8765
+
+
+def view(project: Path) -> dict:
+    """页面要的全部内容。"""
+    reqs, lines = store.every(project, "requirements"), resources.capacity()
+    return {
+        "project": str(project), "paused": job.paused(), "lines": lines, "stopped": scheduler.overview(project),
+        "auto": bool((store.read_json(store.state(project) / "settings.json") or {}).get("auto_recommend")),
+        "pending": [{k: r.get(k) for k in ("id", "title", "text", "clear", "unclear", "grants")} for r in reqs if r["state"] == "pending"],
+        "scenarios": {r["id"]: (store.state(project) / "scenarios" / f"{r['id']}.md").read_text(encoding="utf-8") for r in reqs if r["state"] == "pending"},
+        "questions": [{k: q.get(k) for k in ("id", "title", "detail", "options", "recommend", "basis", "reason", "cost", "reversible", "costs_money",
+                                             "batch", "requirement", "scope")} for q in questions.waiting(project)],
+        "progress": records.progress(project, lines), "stats": records.summary(project),
+        "working": [{"id": j["id"], "kind": j["kind"], "target": j["target"], "doing": j.get("doing", ""), "quiet": round(time.time() - j.get("beat", time.time())),
+                     "queueing": bool(j.get("waiting_since"))} for j in store.every(project, "jobs") if j["state"] == "running"],
+    }
+
+
+def act(project: Path, what: str, body: dict) -> None:
+    if what == "requirement":
+        if not str(body.get("text") or "").strip():
+            raise ValueError("需求不能是空的")
+        requirement.submit(project, body["text"])
+    elif what == "confirm":
+        requirement.confirm(project, body["id"], body["answers"])
+    elif what == "answer":
+        q = store.load(project, "questions", body["id"])
+        if not q or q["state"] != "open" or not 0 <= int(body["choice"]) < len(q["options"]):
+            raise ValueError("这个问题已经答过，或选项不对")
+        questions.answer(project, q["id"], int(body["choice"]), str(body.get("note") or ""))
+    elif what == "auto":
+        store.write_json(store.state(project) / "settings.json", {"auto_recommend": bool(body["on"])})
+    elif what == "pause":
+        store.write_json(store.HOME / "service.json", {"paused": bool(body["on"])})
+    else:
+        raise ValueError(f"没有这个操作：{what}")
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code: int, body: bytes, kind: str = "application/json") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", f"{kind}; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _project(self, name: str) -> Path:
+        known = scheduler.projects()
+        found = next((p for p in known if str(p) == name), known[0] if known and not name else None)
+        if found is None:
+            raise ValueError("先登记项目：factory add <项目目录>")
+        return found
+
+    def do_GET(self) -> None:
+        try:
+            if self.path == "/":
+                return self._send(200, Path(__file__).with_name("page.html").read_bytes(), "text/html")
+            if self.path.startswith("/api/state"):
+                name = self.path.partition("?project=")[2]
+                data = {"projects": [str(p) for p in scheduler.projects()], **view(self._project(unquote(name)))}
+                return self._send(200, json.dumps(data, ensure_ascii=False).encode())
+            self._send(404, b"{}")
+        except ValueError as e:
+            self._send(400, json.dumps({"error": str(e)}, ensure_ascii=False).encode())
+
+    def do_POST(self) -> None:
+        # 只接受页面自己发来的请求：别的网站不能借浏览器替用户点确认
+        if self.headers.get("Origin") not in (None, f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}") or self.headers.get("Content-Type") != "application/json":
+            return self._send(403, b"{}")
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            act(self._project(str(body.get("project") or "")), self.path.removeprefix("/api/"), body)
+            self._send(200, b"{}")
+        except (ValueError, KeyError, TypeError) as e:
+            self._send(400, json.dumps({"error": str(e)}, ensure_ascii=False).encode())
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+def serve() -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server

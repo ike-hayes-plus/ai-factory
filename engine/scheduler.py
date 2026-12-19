@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""调度的主循环（规格 5.1、5.2、5.4、5.6，结构 7.1）：放行需求、把批次标为就绪、有名额就派作业、判断是不是整体停下了。
+
+作为后台服务运行：python3 engine/scheduler.py
+"""
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import config
+import git
+import job
+import questions
+import resources
+import store
+import watchdog
+
+EVERY = 3       # 隔几秒过一遍
+BUILDS = ("batch",)     # 一开工就要构建的作业；构建通道在排队时先派别的
+
+
+def projects() -> list[Path]:
+    return [Path(p) for p in store.read_json(store.HOME / "projects.json") or []]
+
+
+def _wanted(project: Path) -> list[tuple[str, str]]:
+    """现在有哪些活该派，先来的在前。顺便把到了条件的状态往前推。"""
+    reqs, batches = store.every(project, "requirements"), store.every(project, "batches")
+    state = {r["id"]: r["state"] for r in reqs}
+    delivered = {b["id"] for b in batches if b["state"] == "delivered"}
+    out = []
+    for r in reqs:
+        mine = [b for b in batches if b.get("requirement") == r["id"] or b["id"] in r.get("follows", [])]    # 它出的批次，和它改过内容的批次
+        if r["state"] == "new":
+            out.append(("requirement", r["id"]))
+        elif r["state"] == "confirmed" and all(state.get(d) in ("running", "checking", "delivered") for d in r.get("depends", [])):
+            out.append(("design", r["id"]))         # 依赖的需求还没设计出批次的，等着
+        elif r["state"] == "running" and mine and all(b["state"] == "delivered" for b in mine):
+            if len(mine) == 1:                      # 只有一批的，这一批的评审就是最终核对
+                store.change(project, "requirements", r["id"], {"state": "delivered", "delivered": store.now()})
+            else:
+                store.change(project, "requirements", r["id"], {"state": "checking"})
+                out.append(("check", r["id"]))
+        elif r["state"] == "checking":
+            out.append(("check", r["id"]))
+    for b in batches:
+        if b["state"] == "waiting" and set(b.get("depends", [])) <= delivered:
+            b = store.change(project, "batches", b["id"], {"state": "ready"})
+        if b.get("pending_change"):
+            out.append(("apply", b["id"]))
+        elif b["state"] == "ready":
+            out.append(("batch", b["id"]))
+    return out
+
+
+def _push_again(project: Path) -> None:
+    """全局问题答完了：之前合入了没推上去的，补推。"""
+    for q in store.every(project, "questions"):
+        if q["scope"] == "global" and q["state"] == "answered" and not q["batch"] and not q["requirement"] and not q.get("handled"):
+            main = config.load(project)["main"]
+            state, out = git.push(project, main, main)
+            store.change(project, "questions", q["id"], {"handled": True})
+            if state in ("failed", "rejected"):
+                questions.hold(project, questions.Stuck(f"本地 {main} 推不到远程：{out}", scope="global"))
+
+
+def tick(project: Path, capacity: int) -> list[str]:
+    """过一遍一个项目。返回这次派了哪些作业。"""
+    watchdog.sweep(project)
+    questions.auto(project)
+    _push_again(project)
+    jobs = [j for j in store.every(project, "jobs") if j["state"] in ("queued", "running")]
+    if job.paused() or any(q["scope"] == "global" for q in questions.waiting(project)):
+        return []           # 暂停了，或环境、额度有问题：不派新活
+    busy = {(j["kind"], j["target"]) for j in jobs}
+    wanted = [w for w in _wanted(project) if w not in busy]
+    if any(j.get("waiting_since") for j in jobs):       # 构建在排队：先派不用马上构建的
+        wanted.sort(key=lambda w: w[0] in BUILDS)
+    started = []
+    # 等通道的作业不占名额；它一等到就接着做，不用再排，所以这里只管新派的
+    for kind, target in wanted[:max(0, capacity - sum(1 for j in jobs if j.get("holds_slot", True)))]:
+        key = job.new(project, kind, target)
+        log = store.state(project) / "logs" / f"{key}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "w") as out:
+            p = subprocess.Popen([sys.executable, str(Path(__file__).with_name("job.py")), str(project), key], stdout=out, stderr=out,
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+        store.change(project, "jobs", key, {"pid": p.pid})
+        started.append(key)
+    return started
+
+
+def overview(project: Path) -> dict:
+    """是不是整体停下了；停下了的话，答哪个问题能放开最多批次。"""
+    batches = [b for b in store.every(project, "batches") if b["state"] != "delivered"]
+    asked = questions.waiting(project)
+    world = [q for q in asked if q["scope"] == "global"]
+    if world:
+        return {"stopped": True, "why": f"环境或额度有问题，全部停下了：{world[0]['title']}", "answer_first": world[0]["id"]}
+    if not batches or any(b["state"] in ("ready", "running") for b in batches) or not any(b["state"] == "held" for b in batches):
+        return {"stopped": False, "why": "", "answer_first": ""}
+
+    def behind(bid: str) -> set[str]:
+        direct = {b["id"] for b in batches if bid in b.get("depends", [])}
+        return direct | {x for d in direct for x in behind(d)}
+
+    held = [b for b in batches if b["state"] == "held" and b.get("question")]
+    best = max(held, key=lambda b: len(behind(b["id"])), default=None)
+    return {"stopped": True, "why": f"剩下的 {len(batches)} 个批次都在等你的决定" + (f"，先答 {best['question']} 能放开 {len(behind(best['id'])) + 1} 个" if best else ""),
+            "answer_first": best["question"] if best else ""}
+
+
+def main() -> None:
+    import web      # 页面和调度在同一个后台服务里；web 要用本文件，所以在这里才引入
+    web.serve()
+    while True:
+        for project in projects():
+            if (project / "factory.toml").is_file():
+                tick(project, resources.capacity())
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:        # 收掉已经结束的作业进程
+                pass
+        except ChildProcessError:
+            pass
+        time.sleep(EVERY)
+
+
+if __name__ == "__main__":
+    main()
