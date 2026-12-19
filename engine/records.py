@@ -27,16 +27,24 @@ def limit(project: Path, step: str) -> int:
 
 
 def progress(project: Path, lines: int) -> dict:
-    """整体、每个需求、每个批次的完成度和预计剩余秒数：剩余工单数乘以历史中位数，除以线数。"""
+    """整体、每个需求、每个批次的完成度和预计剩余秒数（剩余工单数乘以历史中位数，除以线数）；
+    整体还给出工单和批次各种状态各有多少，每个批次带上它的工单。"""
     ticket = expected(project, "ticket")
     batches = []
     for b in store.every(project, "batches"):
-        done = sum(t["status"] == "done" for t in b["tickets"])
+        if b["state"] == "withdrawn":
+            continue
+        # 工单对用户只有四种样子：完成、正在做、没开始、跟着批次搁置
+        tickets = [{"id": t["id"], "title": t["title"],
+                    "status": "done" if t["status"] == "done" or b["state"] == "delivered" else "held" if b["state"] == "held"
+                    else "doing" if t["status"] == "doing" and b["state"] == "running" else "todo"} for t in b["tickets"]]
+        done = sum(t["status"] == "done" for t in tickets)
         batches.append({"id": b["id"], "title": b.get("title", ""), "requirement": b.get("requirement", ""), "state": b["state"], "note": b.get("note", ""),
-                        "done": len(b["tickets"]) if b["state"] == "delivered" else done, "total": len(b["tickets"]),
-                        "left": 0 if b["state"] == "delivered" else (len(b["tickets"]) - done) * ticket})
+                        "done": done, "total": len(tickets), "left": (len(tickets) - done) * ticket, "tickets": tickets})
     total = lambda rows: {"done": sum(r["done"] for r in rows), "total": sum(r["total"] for r in rows), "left": round(sum(r["left"] for r in rows) / max(1, lines))}
-    return {"overall": total(batches), "batches": [{**b, "left": round(b["left"])} for b in batches],
+    count = lambda values: {v: values.count(v) for v in dict.fromkeys(values)}
+    return {"overall": {**total(batches), "tickets": count([t["status"] for b in batches for t in b["tickets"]]), "batches": count([b["state"] for b in batches])},
+            "batches": [{**b, "left": round(b["left"])} for b in batches],
             "requirements": [{"id": r["id"], "title": r.get("title") or r["text"][:30], "state": r["state"], "note": r.get("note", ""),
                               **total([b for b in batches if b["requirement"] == r["id"]])} for r in store.every(project, "requirements")]}
 

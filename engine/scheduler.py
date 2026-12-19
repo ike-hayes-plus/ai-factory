@@ -6,6 +6,7 @@
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +19,7 @@ import store
 import watchdog
 
 EVERY = 3       # 隔几秒过一遍
+LOCK = threading.Lock()     # 调度和页面上的操作一个一个来：不会一边撤回一边把它派出去
 BUILDS = ("batch",)     # 一开工就要构建的作业；构建通道在排队时先派别的
 
 
@@ -27,7 +29,7 @@ def projects() -> list[Path]:
 
 def _wanted(project: Path) -> list[tuple[str, str]]:
     """现在有哪些活该派，先来的在前。顺便把到了条件的状态往前推。"""
-    reqs, batches = store.every(project, "requirements"), store.every(project, "batches")
+    reqs, batches = store.every(project, "requirements"), [b for b in store.every(project, "batches") if b["state"] != "withdrawn"]
     state = {r["id"]: r["state"] for r in reqs}
     delivered = {b["id"] for b in batches if b["state"] == "delivered"}
     out = []
@@ -94,7 +96,7 @@ def tick(project: Path, capacity: int) -> list[str]:
 
 def overview(project: Path) -> dict:
     """是不是整体停下了；停下了的话，答哪个问题能放开最多批次。"""
-    batches = [b for b in store.every(project, "batches") if b["state"] != "delivered"]
+    batches = [b for b in store.every(project, "batches") if b["state"] not in ("delivered", "withdrawn")]
     asked = questions.waiting(project)
     world = [q for q in asked if q["scope"] == "global"]
     if world:
@@ -118,7 +120,8 @@ def main() -> None:
     while True:
         for project in projects():
             if (project / "factory.toml").is_file():
-                tick(project, resources.capacity())
+                with LOCK:
+                    tick(project, resources.capacity())
         try:
             while os.waitpid(-1, os.WNOHANG)[0]:        # 收掉已经结束的作业进程
                 pass

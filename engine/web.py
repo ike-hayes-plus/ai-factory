@@ -28,6 +28,7 @@ def view(project: Path) -> dict:
         "questions": [{k: q.get(k) for k in ("id", "title", "detail", "options", "recommend", "basis", "reason", "cost", "reversible", "costs_money",
                                              "batch", "requirement", "scope")} for q in questions.waiting(project)],
         "progress": records.progress(project, lines), "stats": records.summary(project),
+        "withdrawable": [r["id"] for r in reqs if requirement.can_withdraw(project, r)],
         "working": [{"id": j["id"], "kind": j["kind"], "target": j["target"], "doing": j.get("doing", ""), "quiet": round(time.time() - j.get("beat", time.time())),
                      "queueing": bool(j.get("waiting_since"))} for j in store.every(project, "jobs") if j["state"] == "running"],
     }
@@ -40,6 +41,8 @@ def act(project: Path, what: str, body: dict) -> None:
         requirement.submit(project, body["text"])
     elif what == "confirm":
         requirement.confirm(project, body["id"], body["answers"])
+    elif what == "withdraw":
+        requirement.withdraw(project, body["id"])
     elif what == "answer":
         q = store.load(project, "questions", body["id"])
         if not q or q["state"] != "open" or not 0 <= int(body["choice"]) < len(q["options"]):
@@ -86,7 +89,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, b"{}")
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
-            act(self._project(str(body.get("project") or "")), self.path.removeprefix("/api/"), body)
+            with scheduler.LOCK:
+                act(self._project(str(body.get("project") or "")), self.path.removeprefix("/api/"), body)
             self._send(200, b"{}")
         except (ValueError, KeyError, TypeError) as e:
             self._send(400, json.dumps({"error": str(e)}, ensure_ascii=False).encode())

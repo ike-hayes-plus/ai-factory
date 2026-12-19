@@ -1,4 +1,4 @@
-"""需求（规格 5.1、5.7、6.6、6.9）：理解用户的原话，分两类，写验收场景，挑漏；用户确认后才放行。"""
+"""需求（规格 5.1、5.7、6.6、6.9）：理解用户的原话，分两类，写验收场景，挑漏；用户确认后才放行，没开工的可以撤回重新确认。"""
 from pathlib import Path
 
 import questions
@@ -72,6 +72,35 @@ def confirm(project: Path, rid: str, answers: list[str]) -> None:
         raise ValueError("有歧义的每一条都要回答")
     store.change(project, "requirements", rid, {"state": "confirmed", "confirmed": store.now(),
                                                 "unclear": [{**u, "answer": a.strip()} for u, a in zip(r["unclear"], answers)]})
+
+
+def _untouched(project: Path, r: dict) -> tuple[list[dict], str]:
+    """这个需求出的、还在的批次，和它不能撤回的原因（能撤回是空串）。"""
+    batches = [b for b in store.every(project, "batches") if b["state"] != "withdrawn"]
+    mine = [b for b in batches if b.get("requirement") == r["id"]]
+    if r["state"] not in ("confirmed", "running"):
+        return mine, "只有已确认、还没开工的需求能撤回"
+    if any(b["state"] not in ("waiting", "ready") or any(t["status"] != "todo" for t in b["tickets"]) for b in mine):
+        return mine, "已经有批次开工了。要改就重新提一条需求说明改什么"
+    ids = {b["id"] for b in mine}
+    if any(ids & set(b.get("depends", [])) for b in batches if b["id"] not in ids):
+        return mine, "别的需求的批次排在它后面，撤不了"
+    return mine, ""
+
+
+def can_withdraw(project: Path, r: dict) -> bool:
+    return not _untouched(project, r)[1]
+
+
+def withdraw(project: Path, rid: str) -> None:
+    """撤回一个还没开工的需求：回到待确认池，它的批次撤掉。改了回答再确认会重新设计。"""
+    r = store.load(project, "requirements", rid)
+    mine, why = _untouched(project, r)
+    if why:
+        raise ValueError(why)
+    for b in mine:
+        store.change(project, "batches", b["id"], {"state": "withdrawn", "note": "需求撤回了"})
+    store.change(project, "requirements", rid, {"state": "pending", "plan": None, "design_session": "", "note": ""})
 
 
 def document(r: dict) -> str:

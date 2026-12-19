@@ -84,7 +84,7 @@ def _plan_flaws(job, plan: dict) -> list[str]:
     if plan.get("questions"):       # 有要用户定的：这一次只提问题
         return [f"第 {i} 个问题：{'；'.join(questions.flaws(q))}" for i, q in enumerate(plan["questions"]) if not isinstance(q, dict) or questions.flaws(q)] \
             if isinstance(plan["questions"], list) else ["questions 是列表"]
-    out, known = [], {b["id"]: b for b in store.every(job.project, "batches")}
+    out, known = [], {b["id"]: b for b in store.every(job.project, "batches") if b["state"] != "withdrawn"}
     batches = plan.get("batches") if isinstance(plan.get("batches"), list) else []
     if not batches and not plan.get("revise"):
         out.append("batches 至少一个")
@@ -123,10 +123,10 @@ def plan(job, document: str) -> bool:
     if r.get("plan"):       # 上次做完设计、还没建批次就断了
         return True
     doc = f"docs/requirements/{rid}.md"
-    if not (job.wt / doc).is_file():
+    if not (job.wt / doc).is_file() or (job.wt / doc).read_text(encoding="utf-8") != document:      # 撤回后改了回答的，文档跟着改
         store.write_text(job.wt / doc, document)
         git.commit(job.wt, f"{rid}: 需求文档", {doc})
-    unfinished = [b for b in store.every(project, "batches") if b["state"] != "delivered"]
+    unfinished = [b for b in store.every(project, "batches") if b["state"] not in ("delivered", "withdrawn")]
     news = "\n\n".join(p for p in [
         "用户的决定：\n" + "\n".join(f"- {d['question']} → {d['decision']}{'；' + d['note'] if d['note'] else ''}" for d in r["decisions"]) if r.get("decisions") else "",
         "这个需求的批次都交付了，整体检查发现下面的问题，出修正批次：\n" + "\n".join(f"- {f.get('file', '')} {f['problem']}（违反：{f['violates']}）" for f in r["findings"])
@@ -165,7 +165,7 @@ def release(job) -> None:
     """设计文档合入以后，把计划变成批次池里的批次。"""
     project, rid = job.project, job.target
     r = store.load(project, "requirements", rid)
-    data, mine = r["plan"], [b for b in store.every(project, "batches") if b.get("requirement") == rid]
+    data, mine = r["plan"], [b for b in store.every(project, "batches") if b.get("requirement") == rid and b["state"] != "withdrawn"]
     ids: list[str] = []
     for b in data.get("batches") or []:
         old = next((x["id"] for x in mine if x["title"] == b["title"]), None)      # 上次建到一半断了的，不重复建

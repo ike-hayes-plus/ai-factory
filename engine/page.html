@@ -67,6 +67,7 @@
 
   <h2>进度和交付</h2>
   <div class="card" id="overall"></div>
+  <div class="card"><h3>工单<small class="soft">　没交付的批次里每张工单的状态</small></h3><div id="tickets"></div></div>
   <div class="card"><h3>正在做</h3><div id="working"></div></div>
   <div class="card"><h3>需求</h3><div id="requirements"></div></div>
   <div class="card"><h3>批次</h3><div id="batches"></div></div>
@@ -76,6 +77,7 @@
 const $ = id => document.getElementById(id);
 const STATES = { new: "等分析", analyzing: "分析中", pending: "待确认", confirmed: "等设计", designing: "设计中", running: "进行中", checking: "整体检查",
                  delivered: "已交付", held: "等你决定", waiting: "未就绪", ready: "就绪" };
+const TICKETS = { done: "完成", doing: "正在做", todo: "未开始", held: "搁置中" };
 const KINDS = { requirement: "需求", design: "设计", batch: "批次", apply: "落实决定", check: "整体检查" };
 let project = "", shown = {};
 
@@ -103,7 +105,8 @@ function table(heads, rows) {
   t.append(head);
   rows.forEach(cells => {
     const tr = el("tr");
-    cells.forEach((c, i) => tr.append(el("td", c, i > 1 ? "num" : "")));
+    cells.forEach((c, i) => { const td = el("td", c instanceof Node ? null : c, i > 1 ? "num" : ""); if (c instanceof Node) td.append(c); tr.append(td); });
+    if (cells.includes(TICKETS.doing)) tr.style.fontWeight = "600";
     t.append(tr);
   });
   return t;
@@ -133,7 +136,7 @@ function pendingCard(r, scenarios) {
     if (u.by === "critic") title.append(el("span", "挑漏补的", "tag"));
     const input = el("input");
     input.type = "text";
-    input.value = u.recommend;
+    input.value = u.answer || u.recommend;        // 撤回来重新确认的，先填上次的回答
     inputs.push(input);
     box.append(title, el("div", `推荐：${u.recommend}（${u.reason}）。照推荐就不用改，要别的直接改下面这一格。`, "soft"), input);
     card.append(box);
@@ -196,13 +199,26 @@ async function refresh() {
   const o = s.progress.overall, bar = el("div", null, "bar"), fill = el("i");
   fill.style.width = (o.total ? 100 * o.done / o.total : 0) + "%";
   bar.append(fill);
+  const counts = (names, got) => Object.keys(names).filter(k => got[k]).map(k => `${names[k]} ${got[k]}`).join("　") || "还没有";
   $("overall").replaceChildren(el("h3", `整体：${o.done} / ${o.total} 张工单`), bar,
+    el("div", `工单 ${o.total} 张：${counts(TICKETS, o.tickets)}`),
+    el("div", `批次 ${s.progress.batches.length} 个：${counts(STATES, o.batches)}`),
+    el("div", `需求 ${s.progress.requirements.length} 条：${counts(STATES, Object.fromEntries(Object.keys(STATES).map(k => [k, s.progress.requirements.filter(x => x.state === k).length])))}`),
     el("div", `预计剩余 ${duration(o.left)}　同时 ${s.lines} 条线`, "soft"));
+  $("tickets").replaceChildren(table(["批次", "工单", "状态"], s.progress.batches.filter(b => b.state !== "delivered")
+    .flatMap(b => b.tickets.map(t => [`${b.id} ${b.title}`, `${t.id} ${t.title}`, TICKETS[t.status]]))));
   $("working").replaceChildren(s.working.length
     ? table(["作业", "在做什么", "状态"], s.working.map(w => [`${KINDS[w.kind]} ${w.target}`, w.doing, w.queueing ? "在排队，已让出名额" : `${w.quiet} 秒前有动静`]))
     : el("p", "现在没有在跑的", "soft"));
-  $("requirements").replaceChildren(table(["需求", "状态", "完成", "预计剩余"],
-    s.progress.requirements.map(x => [`${x.id} ${x.title}`, STATES[x.state] + (x.note ? `：${x.note.slice(0, 80)}` : ""), `${x.done} / ${x.total}`, duration(x.left)])));
+  const withdraw = id => {
+    if (!s.withdrawable.includes(id)) return "";
+    const b = el("button", "撤回", "plain");
+    b.title = "还没开工：撤回到待确认需求池，改了回答再确认";
+    b.onclick = () => post("withdraw", { id });
+    return b;
+  };
+  $("requirements").replaceChildren(table(["需求", "状态", "完成", "预计剩余", ""],
+    s.progress.requirements.map(x => [`${x.id} ${x.title}`, STATES[x.state] + (x.note ? `：${x.note.slice(0, 80)}` : ""), `${x.done} / ${x.total}`, duration(x.left), withdraw(x.id)])));
   const stats = Object.fromEntries(s.stats.map(x => [x.batch, x]));
   $("batches").replaceChildren(table(["批次", "状态", "完成", "预计剩余", "已用", "排队占比", "一次通过", "额度"],
     s.progress.batches.map(b => {

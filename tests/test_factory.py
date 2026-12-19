@@ -281,6 +281,24 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(self.lines("calls"), ["architect new", "architect resume"])
         self.assertEqual((store.load(self.repo, "requirements", rid)["state"], store.load(self.repo, "batches", "B-001")["final"]), ("running", True))
 
+    def test_withdraw(self):
+        """还没开工的需求可以撤回到待确认池，它的批次撤掉；改了回答再确认，重新设计。已经开工的撤不了。"""
+        plan = {"design_doc": "docs/design/R-001.md", "batches": [{"title": "做", "tickets": [self.TICKET]}]}
+        rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[["put docs/design/R-001.md 契约", *self.say(plan)]] * 2)
+        self.run_kind("design", rid)
+        self.assertTrue(requirement.can_withdraw(self.repo, store.load(self.repo, "requirements", rid)))
+        requirement.withdraw(self.repo, rid)
+        self.assertEqual((self.state("requirements", rid), self.state("batches", "B-001")), ("pending", "withdrawn"))
+        self.assertEqual((scheduler.tick(self.repo, 1), records.progress(self.repo, 1)["batches"]), ([], []))     # 撤回的不派、不算进度
+        requirement.confirm(self.repo, rid, ["按名字"])
+        self.run_kind("design", rid)
+        self.assertEqual(self.lines("calls"), ["architect new", "architect new"])
+        self.assertEqual((self.state("batches", "B-002"), store.load(self.repo, "batches", "B-002")["final"]), ("waiting", True))
+        self.assertIn("按什么排 → 按名字", git(self.remote, "show", "main:docs/requirements/R-001.md"))
+        store.change(self.repo, "batches", "B-002", lambda b: b["tickets"][0].update(status="done"))
+        with self.assertRaises(ValueError):
+            requirement.withdraw(self.repo, rid)
+
     def test_apply_decision(self):
         """用户的回答要改东西的：没做的工单直接改，另补一张修正工单，然后这一批回到就绪。"""
         q = {"title": "t", "detail": "d", "options": [{"label": "改", "effect": "e", "change": True}], "recommend": 0, "basis": "模型自己的判断",
@@ -412,6 +430,8 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(self.lines("calls"), ["T1 new"])
         view = records.progress(self.repo, 1)
         self.assertEqual((view["overall"]["done"], view["overall"]["total"], view["overall"]["left"]), (1, 2, records.expected(self.repo, "ticket")))   # 剩 1 张，按历史用时估
+        self.assertEqual((view["overall"]["tickets"], view["overall"]["batches"]), ({"done": 1, "todo": 1}, {"ready": 1}))
+        self.assertEqual([(t["id"], t["status"]) for t in view["batches"][0]["tickets"]], [("T1", "done"), ("T2", "todo")])
         self.assertEqual(scheduler.tick(self.repo, 1), [])
         store.write_json(store.HOME / "service.json", {"paused": False})
         self.drive(lambda: self.state("batches", "B1") == "delivered", "恢复后做完")
