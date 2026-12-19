@@ -134,7 +134,7 @@ def plan(job, document: str) -> bool:
         "未完成的批次：\n" + "\n".join(f"- {b['id']} {b.get('title', '')}（{b['state']}）：" + "；".join(f"{t['title']}[{t['status']}]" for t in b["tickets"])
                                     for b in unfinished) if unfinished else ""] if p)
     fresh = "\n\n".join(p for p in [
-        f"给需求 {rid} 做设计、拆任务、分批。需求文档：{doc}",
+        f"给需求 {rid} 做设计、拆任务、分批。需求文档（{doc}）的内容：\n{document}",
         "项目的模块：\n" + "\n".join(f"- {n}：{m['path']}（{m['role']}）" for n, m in job.cfg["modules"].items()), news] if p)
     data = None
     # 用户答完问题、整体检查交回来的，接着原来的设计会话做；接不上（会话没了）就从头来

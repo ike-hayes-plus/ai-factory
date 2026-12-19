@@ -8,14 +8,18 @@ import store
 from stages import design, develop
 
 ROUNDS = 3      # 评审最多几轮；还有问题就交给架构，架构改过再评一次
+INLINE = 20000  # 改动不超过这么多字符的，直接放进提示
 
 
 def _prompt(job, batch: dict) -> str:
     scenarios = store.state(job.project) / "scenarios" / f"{batch.get('requirement')}.md"
     tickets = "\n".join(f"- {t['id']} {t['title']}（允许改：{' '.join(t['allowed_paths'])}）\n" + "\n".join(f"  - {a}" for a in t["acceptance"])
                         for t in batch["tickets"])
+    diff = git.sh(job.wt, "diff", f"{job.cfg['main']}...HEAD")[1]
     return "\n\n".join(p for p in [
-        f"评审批次 {batch['id']}。它的全部改动：`git diff {job.cfg['main']}...HEAD`。",
+        # 改动不大的直接给它，省得它自己再取一遍
+        f"评审批次 {batch['id']}。它的全部改动如下，不用再执行 git diff：\n```diff\n{diff}\n```" if len(diff) <= INLINE
+        else f"评审批次 {batch['id']}。它的全部改动：`git diff {job.cfg['main']}...HEAD`。",
         f"需求文档：{batch['requirement_doc']}" if batch.get("requirement_doc") else "",
         f"契约：{batch['contract']}" if batch.get("contract") else "",
         f"工单和验收标准：\n{tickets}",
@@ -102,8 +106,8 @@ def check(job) -> None:
     data, _, why = _verdict(job, "\n\n".join(p for p in [
         f"需求 {rid} 的批次都合入了，做整体检查。它的全部改动：`git diff {r['base']}..HEAD`（里面可能混有同期别的需求的改动，不用管）。",
         f"需求文档：docs/requirements/{rid}.md", f"设计和契约：{'、'.join(contracts)}",
-        f"验收场景，逐条核对：\n{scenarios}",
-        "另外查各批之间有没有重复的代码。",
+        "各批已经分别评审过，不重新逐行评审。只做两件事：按下面的验收场景逐条核对整个需求做对了没有；查各批之间有没有重复的代码。",
+        f"验收场景：\n{scenarios}",
         f"用 `{job.cfg['run']}` 把项目运行起来，照验收场景实际核对。" if job.cfg["run"] else ""] if p), "", "check", rid, bool(job.cfg["run"]))
     if data is None:
         raise questions.Stuck(f"{rid} 的整体检查没有给出能读的结论：{why}")

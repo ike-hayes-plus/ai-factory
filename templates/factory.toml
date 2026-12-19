@@ -5,6 +5,7 @@ main = "main"            # 主分支
 
 # 每个模块：目录、依赖的模块、构建命令、单元测试命令。命令在模块目录里执行。
 # 工厂按模块内容的指纹决定跳过还是重跑，所以不用在命令里自己做增量判断。
+# 格式和静态检查也写进 test（例如 "npm run lint && npm test"），不过就不能提交。
 [modules.backend]
 path = "backend"
 role = "backend"         # backend 或 frontend：决定用哪个开发职责
