@@ -51,15 +51,18 @@ def save_patch(wt: Path, patch: Path) -> None:
     discard(wt, set(files))
 
 
-def restore_patch(wt: Path, patch: Path) -> bool:
-    """把存下的半截改动打回工作间；打不上返回 False，补丁留着给接手的人看。"""
+def restore_patch(wt: Path, patch: Path) -> str:
+    """把存下的半截改动打回工作间，返回空串；打不上的让工作间保持原样，返回补丁的内容给接手的人看。"""
     if not patch.is_file():
-        return True
+        return ""
+    before = set(changed(wt))
     ok = sh(wt, "apply", "--binary", str(patch))[0] == 0 or sh(wt, "apply", "--3way", "--binary", str(patch))[0] == 0
+    sh(wt, "reset", "-q")
     if ok:
-        sh(wt, "reset", "-q")
         patch.unlink()
-    return ok
+        return ""
+    discard(wt, set(changed(wt)) - before)      # 打到一半的冲突不留下
+    return patch.read_text(encoding="utf-8", errors="replace")
 
 
 def commit(wt: Path, message: str, paths: set[str]) -> tuple[bool, str]:

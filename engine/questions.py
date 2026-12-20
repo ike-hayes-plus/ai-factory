@@ -55,9 +55,12 @@ def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user
     if q["batch"]:
         def edit(b: dict) -> None:
             b.setdefault("decisions", []).append(decision)
-            b["review"] = {k: v for k, v in (b.get("review") or {}).items() if k == "blocking"}      # 升级的次数重新算
+            b["review"] = {k: v for k, v in (b.get("review") or {}).items() if k in ("blocking", "head")}      # 升级的次数重新算
             b.pop("gate_rescued", None)
-            b.update({"pending_change": qid} if option.get("change") else {"state": "ready", "note": ""})
+            if option.get("change"):
+                b["pending_change"] = qid
+            elif not b.get("pending_change"):       # 上一个决定还没落实的，落实了才放开
+                b.update(state="ready", note="")
         store.change(project, "batches", q["batch"], edit)
     elif q["requirement"]:
         def edit(r: dict) -> None:
@@ -66,6 +69,12 @@ def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user
                 r.update(state=r.get("resume_as", "confirmed"), note="")
         store.change(project, "requirements", q["requirement"], edit)
     return q
+
+
+def decided(owner: dict) -> str:
+    """用户对这个批次或需求做过的决定和补充说明，写成给会话看的一段话；没有就是空串。"""
+    lines = [f"- {d['question']} → {d['decision']}{'；补充说明：' + d['note'] if d['note'] else ''}" for d in owner.get("decisions") or []]
+    return "用户做过的决定，照着做：\n" + "\n".join(lines) if lines else ""
 
 
 def waiting(project: Path) -> list[dict]:
@@ -80,7 +89,8 @@ def auto(project: Path) -> list[str]:
     owner = lambda q: q["batch"] or q["requirement"]
     for q in waiting(project):
         used = sum(1 for x in store.every(project, "questions") if x.get("by") == "auto" and owner(x) == owner(q))
-        if q["reversible"] and not q["costs_money"] and owner(q) and q["scope"] != "global" and used < AUTO_PER_BATCH:
+        # 依据是“没有依据”的（工厂自己兜底的“处理好了重试”）不自动：没有新信息的重试只是原样再错一遍
+        if q["reversible"] and not q["costs_money"] and owner(q) and q["scope"] != "global" and q["basis"] != "没有依据" and used < AUTO_PER_BATCH:
             answer(project, q["id"], q["recommend"], by="auto")
             done.append(q["id"])
     return done

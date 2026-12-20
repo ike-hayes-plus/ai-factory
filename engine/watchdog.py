@@ -1,6 +1,9 @@
 """时限检查、失联处置、清掉遗留进程（规格 5.5、6.7，结构 7.6）。"""
 import os
+import re
 import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -8,8 +11,10 @@ import questions
 import store
 
 STRIKES = 3     # 同一个批次或需求连续被处置几次就不再自动重来，问用户
-BACK = {"requirement": ("requirements", "new"), "design": ("requirements", "confirmed"), "check": ("requirements", "checking"),
-        "batch": ("batches", "ready"), "apply": ("batches", "held")}     # 作业被处置后，它做的东西回到哪个状态等着重新派
+# 作业被处置后，它做的东西如果还停在没开工或做到一半的状态，退回没开工等着重新派：作业类型 → (存哪, 做到一半的状态, 没开工的状态)
+BACK = {"requirement": ("requirements", "analyzing", "new"), "design": ("requirements", "designing", "confirmed"),
+        "check": ("requirements", "checking", "checking"), "batch": ("batches", "running", "ready"), "apply": ("batches", "held", "held")}
+START = 60      # 作业派出去这么多秒还没起来，算没了
 
 
 def alive(pid) -> bool:
@@ -24,6 +29,21 @@ def alive(pid) -> bool:
         return True
     except (OSError, TypeError, ValueError):
         return False
+
+
+def queueing(j: dict) -> bool:
+    """作业是不是真的在排队等通道：排队的那个进程还在。"""
+    return bool(j.get("waiting_since")) and alive(j.get("waiter"))
+
+
+def booted() -> float:
+    """这台机器什么时候开机的。"""
+    if sys.platform == "darwin":
+        out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], stdout=subprocess.PIPE, text=True).stdout
+        found = re.search(r"sec = (\d+)", out)
+    else:
+        found = re.search(r"^btime (\d+)", Path("/proc/stat").read_text(), re.M)
+    return float(found[1]) if found else 0.0
 
 
 def living(pids: list) -> list:
@@ -45,23 +65,35 @@ def stop(pids: list) -> None:
 
 def sweep(project: Path) -> list[str]:
     """过一遍在跑的作业：进程没了的、超过时限的，连它起的进程一起结束干净，把活交还，等重新派。返回处置了哪些。"""
-    handled = []
+    handled, boot = [], booted()
     for j in store.every(project, "jobs"):
-        if j["state"] != "running":
+        if j["state"] not in ("queued", "running"):
             continue
-        gone, late = not alive(j.get("pid")), not j.get("waiting_since") and time.time() > j.get("deadline", float("inf"))
+        old = j.get("created", boot) < boot       # 开机以前的作业：进程号现在可能是别人的，不能拿来判断，更不能去结束
+        if old:
+            gone, late = True, False
+        elif j["state"] == "queued":      # 派出去了还没起来：进程没了，或死机时根本没来得及起
+            gone, late = (not alive(j["pid"])) if j.get("pid") else time.time() - j.get("created", 0) > START, False
+        else:
+            gone, late = not alive(j.get("pid")), not queueing(j) and time.time() > j.get("deadline", float("inf"))
         if not (gone or late):
             continue
-        stop([j["pid"], *j.get("children", [])])
-        why = f"{j['kind']} 作业{'进程没了' if gone else '超过时限没有动静'}（当时在：{j.get('doing', '')}），已结束干净"
+        j = store.load(project, "jobs", j["id"])
+        if j["state"] not in ("queued", "running"):     # 刚好在这会儿正常做完了
+            continue
+        stop([p for p in [j.get("pid"), *j.get("children", [])] if p] if not old else [])
+        why = f"{j['kind']} 作业{'进程没了' if gone else '超过时限没有动静'}（当时在：{j.get('doing', '还没开工')}），已结束干净"
         store.change(project, "jobs", j["id"], {"state": "failed", "note": why, "ended": time.time(), "children": []})
-        kind, state = BACK[j["kind"]]
-        strikes = (store.load(project, kind, j["target"]) or {}).get("strikes", 0) + 1
+        handled.append(j["id"])
+        kind, midway, back = BACK[j["kind"]]
+        target = store.load(project, kind, j["target"]) or {}
+        if target.get("state") not in (midway, back):       # 它的活其实已经做完、或已经交给用户了，只是没来得及记账：不动
+            continue
+        strikes = target.get("strikes", 0) + 1
         if strikes >= STRIKES:      # 老是这样，不再自动重来
             stuck = questions.Stuck(f"{j['target']} 连续 {strikes} 次做到一半没了动静。最后一次：{why}")
             qid = questions.hold(project, stuck, **{"batch" if kind == "batches" else "requirement": j["target"]})
-            store.change(project, kind, j["target"], {"state": "held", "resume_as": state, "strikes": 0, "note": stuck.why, "question": qid})
+            store.change(project, kind, j["target"], {"state": "held", "resume_as": back, "strikes": 0, "note": stuck.why, "question": qid})
         else:
-            store.change(project, kind, j["target"], {"state": state, "strikes": strikes, "note": why})
-        handled.append(j["id"])
+            store.change(project, kind, j["target"], {"state": back, "strikes": strikes, "note": why})
     return handled

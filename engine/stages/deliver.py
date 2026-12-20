@@ -13,15 +13,17 @@ def _verified(job, doing: str) -> bool:
     """整批门禁：本批改到的模块和依赖它们的模块，指纹没变的都会跳过。
     没过的交给架构接手一次，它改过代码就返回 False：要重新评审。"""
     job.beat(doing)
+    git.discard(job.wt, set(git.changed(job.wt)))       # 工单都提交了，还有没提交的只能是上次接手到一半断了的：重来
     files = set(git.sh(job.wt, "diff", "--name-only", f"{job.cfg['main']}...HEAD")[1].splitlines())
     ok, text = gate.check(job.project, job.wt, files, whole=True, job=job.id)
     if ok:
         return True
     if store.load(job.project, "batches", job.target).get("gate_rescued"):
         raise questions.Stuck(f"{doing}没过，架构接手过一次仍没过：\n{text[-3000:]}")
-    store.change(job.project, "batches", job.target, {"gate_rescued": True})
-    design.rescue(job, f"{doing}没过：\n{text[-3000:]}", f"{job.target}: 修整批门禁")
+    # 先作废评审结论再改：改完没来得及记账就断了，也不会把没评审过的代码合进去
     store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
+    design.rescue(job, f"{doing}没过：\n{text[-3000:]}", f"{job.target}: 修整批门禁")
+    store.change(job.project, "batches", job.target, {"gate_rescued": True})
     return False
 
 

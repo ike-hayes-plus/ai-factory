@@ -1,24 +1,50 @@
 #!/usr/bin/env python3
-"""命令护栏（规格 6.11）：会话执行命令前拦下红线里的危险操作。退出码 2 表示不许执行。"""
+"""命令护栏（规格 6.6、6.11）：会话用工具前拦下红线里的危险操作，和一切伸进工厂状态目录的读取。退出码 2 表示不许执行。"""
 import json
+import os
 import re
 import shlex
 import sys
 
 raw = sys.stdin.read()
-if ".factory/scenarios" in raw:      # 验收场景只由工厂交给评审，谁都不许自己去读
-    print("不许读验收场景", file=sys.stderr)
-    sys.exit(2)
 try:
-    command = json.loads(raw)["tool_input"].get("command", "")
+    payload = json.loads(raw)
+    args, cwd = payload["tool_input"], payload.get("cwd") or os.getcwd()
+    command = args.get("command", "")
 except (ValueError, KeyError, TypeError, AttributeError):
-    command = raw
+    args, cwd, command = {}, os.getcwd(), raw
+
+# 工厂的状态目录里有验收场景、别的会话的日志：会话只许碰自己的工作间，状态目录的其余部分一概不许读。
+# 按解析后的真实路径判断，相对路径、.. 都绕不过去。
+home = os.path.realpath(cwd)
+root, inner, rest = home.partition("/.factory/worktrees/")
+state = os.path.join(root, ".factory")
+base = root + inner + rest.split("/")[0]        # 工作间的根：会话可能已经进了里面的子目录
+
+
+def reaches_state(path: str) -> bool:
+    real = os.path.realpath(os.path.join(home, os.path.expanduser(path)))
+    inside = lambda child, parent: child == parent or child.startswith(parent + os.sep)
+    if inner and inside(real, base):
+        return False                    # 自己的工作间
+    return inside(real, state) or (bool(inner) and inside(state, real))      # 状态目录里面；或在工作间里往上搜、会搜进去
+
+
+try:
+    words = shlex.split(command)
+except ValueError:
+    words = command.split()
+paths = [str(args.get(k)) for k in ("file_path", "path") if args.get(k)] + [w.partition("=")[2] or w for w in words if "/" in w or w.startswith(".")]
+if ".factory/scenarios" in raw or any(reaches_state(p) for p in paths):
+    print("不许读工厂的状态目录（验收场景、别的会话的日志都在里面）", file=sys.stderr)
+    sys.exit(2)
 
 START = r"(?:^|[;&|\n`])\s*"
+GIT = START + r"git(?:\s+-[Cc]\s+\S+|\s+--?\S+)*\s+"      # git 和子命令之间可以夹着 -C 目录 之类的选项
 BLOCKED = [
-    (START + r"git\s+push\b", "推送只由工厂在交付时做"),
-    (START + r"git\s+reset\s+--hard\b", "git reset --hard"),
-    (START + r"git\s+clean\b[^\n;&|]*?\s-[a-zA-Z]*f", "git clean -f"),
+    (GIT + r"push\b", "推送只由工厂在交付时做"),
+    (GIT + r"reset\s+--hard\b", "git reset --hard"),
+    (GIT + r"clean\b[^\n;&|]*?\s-[a-zA-Z]*f", "git clean -f"),
     (START + r"mkfs\.\w+", "格式化磁盘"),
     (START + r"dd\b[^\n;&|]*?\bof=/dev/", "dd 写设备"),
     (r"\bDROP\s+(?:DATABASE|SCHEMA|TABLE)\b", "删库删表"),

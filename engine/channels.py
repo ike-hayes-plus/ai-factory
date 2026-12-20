@@ -1,6 +1,7 @@
 """构建通道和合入通道：排队、占用、释放（规格 5.2）。全机共用。排队期间作业让出名额。"""
 import fcntl
 import hashlib
+import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,7 +31,7 @@ def _channel(paths: list[Path], project: Path, job: str):
         if held is None:
             if not since and job:       # 开始排队：让出名额
                 since = time.time()
-                store.change(project, "jobs", job, {"holds_slot": False, "waiting_since": since})
+                store.change(project, "jobs", job, {"holds_slot": False, "waiting_since": since, "waiter": os.getpid()})
             time.sleep(POLL)
     if since:
         store.change(project, "jobs", job, lambda j: j.update(

@@ -16,6 +16,8 @@ def _prompt(job, batch: dict) -> str:
     tickets = "\n".join(f"- {t['id']} {t['title']}（允许改：{' '.join(t['allowed_paths'])}）\n" + "\n".join(f"  - {a}" for a in t["acceptance"])
                         for t in batch["tickets"])
     diff = git.sh(job.wt, "diff", f"{job.cfg['main']}...HEAD")[1]
+    others = [r["id"] for r in store.every(job.project, "requirements") if batch["id"] in r.get("follows", [])]      # 改过这一批内容的别的需求
+    texts = [f.read_text(encoding="utf-8") for f in (store.state(job.project) / "scenarios" / f"{r}.md" for r in others) if f.is_file()]
     return "\n\n".join(p for p in [
         # 改动不大的直接给它，省得它自己再取一遍
         f"评审批次 {batch['id']}。它的全部改动如下，不用再执行 git diff：\n```diff\n{diff}\n```" if len(diff) <= INLINE
@@ -24,6 +26,9 @@ def _prompt(job, batch: dict) -> str:
         f"契约：{batch['contract']}" if batch.get("contract") else "",
         f"工单和验收标准：\n{tickets}",
         f"验收场景（开发看不到，按它核对做对了没有）：\n{scenarios.read_text(encoding='utf-8')}" if scenarios.is_file() else "",
+        f"这一批的内容后来被需求 {'、'.join(others)} 改过，也要符合它的验收场景；两边冲突的以它为准：\n" + "\n".join(texts) if texts else "",
+        f"这一批被需求 {batch['stop']} 叫停了，只留下做完的工单。验收场景里属于没做的那部分已经由 {batch['stop']} 接手，不算这一批的问题。" if batch.get("stop") else "",
+        questions.decided(batch),
         f"这是这个需求的最终核对。用 `{job.cfg['run']}` 把项目运行起来，照验收场景实际核对。" if batch.get("final") and job.cfg["run"] else "",
     ] if p)
 
@@ -58,6 +63,11 @@ def _review(job, batch: dict, rv: dict) -> dict:
     return {**rv, **data, "round": rv.get("round", 0) + 1, "session": sid, "head": head}
 
 
+def _committed(job, rv: dict, message: str) -> bool:
+    """这一轮评审之后，这次修改是不是已经提交过了（提交了、没来得及记账就断了）。"""
+    return bool(git.sh(job.wt, "log", "--format=%s", "--fixed-strings", f"--grep={message}", f"{rv.get('head') or 'HEAD'}..HEAD")[1])
+
+
 def _fix(job, batch: dict, blocking: list[dict]) -> None:
     """把问题按工单交回开发，接着各自原来的会话修。"""
     tickets = {t["id"]: t for t in batch["tickets"]}
@@ -67,8 +77,11 @@ def _fix(job, batch: dict, blocking: list[dict]) -> None:
             (t["id"] for t in batch["tickets"] if git.within(str(b.get("file", "")).split(":")[0], t["allowed_paths"])), batch["tickets"][-1]["id"])
         groups.setdefault(owner, []).append(b)
     for tid, items in groups.items():
+        message = f"{tid}: 改评审指出的问题"
+        if _committed(job, batch["review"], message):
+            continue
         problem = "评审指出的问题：\n" + "\n".join(f"- {b.get('file', '')} {b['problem']}（违反：{b['violates']}）" for b in items)
-        develop.work(job, tickets[tid], f"{tid}: 改评审指出的问题", problem, tickets[tid].get("session", ""))
+        develop.work(job, tickets[tid], message, problem, tickets[tid].get("session", ""))
 
 
 def run(job) -> None:
@@ -84,8 +97,10 @@ def run(job) -> None:
             elif rv.get("rescued"):
                 raise questions.Stuck(f"评审了 {rv['round']} 轮、架构也接手过，仍有问题：\n" + "\n".join(f"- {b['problem']}" for b in rv["blocking"]))
             else:
-                design.rescue(job, "评审了 %d 轮仍有这些问题：\n%s" % (rv["round"], "\n".join(
-                    f"- {b.get('file', '')} {b['problem']}（违反：{b['violates']}）" for b in rv["blocking"])), f"{batch['id']}: 改评审指出的问题")
+                message = f"{batch['id']}: 改评审指出的问题"
+                if not _committed(job, rv, message):
+                    design.rescue(job, "评审了 %d 轮仍有这些问题：\n%s" % (rv["round"], "\n".join(
+                        f"- {b.get('file', '')} {b['problem']}（违反：{b['violates']}）" for b in rv["blocking"])), message)
                 rv["rescued"] = True
             rv = store.change(job.project, "batches", job.target, {"review": {**rv, "blocking": []}})["review"]
         rv = _review(job, batch, rv)
@@ -102,18 +117,23 @@ def check(job) -> None:
     project, rid = job.project, job.target
     r = store.load(project, "requirements", rid)
     scenarios = (store.state(project) / "scenarios" / f"{rid}.md").read_text(encoding="utf-8")
-    contracts = sorted({b["contract"] for b in store.every(project, "batches") if b.get("requirement") == rid and b.get("contract")})
+    mine = [b for b in store.every(project, "batches") if b.get("requirement") == rid]
+    changed_by = sorted({b["stop"] for b in mine if b.get("stop")}
+                        | {x["id"] for x in store.every(project, "requirements") if x["id"] != rid and {b["id"] for b in mine} & set(x.get("follows", []))})
+    contracts = sorted({b["contract"] for b in mine if b.get("contract")})
     data, _, why = _verdict(job, "\n\n".join(p for p in [
         f"需求 {rid} 的批次都合入了，做整体检查。它的全部改动：`git diff {r['base']}..HEAD`（里面可能混有同期别的需求的改动，不用管）。",
         f"需求文档：docs/requirements/{rid}.md", f"设计和契约：{'、'.join(contracts)}",
         "各批已经分别评审过，不重新逐行评审。只做两件事：按下面的验收场景逐条核对整个需求做对了没有；查各批之间有没有重复的代码。",
         f"验收场景：\n{scenarios}",
+        f"这个需求有批次被后来的需求 {'、'.join(changed_by)} 叫停或改过，验收场景里被它取代的部分不算问题。" if changed_by else "", questions.decided(r),
         f"用 `{job.cfg['run']}` 把项目运行起来，照验收场景实际核对。" if job.cfg["run"] else ""] if p), "", "check", rid, bool(job.cfg["run"]))
     if data is None:
         raise questions.Stuck(f"{rid} 的整体检查没有给出能读的结论：{why}")
     if not data["blocking"]:
         store.change(project, "requirements", rid, {"state": "delivered", "delivered": store.now(), "note": ""})
-    elif r.get("checks", 0) + 1 >= CHECKS:
+    elif r.get("checks", 0) + 1 >= CHECKS:      # 问用户；用户说接着修，就带着这些问题回去出修正批次，次数重新算
+        store.change(project, "requirements", rid, {"findings": data["blocking"], "checks": 0})
         raise questions.Stuck(f"{rid} 整体检查了 {CHECKS} 次仍有问题：\n" + "\n".join(f"- {b['problem']}" for b in data["blocking"]))
     else:
         store.change(project, "requirements", rid, {"state": "confirmed", "findings": data["blocking"], "checks": r.get("checks", 0) + 1})

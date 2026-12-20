@@ -31,6 +31,8 @@ class Job:
         """报动静：在做什么。within 秒内没有下一次动静就算失联；pid 是刚起的子进程，记下来，处置时一起结束。"""
         def edit(j: dict) -> None:
             j.update(doing=doing, beat=time.time(), deadline=time.time() + within)
+            if j.get("waiting_since") and not watchdog.queueing(j):      # 会话里排队的自测被停掉了，没人在排了：收回名额，重新计时
+                j.update(holds_slot=True, waited=j.get("waited", 0) + time.time() - j["waiting_since"], waiting_since=0)
             if pid:
                 j["children"] = watchdog.living(j.get("children", [])) + [pid]
         store.change(self.project, "jobs", self.id, edit)
@@ -49,7 +51,7 @@ def paused() -> bool:
 
 
 def new(project: Path, kind: str, target: str) -> str:
-    return store.create(project, "jobs", "J", {"kind": kind, "target": target, "state": "queued", "holds_slot": True, "waited": 0})
+    return store.create(project, "jobs", "J", {"kind": kind, "target": target, "state": "queued", "holds_slot": True, "waited": 0, "created": time.time()})
 
 
 def _on_batch(job: Job, stage) -> tuple[bool, str]:
@@ -98,10 +100,12 @@ def _on_requirement(job: Job, state: str, resume_as: str, stage) -> tuple[bool, 
     store.change(project, "requirements", key, {"state": state, "note": ""})
     try:
         stage()
+        store.change(project, "requirements", key, {"strikes": 0})
         return True, ""
     except questions.Stuck as stuck:
         questions.hold(project, stuck, requirement=key)
-        store.change(project, "requirements", key, {"state": "held", "resume_as": resume_as, "note": stuck.why})
+        back = "confirmed" if (store.load(project, "requirements", key) or {}).get("findings") else resume_as      # 有待修的问题：回去出修正批次
+        store.change(project, "requirements", key, {"state": "held", "resume_as": back, "note": stuck.why})
         return False, stuck.why
 
 
@@ -123,8 +127,8 @@ def _design(job: Job) -> tuple[bool, str]:
             store.change(job.project, "requirements", job.target, {"base": git.sh(job.project, "rev-parse", job.cfg["main"])[1]})
         if design.plan(job, requirement.document(r)):       # 否则是先问用户，答完再来
             deliver.land(job)
-            design.release(job)
             git.give(job.project, "requirements", job.target)
+            design.release(job)
     return _on_requirement(job, "designing", "confirmed", lambda: _in_worktree(job, stage))
 
 

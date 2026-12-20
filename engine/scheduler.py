@@ -15,6 +15,7 @@ import git
 import job
 import questions
 import resources
+import session
 import store
 import watchdog
 
@@ -29,9 +30,10 @@ def projects() -> list[Path]:
 
 def _wanted(project: Path) -> list[tuple[str, str]]:
     """现在有哪些活该派，先来的在前。顺便把到了条件的状态往前推。"""
-    reqs, batches = store.every(project, "requirements"), [b for b in store.every(project, "batches") if b["state"] != "withdrawn"]
+    reqs, batches = store.every(project, "requirements"), [b for b in store.every(project, "batches") if b["state"] not in ("withdrawn", "building")]
     state = {r["id"]: r["state"] for r in reqs}
     delivered = {b["id"] for b in batches if b["state"] == "delivered"}
+    asked = {q["batch"] for q in questions.waiting(project)}
     out = []
     for r in reqs:
         mine = [b for b in batches if b.get("requirement") == r["id"] or b["id"] in r.get("follows", [])]    # 它出的批次，和它改过内容的批次
@@ -51,7 +53,8 @@ def _wanted(project: Path) -> list[tuple[str, str]]:
         if b["state"] == "waiting" and set(b.get("depends", [])) <= delivered:
             b = store.change(project, "batches", b["id"], {"state": "ready"})
         if b.get("pending_change"):
-            out.append(("apply", b["id"]))
+            if b["id"] not in asked:        # 落实没成、又问了用户的，等答完再试
+                out.append(("apply", b["id"]))
         elif b["state"] == "ready":
             out.append(("batch", b["id"]))
     return out
@@ -101,6 +104,8 @@ def overview(project: Path) -> dict:
     world = [q for q in asked if q["scope"] == "global"]
     if world:
         return {"stopped": True, "why": f"环境或额度有问题，全部停下了：{world[0]['title']}", "answer_first": world[0]["id"]}
+    if any(j["state"] == "running" and session.OFFLINE in j.get("doing", "") for j in store.every(project, "jobs")):
+        return {"stopped": True, "why": f"{session.OFFLINE}。恢复后自动接着做，不用你处理", "answer_first": ""}
     if not batches or any(b["state"] in ("ready", "running") for b in batches) or not any(b["state"] == "held" for b in batches):
         return {"stopped": False, "why": "", "answer_first": ""}
 

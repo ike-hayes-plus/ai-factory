@@ -21,8 +21,7 @@ def _prompt(batch: dict, t: dict, leftover: bool) -> str:
         f"契约：{batch['contract']}。先读和本工单有关的部分。" if batch.get("contract") else "",
         "验收标准：\n" + "\n".join(f"- {a}" for a in t["acceptance"]),
         "不做：\n" + "\n".join(f"- {a}" for a in t["out_of_scope"]) if t.get("out_of_scope") else "",
-        "用户对这一批做过的决定：\n" + "\n".join(f"- {d['question']} → {d['decision']}{'；' + d['note'] if d['note'] else ''}" for d in batch["decisions"])
-        if batch.get("decisions") else "",
+        questions.decided(batch),
         f"只许改这些路径：{' '.join(t['allowed_paths'])}",
         f"写完运行 `python3 {session.GATE}` 自测，它会跑你改到的模块的单元测试。没过就接着改，过了再结束。只能用这个命令跑测试。",
         "工作间里有本工单上次没做完的改动，先看 `git diff`，接着做，不从头重写。" if leftover else "",
@@ -49,12 +48,13 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
     自己修不过的交给架构接手一次；还不行抛出 Stuck。"""
     tid, batch = t["id"], store.load(job.project, "batches", job.target)
     patch = store.state(job.project) / "patches" / f"{tid}.patch"
-    if not git.restore_patch(job.wt, patch):
-        problem += f"\n上次存下的半截改动打不回去，照着补丁重做：{patch}"
+    if lost := git.restore_patch(job.wt, patch):
+        problem += f"\n上次存下的半截改动打不回去，照着它重做：\n{lost[-4000:]}"
     env = {"FACTORY_PROJECT": str(job.project), "FACTORY_BATCH": batch["id"], "FACTORY_TICKET": tid, "FACTORY_JOB": job.id}
     last = ""
     for attempt in range(1, FIXES + 2):
-        prompt = (f"工单 {tid} 还有下面的问题。一次改完，同类问题在本工单的改动里一并查，改完再自测。\n\n```\n{problem[-8000:]}\n```" if resume
+        prompt = (f"工单 {tid} 还有下面的问题。一次改完，同类问题在本工单的改动里一并查，改完再自测。\n\n```\n{problem[-8000:]}\n```"
+                  + (f"\n\n{questions.decided(batch)}" if attempt == 1 else "") if resume
                   else _prompt(batch, t, bool(git.changed(job.wt))) + (f"\n\n要解决的问题：\n{problem[-8000:]}" if problem else ""))
         rc, out, use = session.run(job.wt, prompt, skill=t["role"], models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, "ticket"),
                                    env=env, resume=resume, log=store.state(job.project) / "logs" / f"{tid}-{job.id}-{attempt}.log",
@@ -76,6 +76,7 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
         if ok:
             done, why = git.commit(job.wt, message, files)
             if done:
+                patch.unlink(missing_ok=True)
                 _set(job, tid, session=use["session"], attempts=attempt)
                 return
             problem, stop = f"提交失败：{why[-300:]}", [why]

@@ -32,7 +32,7 @@ def progress(project: Path, lines: int) -> dict:
     ticket = expected(project, "ticket")
     batches = []
     for b in store.every(project, "batches"):
-        if b["state"] == "withdrawn":
+        if b["state"] in ("withdrawn", "building"):
             continue
         # 工单对用户只有四种样子：完成、正在做、没开始、跟着批次搁置
         tickets = [{"id": t["id"], "title": t["title"],

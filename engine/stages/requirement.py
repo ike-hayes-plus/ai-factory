@@ -29,6 +29,7 @@ def _points(items) -> bool:
 def run(job) -> None:
     """分析一个需求，放进待确认池。"""
     r, modules = store.load(job.project, "requirements", job.target), job.cfg["modules"]
+    earlier = {x["id"] for x in store.every(job.project, "requirements") if x["id"] < r["id"]}
 
     def flaws(d: dict) -> list[str]:
         strings = lambda v: isinstance(v, list) and all(isinstance(s, str) and s.strip() for s in v)
@@ -40,14 +41,14 @@ def run(job) -> None:
             (not isinstance(d.get("grants"), list) or not all(isinstance(g, dict) and g.get("what") and g.get("why") for g in d["grants"]),
              "grants 每项要有 what 和 why，没有就给空列表"),
             (not d.get("modules") or not set(d["modules"]) <= set(modules), f"modules 只能从这些里选，至少一个：{'、'.join(modules)}"),
-            (not strings(d.get("depends", [])), "depends 是需求编号的列表"),
+            (not strings(d.get("depends", [])) or not set(d.get("depends", [])) <= earlier, f"depends 只能从比它早提的需求里选：{'、'.join(sorted(earlier)) or '现在没有'}"),
         ) if bad]
 
-    others = [f"- {x['id']} {x.get('title', '')}" for x in store.every(job.project, "requirements") if x["id"] != r["id"] and x["state"] != "delivered"]
+    others = [f"- {x['id']} {x.get('title', '')}" for x in store.every(job.project, "requirements") if x["id"] < r["id"] and x["state"] != "delivered"]
     found = _ask(job, "requirement", "\n\n".join(p for p in [
         f"用户提的需求（{r['id']}）：\n{r['text']}",
         "项目的模块：\n" + "\n".join(f"- {n}：{m['path']}" for n, m in modules.items()),
-        "还没交付的其他需求：\n" + "\n".join(others) if others else ""] if p), flaws)
+        "比它早提、还没交付的需求：\n" + "\n".join(others) if others else "", questions.decided(r)] if p), flaws)
     unclear = [{**u, "by": "requirement"} for u in found["unclear"]]
     if unclear or len(found["modules"]) > 1:      # 没有歧义、只涉及一个模块的小需求不挑漏
         missed = _ask(job, "critic", "\n\n".join([
@@ -80,6 +81,8 @@ def _untouched(project: Path, r: dict) -> tuple[list[dict], str]:
     mine = [b for b in batches if b.get("requirement") == r["id"]]
     if r["state"] not in ("confirmed", "running"):
         return mine, "只有已确认、还没开工的需求能撤回"
+    if any(j["state"] in ("queued", "running") and j["target"] in {r["id"], *(b["id"] for b in mine)} for j in store.every(project, "jobs")):
+        return mine, "工厂正在给它派活，过一会儿再试"
     if any(b["state"] not in ("waiting", "ready") or any(t["status"] != "todo" for t in b["tickets"]) for b in mine):
         return mine, "已经有批次开工了。要改就重新提一条需求说明改什么"
     ids = {b["id"] for b in mine}
