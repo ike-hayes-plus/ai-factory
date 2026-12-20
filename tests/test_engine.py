@@ -147,34 +147,55 @@ class EngineTest(unittest.TestCase):
         self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
 
     def test_watchdog(self):
-        """排队、没动静、比平时慢各有各的界限；正常的不打扰。"""
+        """排队、没进展各有各的界限；单张工单的门禁另看比平时慢不慢，整批的只看进展。正常的不打扰。"""
         _, wt = self.project()
-        logs = wt / ".ai-factory/runtime/logs"
-        logs.mkdir(parents=True)
-        (logs / "verify-full-maven.log").touch()
-        quiet = lambda minutes: os.utime(logs / "verify-full-maven.log", (time.time() - minutes * 60,) * 2)
-        live = {"started": 1.0, "doing": "跑 full 门禁", "seconds": 1800, "wait_seconds": 0, "queueing": False, "quiet_seconds": 0}
+        log = wt / ".ai-factory/runtime/logs/verify-full-maven.log"
+        log.parent.mkdir(parents=True)
+        live = {"started": 1.0, "item": "", "doing": "跑 full 门禁", "seconds": 1800, "wait_seconds": 0, "queueing": False, "quiet_seconds": 0}
         st = {"engine": {"state": "running", "pid": os.getpid()}, "last": {"at": "x", "minutes": 50, "text": "评审"}}
-        kinds = lambda **more: [a["kind"] for a in hub.line_alerts(wt, {**st, "live": {**live, **more}}, {"full": 34})]
+        kinds = lambda **more: [a["kind"] for a in hub.line_alerts(wt, {**st, "live": {**live, **more}}, {"quick": 34})]
+        def write(text):
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(text)
+        def later(minutes):
+            f = wt / hub.PROGRESS_FILE
+            d = qs.read_json(f)
+            qs.write_json(f, {**d, "at": d["at"] - minutes * 60})
         alive, qs.pid_alive = qs.pid_alive, lambda *_: True
         try:
+            write("[INFO] --- surefire:3:test (default-test) @ a ---\n")
+            self.assertEqual(kinds(seconds=9000), [])               # 整批跑得久不算
+            later(16)
+            write("12:00 INFO 应用日志还在刷\n[INFO] Tests run: 3, Time")
+            self.assertEqual(kinds(), ["stall"])                    # 只有应用日志，测试类没跑完
+            self.assertEqual(kinds(seconds=300), [])
+            write(" elapsed: 9 s -- in a.B\n")
             self.assertEqual(kinds(), [])
-            self.assertEqual(kinds(seconds=2100), ["slow"])
+            later(16)
+            log.write_text("✓ a.test.ts\n", encoding="utf-8")       # 下一步重新写
+            self.assertEqual(kinds(), [])
+            later(16)
             self.assertEqual(kinds(seconds=0, wait_seconds=80 * 60, queueing=True), [])
+            self.assertEqual(kinds(), [])                           # 排队的时间不算没进展
             self.assertEqual(kinds(seconds=0, wait_seconds=91 * 60, queueing=True), ["queue"])
-            quiet(16)
+            later(16)
             self.assertEqual(kinds(), ["stall"])
-            self.assertEqual(kinds(seconds=300), [])        # 日志是上一次门禁留下的
+            self.assertEqual(kinds(started=2.0), [])                # 换了一次门禁，重新算
+            later(16)
+            (log.parent / "verify-full-other.log").write_text("别的工具的输出\n", encoding="utf-8")
+            self.assertEqual(kinds(started=2.0), [])
+            self.assertEqual(kinds(doing="跑 quick 门禁", seconds=2100), [])         # 合入前复查
+            self.assertEqual(kinds(doing="跑 quick 门禁", seconds=2100, item="A-01"), ["slow"])
             self.assertEqual(kinds(doing="改 A.java"), [])
             self.assertEqual(kinds(doing="改 A.java", quiet_seconds=960), ["stall"])
             self.assertEqual([a["kind"] for a in hub.line_alerts(wt, {**st, "live": None})], ["stall"])
         finally:
             qs.pid_alive = alive
-        runs = wt / runner.RUNS
-        for i in range(20):
-            with open(runs, "a") as f:
-                f.write('{"at": "%02d", "step": "gate", "level": "full", "ok": true, "seconds": %d}\n' % (i, 60 * (i + 1)))
-        self.assertAlmostEqual(hub.usual_minutes([wt])["full"], 19 * 1.5)
+        with open(wt / runner.RUNS, "a") as f:
+            for i in range(20):
+                f.write('{"at": "%02d", "step": "gate", "level": "quick", "item": "A-01", "ok": true, "seconds": %d}\n' % (i, 60 * (i + 1)))
+                f.write('{"at": "%02d", "step": "gate", "level": "quick", "item": "", "ok": true, "seconds": 9999}\n' % i)
+        self.assertEqual(hub.usual_minutes([wt]), {"quick": 19 * 1.5})
 
     def test_failed_gate_stops(self):
         """已经没过的门禁不把后面的步骤跑完，连它起的进程一起停；没报没过的照常跑完。"""

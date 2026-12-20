@@ -41,10 +41,13 @@ import questions as qs  # noqa: E402
 import runner  # noqa: E402
 
 DEFAULT_PORT = 8765
-CHECK_MINUTES = 15         # 一步跑满这么久就开始查：有没有新动静、比平时慢多少
+CHECK_MINUTES = 15         # 一步跑满这么久就开始查：有没有新进展，单张工单的门禁另查比平时慢多少
 QUEUE_MINUTES = 90         # 排队超过这么久告诉用户；先来先跑，一般是前面几条线的整批，也可能是占着道的卡住了
 STALL_MINUTES = 45         # 不在跑 Claude 也不在跑门禁，日志这么久没动静算卡住
-SLOW_TIMES, SLOW_SAMPLE = 1.5, 100     # 门禁超过同级最近这么多次通过用时的九成位的这么多倍，算不正常
+SLOW_TIMES, SLOW_SAMPLE = 1.5, 100     # 单张工单的门禁超过最近这么多次通过用时的九成位的这么多倍，算不正常；整批的大小差很多，只看进展
+# 门禁日志里算"有进展"的行：Maven 跑完一个测试类、开始一个模块或一个插件，Vitest 跑完一个测试文件，各步骤的起止。应用日志一直在刷不算
+PROGRESS = re.compile(r"Tests run:.* -- in |^\[INFO\] Building .*\[\d+/\d+\]|^\[INFO\] --- \S+:\S+|✓|^== |^\[STEP\] ", re.M)
+PROGRESS_FILE = ".ai-factory/runtime/gate-progress.json"
 SLOW_MINUTES = {"quick": 5, "full": 15}   # 门禁超过这么久算慢
 WAIT_MINUTES = {"quick": 5, "full": 20}    # 排队超过这么久算慢；整批的一次只跑一个，几条线撞上时等别人跑完一次是正常的
 REPEAT_SECONDS = 30                        # 一次门禁里白跑超过这么久才列
@@ -66,18 +69,43 @@ def port() -> int:
 
 
 # ---------- 扫描 ----------
-def _gate_quiet_minutes(wt: Path) -> int:
-    """门禁日志最近一次写入距今几分钟；没有日志就当很久。"""
-    times = [f.stat().st_mtime for f in (wt / ".ai-factory/runtime/logs").glob("*.log") if f.name.startswith(("verify-", "gate-"))]
-    return int((time.time() - max(times)) // 60) if times else 10 ** 6
+def _gate_quiet_minutes(wt: Path, live: dict) -> int:
+    """这次门禁几分钟没有新进展。每次只读日志新写的部分，读到哪、最近一次进展的时间存进文件，后台服务重启、命令行查看都接着算。
+
+    一个日志里没见过认得的进展行（别的构建工具），有新内容就算有进展。排队时不计时。
+    """
+    f, now = wt / PROGRESS_FILE, time.time()
+    old = qs.read_json(f)
+    st = old if isinstance(old, dict) and old.get("gate") == live["started"] else {"gate": live["started"], "at": now, "logs": {}}
+    at, logs = now if live["queueing"] else st["at"], dict(st["logs"])
+    for log in (wt / ".ai-factory/runtime/logs").glob("*.log"):
+        if not log.name.startswith(("verify-", "gate-")) or log.stat().st_mtime < live["started"]:
+            continue
+        offset, known = logs.get(log.name, (0, False))
+        if log.stat().st_size < offset:        # 这一步重新开始写了
+            offset, known = 0, False
+        with open(log, "rb") as h:
+            h.seek(offset)
+            new = h.read()
+        new = new[:new.rfind(b"\n") + 1]       # 没写完的那一行下次再看
+        if not new:
+            continue
+        hit = bool(PROGRESS.search(new.decode("utf-8", errors="replace")))
+        if hit or not known:
+            at = now
+        logs[log.name] = [offset + len(new), known or hit]
+    st = {"gate": live["started"], "at": at, "logs": logs}
+    if st != old:
+        qs.write_json(f, st, sync=False)
+    return int((now - at) // 60)
 
 
 def usual_minutes(wts: list[Path]) -> dict[str, float]:
-    """门禁级别 → 超过几分钟算不正常；通过的次数太少的不判断。两千多次运行记录回放，五天只报 10 次。"""
+    """门禁级别 → 单张工单的门禁超过几分钟算不正常；通过的次数太少的不判断。整批的（含合入前复查）不算在内。"""
     took: dict[str, list[tuple[str, int]]] = {}
     for wt in wts:
         for r in runner.runs(wt):
-            if r["step"] == "gate" and r["ok"]:
+            if r["step"] == "gate" and r["ok"] and r.get("item"):
                 took.setdefault(r["level"], []).append((r["at"], r["seconds"]))
     out = {}
     for level, rows in took.items():
@@ -88,19 +116,19 @@ def usual_minutes(wts: list[Path]) -> dict[str, float]:
 
 
 def live_alerts(wt: Path, live: dict, usual: dict[str, float]) -> list[dict]:
-    """正在跑的这一步：排队太久、没有动静、比平时慢太多。"""
+    """正在跑的这一步：排队太久、没有进展；单张工单的门禁还看比平时慢不慢。"""
     alert = lambda kind, text: [{"id": f"{kind}-{wt.name}-{live['started']:.0f}", "kind": kind, "line": wt.name, "text": text}]
+    gate = re.match(r"跑 (\w+) 门禁", live["doing"])
+    quiet = _gate_quiet_minutes(wt, live) if gate else live["quiet_seconds"] // 60      # 没跑满也要记，进展从头算起
     if live["queueing"]:
         waited = live["wait_seconds"] // 60
         return alert("queue", f"{live['doing']}，排队等构建已经 {waited} 分钟") if waited >= QUEUE_MINUTES else []
     ran = live["seconds"] // 60
     if ran < CHECK_MINUTES:
         return []
-    gate = re.match(r"跑 (\w+) 门禁", live["doing"])
-    quiet = min(ran, _gate_quiet_minutes(wt)) if gate else live["quiet_seconds"] // 60
     if quiet >= CHECK_MINUTES:
-        return alert("stall", f"{live['doing']}，已经 {quiet} 分钟没有动静")
-    limit = usual.get(gate[1]) if gate else None      # Claude 的步骤有时限，不另外判断慢不慢
+        return alert("stall", f"{live['doing']}，已经 {quiet} 分钟没有" + ("新的测试类或模块跑完" if gate else "动静"))
+    limit = usual.get(gate[1]) if gate and live["item"] else None      # Claude 的步骤有时限，不另外判断慢不慢
     if limit and ran > limit:
         return alert("slow", f"{live['doing']}已经 {ran} 分钟，平时九成在 {limit / SLOW_TIMES:.0f} 分钟以内")
     return []
