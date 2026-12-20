@@ -1041,7 +1041,7 @@ class Autopilot:
             flag.write_text(out_full, encoding="utf-8")
             fail_log = out_full[-3000:]
             self.log(f"{batch} 整批 full 门禁没过（第 {attempt} 轮）")
-            if spare and re.search(r"^STATIC_FAIL: ", out_full, re.M):      # 格式、命名这类小错，还没构建就拦下了：不占轮次
+            if spare and re.search(r"^STATIC_FAIL: ", out_full, re.M):      # 还没轮到整批构建就拦下了：不占轮次
                 spare -= 1
             else:
                 attempt += 1
@@ -1662,7 +1662,7 @@ def collect_status(wt: Path) -> dict:
     live = qs.read_json(wt / runner.LIVE)
     if isinstance(live, dict) and (fac_on or ap_on and d["engine"].get("state") == "running") and qs.pid_alive(live.get("pid"), "engine/"):
         wait = runner.waited(wt, live["started"])
-        d["live"] = {"item": live["item"], "doing": live["doing"], "tools": live.get("tools"),
+        d["live"] = {"started": live["started"], "item": live["item"], "doing": live["doing"], "tools": live.get("tools"),
                      "seconds": round(time.time() - live["started"] - wait), "wait_seconds": round(wait), "queueing": runner.queueing(wt),
                      "quiet_seconds": round(time.time() - live["last"]) if live.get("last") else 0}
         d["live"]["text"] = live_text(d["live"])

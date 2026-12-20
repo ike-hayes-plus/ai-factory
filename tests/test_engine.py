@@ -146,15 +146,57 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(((BOX / "full").read_text().strip(), qs.load_all(wt)), ("5", []))
         self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
 
-    def test_queueing_is_not_stall(self):
-        """排队等构建的时间不算没进展。"""
-        st = {"engine": {"state": "running", "pid": os.getpid()}, "last": {"at": "x", "minutes": 50, "text": "评审"}, "live": {"wait_seconds": 1800}}
+    def test_watchdog(self):
+        """排队、没动静、比平时慢各有各的界限；正常的不打扰。"""
+        _, wt = self.project()
+        logs = wt / ".ai-factory/runtime/logs"
+        logs.mkdir(parents=True)
+        (logs / "verify-full-maven.log").touch()
+        quiet = lambda minutes: os.utime(logs / "verify-full-maven.log", (time.time() - minutes * 60,) * 2)
+        live = {"started": 1.0, "doing": "跑 full 门禁", "seconds": 1800, "wait_seconds": 0, "queueing": False, "quiet_seconds": 0}
+        st = {"engine": {"state": "running", "pid": os.getpid()}, "last": {"at": "x", "minutes": 50, "text": "评审"}}
+        kinds = lambda **more: [a["kind"] for a in hub.line_alerts(wt, {**st, "live": {**live, **more}}, {"full": 34})]
         alive, qs.pid_alive = qs.pid_alive, lambda *_: True
         try:
-            self.assertEqual(hub.line_alerts(BOX, st), [])
-            self.assertEqual([a["kind"] for a in hub.line_alerts(BOX, {**st, "live": None})], ["stall"])
+            self.assertEqual(kinds(), [])
+            self.assertEqual(kinds(seconds=2100), ["slow"])
+            self.assertEqual(kinds(seconds=0, wait_seconds=80 * 60, queueing=True), [])
+            self.assertEqual(kinds(seconds=0, wait_seconds=91 * 60, queueing=True), ["queue"])
+            quiet(16)
+            self.assertEqual(kinds(), ["stall"])
+            self.assertEqual(kinds(seconds=300), [])        # 日志是上一次门禁留下的
+            self.assertEqual(kinds(doing="改 A.java"), [])
+            self.assertEqual(kinds(doing="改 A.java", quiet_seconds=960), ["stall"])
+            self.assertEqual([a["kind"] for a in hub.line_alerts(wt, {**st, "live": None})], ["stall"])
         finally:
             qs.pid_alive = alive
+        runs = wt / runner.RUNS
+        for i in range(20):
+            with open(runs, "a") as f:
+                f.write('{"at": "%02d", "step": "gate", "level": "full", "ok": true, "seconds": %d}\n' % (i, 60 * (i + 1)))
+        self.assertAlmostEqual(hub.usual_minutes([wt])["full"], 19 * 1.5)
+
+    def test_failed_gate_stops(self):
+        """已经没过的门禁不把后面的步骤跑完，连它起的进程一起停；没报没过的照常跑完。"""
+        _, wt = self.project()
+        profile = wt / ".ai-factory/project-profile.yaml"
+        (wt / "check.sh").write_text('echo "VERIFY_FAIL: maven 退出码 1"; echo 断言不对; sleep 611 & sleep 611; echo 不该跑到\n')
+        profile.write_text(profile.read_text().replace('"! grep -r 坏 src"', '"bash check.sh"'))
+        git(wt, "add", "-A")
+        git(wt, "commit", "-qm", "检查")
+        grace, runner.DOOMED_SECONDS = runner.DOOMED_SECONDS, 1
+        try:
+            began = time.time()
+            rc, out = runner.gate(wt, "full", "", "T")
+            self.assertLess(time.time() - began, 30)
+            self.assertEqual((rc, "断言不对" in out, "不该跑到" in out, "停掉了" in out), (1, True, False, True))
+            self.assertEqual(subprocess.run(["pgrep", "-f", "^sleep 611"], stdout=subprocess.PIPE).stdout, b"")
+            self.assertFalse(runner.runs(wt)[-1]["ok"])
+            (wt / "check.sh").write_text("sleep 3; echo 好\n")
+            git(wt, "commit", "-qam", "改好")
+            self.assertEqual(runner.gate(wt, "full", "", "T")[0], 0)
+        finally:
+            runner.DOOMED_SECONDS = grace
 
     def test_waiting_chain(self):
         """A 等 B、B 等 C：C 在干活就是正常排队；C 没在跑、几条线互相等，才算异常。"""
@@ -665,6 +707,45 @@ class EngineTest(unittest.TestCase):
         self.assertLess(got.index("+b"), got.index("-a"))
         self.assertLess(got.index("-b"), got.index("+f"))
         self.assertLess(got.index("+f"), got.index("+c"))       # f 先来排队，c 不插它的队
+
+    def test_lane_is_first_come_first_served(self):
+        """先来的先跑；一次门禁的几步连着跑，中间不让别人插进来；名下的进程没了，票作废。"""
+        box = BOX / self._testMethodName
+        box.mkdir()
+        out, full = box / "out", str(box / "full")
+        marks = lambda: out.read_text().split() if out.exists() else []
+
+        def step(name: str, *opts: str, hold: float = 0.1) -> list[str]:
+            return [sys.executable, str(SRC / "scripts/with_lock.py"), *opts, full, str(box / f"{name}.log"), "sh", "-c", f"echo {name} >> {out}; sleep {hold}"]
+        (box / "full.line").mkdir()
+        (box / "full.line/99999999").write_text('{"since": 1, "born": "早没了", "waiting": true}')
+        one = " ".join(f"'{x}'" if " " in x else x for x in step("a1", "--owner", "$$", "--keep", hold=3)) + "; sleep 3; " \
+            + " ".join(f"'{x}'" if " " in x else x for x in step("a2", "--owner", "$$"))
+        ps = [subprocess.Popen(["sh", "-c", one + "; sleep 3"], cwd=box)]
+        wait_for(lambda: marks(), "第一步开跑")
+        for n in ("b", "c", "d"):       # 轮询的时刻各不相同，没有名单就看谁碰巧先问到
+            ps.append(subprocess.Popen(step(n, hold=1), cwd=box))
+            time.sleep(0.7)
+        self.assertEqual([p.wait(60) for p in ps], [0] * 4)
+        self.assertEqual(marks(), ["a1", "a2", "b", "c", "d"])
+        self.assertEqual(list((box / "full.line").iterdir()), [])
+
+    def test_work_ahead_while_queueing(self):
+        """排队时先跑一步：占着位置但不挡别人；轮到自己了还没开跑就不跑。"""
+        box = BOX / self._testMethodName
+        box.mkdir()
+        full, quick = str(box / "full"), str(box / "quick")
+        lock = lambda *a: [sys.executable, str(SRC / "scripts/with_lock.py"), *a]
+        ahead = lambda: subprocess.Popen(lock("--ahead-of", full, quick, str(box / "x.log"), "touch", str(box / "ran")), cwd=box)
+        self.assertEqual((ahead().wait(20), (box / "ran").exists()), (75, False))       # 道空着，直接去跑正事
+        busy = subprocess.Popen(lock(full, str(box / "f.log"), "sleep", "8"), cwd=box)
+        wait_for(lambda: (box / "f.log").exists(), "道被占着")
+        self.assertEqual((ahead().wait(20), (box / "ran").exists()), (0, True))
+        (box / "ran").unlink()
+        other = subprocess.Popen(lock(quick, str(box / "q.log"), "sleep", "20"), cwd=box)      # 这一步也在排队，等到那边空出来
+        wait_for(lambda: (box / "q.log").exists(), "短道被占着")
+        self.assertEqual((ahead().wait(20), (box / "ran").exists()), (75, False))
+        self.assertEqual((busy.wait(20), other.wait(40)), (0, 0))
 
     def test_first_answer_wins(self):
         _, wt = self.project()

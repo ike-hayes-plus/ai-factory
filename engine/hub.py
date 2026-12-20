@@ -41,8 +41,10 @@ import questions as qs  # noqa: E402
 import runner  # noqa: E402
 
 DEFAULT_PORT = 8765
-# 单步最长是规划、评审的 40 分钟时限；超过它日志还没动静，就是卡住了
-STALL_MINUTES = 45
+CHECK_MINUTES = 15         # 一步跑满这么久就开始查：有没有新动静、比平时慢多少
+QUEUE_MINUTES = 90         # 排队超过这么久告诉用户；先来先跑，一般是前面几条线的整批，也可能是占着道的卡住了
+STALL_MINUTES = 45         # 不在跑 Claude 也不在跑门禁，日志这么久没动静算卡住
+SLOW_TIMES, SLOW_SAMPLE = 1.5, 100     # 门禁超过同级最近这么多次通过用时的九成位的这么多倍，算不正常
 SLOW_MINUTES = {"quick": 5, "full": 15}   # 门禁超过这么久算慢
 WAIT_MINUTES = {"quick": 5, "full": 20}    # 排队超过这么久算慢；整批的一次只跑一个，几条线撞上时等别人跑完一次是正常的
 REPEAT_SECONDS = 30                        # 一次门禁里白跑超过这么久才列
@@ -70,17 +72,51 @@ def _gate_quiet_minutes(wt: Path) -> int:
     return int((time.time() - max(times)) // 60) if times else 10 ** 6
 
 
-def line_alerts(wt: Path, st: dict) -> list[dict]:
-    """进程意外退出、很久没进展。id 里带时间，同一次异常编号不变。"""
+def usual_minutes(wts: list[Path]) -> dict[str, float]:
+    """门禁级别 → 超过几分钟算不正常；通过的次数太少的不判断。两千多次运行记录回放，五天只报 10 次。"""
+    took: dict[str, list[tuple[str, int]]] = {}
+    for wt in wts:
+        for r in runner.runs(wt):
+            if r["step"] == "gate" and r["ok"]:
+                took.setdefault(r["level"], []).append((r["at"], r["seconds"]))
+    out = {}
+    for level, rows in took.items():
+        recent = sorted(s for _, s in sorted(rows)[-SLOW_SAMPLE:])
+        if len(recent) >= 10:
+            out[level] = max(CHECK_MINUTES, recent[len(recent) * 9 // 10] * SLOW_TIMES / 60)
+    return out
+
+
+def live_alerts(wt: Path, live: dict, usual: dict[str, float]) -> list[dict]:
+    """正在跑的这一步：排队太久、没有动静、比平时慢太多。"""
+    alert = lambda kind, text: [{"id": f"{kind}-{wt.name}-{live['started']:.0f}", "kind": kind, "line": wt.name, "text": text}]
+    if live["queueing"]:
+        waited = live["wait_seconds"] // 60
+        return alert("queue", f"{live['doing']}，排队等构建已经 {waited} 分钟") if waited >= QUEUE_MINUTES else []
+    ran = live["seconds"] // 60
+    if ran < CHECK_MINUTES:
+        return []
+    gate = re.match(r"跑 (\w+) 门禁", live["doing"])
+    quiet = min(ran, _gate_quiet_minutes(wt)) if gate else live["quiet_seconds"] // 60
+    if quiet >= CHECK_MINUTES:
+        return alert("stall", f"{live['doing']}，已经 {quiet} 分钟没有动静")
+    limit = usual.get(gate[1]) if gate else None      # Claude 的步骤有时限，不另外判断慢不慢
+    if limit and ran > limit:
+        return alert("slow", f"{live['doing']}已经 {ran} 分钟，平时九成在 {limit / SLOW_TIMES:.0f} 分钟以内")
+    return []
+
+
+def line_alerts(wt: Path, st: dict, usual: dict[str, float] | None = None) -> list[dict]:
+    """进程意外退出、很久没进展、排队或门禁太久。id 里带时间，同一次异常编号不变。"""
     eng = st["engine"]
     state, at = eng.get("state"), eng.get("at", "")
     if state in ("running", "waiting", "depends") and not qs.pid_alive(eng.get("pid"), "autopilot.py"):
         return [{"id": f"crash-{wt.name}-{eng.get('pid')}", "kind": "crash", "line": wt.name,
                  "text": "意外退出了，点启动会从断的地方接着跑"}]
+    if state == "running" and st["live"]:
+        return live_alerts(wt, st["live"], usual or {})
     last = st["last"]
-    idle = last["minutes"] - (st["live"] or {}).get("wait_seconds", 0) // 60 if last else 0     # 排队等构建不算没进展
-    if idle >= STALL_MINUTES and "门禁" in ((st["live"] or {}).get("doing") or ""):
-        idle = min(idle, _gate_quiet_minutes(wt))       # 门禁跑着的时候 LOG.md 不动，看门禁日志有没有在写
+    idle = last["minutes"] if last else 0
     if state == "running" and idle >= STALL_MINUTES:
         return [{"id": f"stall-{wt.name}-{last['at']}", "kind": "stall", "line": wt.name,
                  "text": f"已经 {idle} 分钟没有进展，最后一条：{last['text'][:120]}"}]
@@ -133,6 +169,7 @@ def stuck_deps(lines: list[dict]) -> list[dict]:
 
 def scan() -> dict:
     lines, alerts, waiting, recent = [], [], [], []
+    usual = usual_minutes(qs.lines())
     for wt in qs.lines():
         try:
             st = autopilot.collect_status(wt)
@@ -142,7 +179,7 @@ def scan() -> dict:
             continue
         st["log"] = tail_log(wt)
         lines.append(st)
-        alerts += line_alerts(wt, st)
+        alerts += line_alerts(wt, st, usual)
         for q in qall:
             item = {"line": wt.name, **{k: q[k] for k in ("id", "batch", "kind", "title", "asks", "created", "state")}}
             if q["state"] == "open" and not q["answer"]:

@@ -7,6 +7,7 @@
 - 计划的教训：计划写错、诊断步骤自己改好的，记一句进 state/plan-lessons.txt，给后面的规划看最近几条。
   规则里已经写了的、记过的不再记。
 - 时限：排队等构建锁的时间（scripts/with_lock.py 记下的）不算。
+- 已经没过的门禁不往下跑：脚本报了 VERIFY_FAIL 还没结束的，等它打完错误就停掉，直接去修。
 - 连不上 Claude（断网、服务过载、用量到顶）：原地等，恢复后从断的地方接着做，不算失败，不占修复次数，也不找用户。
 """
 from __future__ import annotations
@@ -41,6 +42,7 @@ RULES = [re.compile(p) for p in (
 # 连不上 Claude 时命令行报的错。只认它自己报的结论行，登录失效、请求不合法不在内（等也没用）
 UNREACHABLE = re.compile(r"^(?:API Error: (?:.*\b(?:Can't reach|Unable to connect|Connection error|Connection closed|timed out|overloaded|ENOTFOUND|ECONN\w+|ETIMEDOUT|EAI_AGAIN)\b|(?:429|5\d\d)\b)"
                          r"|You've hit your .*limit|Claude (?:AI )?usage limit reached)", re.I)
+DOOMED_SECONDS = 120     # 门禁报了没过之后，最多再等它多久收尾
 RETRY_SECONDS = int(os.environ.get("AIF_RETRY_SECONDS") or 60)      # 隔多久再试；命令行自己每次已经重试几分钟
 CONTINUE = "刚才连接断了，活没做完。先看一下已经改了什么，接着做完，要求和输出格式不变。"
 
@@ -190,15 +192,59 @@ def gate(root: Path, level: str, allow: str, batch: str, item: str = "", base: s
     """跑一次门禁；base 是改动范围的起点，不写就是和主分支的分叉点。"""
     started = time.time()
     set_live(root, batch=batch, item=item, doing=f"跑 {level} 门禁", started=started)
-    p = subprocess.run(["bash", GATE, level, allow], cwd=root, env={**os.environ, **({"AIF_BASE": base} if base else {})}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       text=True, errors="replace")
-    ok = p.returncode == 0
-    steps = {name: int(sec) for name, sec in re.findall(r"^\[STEP\] (\S+) (\d+)$", p.stdout, re.M)}
+    rc, out = _run_gate(root, level, allow, base)
+    ok = rc == 0
+    steps = {name: int(sec) for name, sec in re.findall(r"^\[STEP\] (\S+) (\d+)$", out, re.M)}
     repeats: dict[str, int] = {}             # 门禁脚本报出的白跑：同样内容、同样参数又构建了一次
-    for name, sec in re.findall(r"^\[REPEAT\] (\S+) (\d+)$", p.stdout, re.M):
+    for name, sec in re.findall(r"^\[REPEAT\] (\S+) (\d+)$", out, re.M):
         repeats[name] = repeats.get(name, 0) + int(sec)
-    record(root, started, step="gate", batch=batch, item=item, level=level, ok=ok, steps=steps, repeats=repeats, rules={} if ok else broken_rules(p.stdout))
-    return p.returncode, p.stdout
+    record(root, started, step="gate", batch=batch, item=item, level=level, ok=ok, steps=steps, repeats=repeats, rules={} if ok else broken_rules(out))
+    return rc, out
+
+
+def _run_gate(root: Path, level: str, allow: str, base: str) -> tuple[int, str]:
+    p = subprocess.Popen(["bash", GATE, level, allow], cwd=root, env={**os.environ, **({"AIF_BASE": base} if base else {})},
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    lines: list[str] = []
+    failed: list[float] = []
+
+    def pump() -> None:
+        assert p.stdout is not None
+        with p.stdout:
+            for line in p.stdout:
+                lines.append(line)
+                if line.startswith("VERIFY_FAIL"):
+                    failed.append(time.time())
+
+    t = threading.Thread(target=pump, daemon=True)
+    t.start()
+    while t.is_alive():
+        t.join(1)
+        if failed and time.time() - failed[0] > DOOMED_SECONDS and p.poll() is None:
+            _kill_tree(p.pid)
+            t.join(15)
+            lines.append("[GATE] 前面已经没过，后面的步骤不再跑，停掉了\n")
+            p.wait()
+            return 1, "".join(lines)
+    return p.wait(), "".join(lines)
+
+
+def _kill_tree(top: int) -> None:
+    """连同它起的所有进程一起停掉。门禁和引擎在同一个进程组，不能按组停。"""
+    rows = subprocess.run(["ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, text=True).stdout.split()
+    kids: dict[int, list[int]] = {}
+    for pid, ppid in zip(map(int, rows[::2]), map(int, rows[1::2])):
+        kids.setdefault(ppid, []).append(pid)
+    found = [top]
+    for pid in found:
+        found += kids.get(pid, [])
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in found:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        time.sleep(5 if sig == signal.SIGTERM else 0)
 
 
 # ---------- Claude ----------
