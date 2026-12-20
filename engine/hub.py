@@ -64,6 +64,12 @@ def port() -> int:
 
 
 # ---------- 扫描 ----------
+def _gate_quiet_minutes(wt: Path) -> int:
+    """门禁日志最近一次写入距今几分钟；没有日志就当很久。"""
+    times = [f.stat().st_mtime for f in (wt / ".ai-factory/runtime/logs").glob("*.log") if f.name.startswith(("verify-", "gate-"))]
+    return int((time.time() - max(times)) // 60) if times else 10 ** 6
+
+
 def line_alerts(wt: Path, st: dict) -> list[dict]:
     """进程意外退出、很久没进展。id 里带时间，同一次异常编号不变。"""
     eng = st["engine"]
@@ -73,6 +79,8 @@ def line_alerts(wt: Path, st: dict) -> list[dict]:
                  "text": "意外退出了，点启动会从断的地方接着跑"}]
     last = st["last"]
     idle = last["minutes"] - (st["live"] or {}).get("wait_seconds", 0) // 60 if last else 0     # 排队等构建不算没进展
+    if idle >= STALL_MINUTES and "门禁" in ((st["live"] or {}).get("doing") or ""):
+        idle = min(idle, _gate_quiet_minutes(wt))       # 门禁跑着的时候 LOG.md 不动，看门禁日志有没有在写
     if state == "running" and idle >= STALL_MINUTES:
         return [{"id": f"stall-{wt.name}-{last['at']}", "kind": "stall", "line": wt.name,
                  "text": f"已经 {idle} 分钟没有进展，最后一条：{last['text'][:120]}"}]
