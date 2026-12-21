@@ -1,4 +1,4 @@
-"""运行记录：每一步的用时、排队时间、额度、结果；由它算时限、完成度、预计剩余时间（规格 5.8、5.12，结构 7.6、7.8）。"""
+"""运行记录：每一步的用时、排队时间、额度、结果；由它算时限、完成度、预计剩余时间（规格 5.4、5.8，结构 7.6、7.8）。"""
 import statistics
 import time
 from collections import Counter
@@ -21,7 +21,7 @@ WEEK = 7 * 86400
 
 
 def budget() -> dict | None:
-    """用户设的每周花费上限（规格 6.12）：上限，和现在这一周的起止时刻。没设返回 None。"""
+    """用户设的每周花费上限（规格 5.7）：上限，和现在这一周的起止时刻。没设返回 None。"""
     b = store.read_json(store.HOME / "budget.json")
     if not b:
         return None

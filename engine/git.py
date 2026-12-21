@@ -1,4 +1,4 @@
-"""工作间领用和交还、提交、变基、冲突自动合、合入、推送（规格 6.10）。"""
+"""工作间领用和交还、提交、变基、冲突自动合、合入、推送（规格 5.6）。"""
 import subprocess
 import tempfile
 from pathlib import Path

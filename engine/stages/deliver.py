@@ -1,4 +1,4 @@
-"""交付一批（规格 6.10，结构 7.5）：整批门禁，占合入通道，跟上主分支，变基，再验，推送，合入。"""
+"""交付一批（规格 5.6，结构 7.5）：整批门禁，占合入通道，跟上主分支，变基，再验，推送，合入。"""
 import os
 import subprocess
 
@@ -11,14 +11,14 @@ import store
 from stages import design, develop
 
 PUSHES = 3      # 推送被拒（远程比本地新）最多重来几次
-GATE_FIXES = 3      # 整批门禁没过，架构最多修几次（规格 6.4）
+GATE_FIXES = 3      # 整批门禁没过，架构最多修几次（规格 结构 7.10）
 AFTER_MERGE_SECONDS = 1800      # 合入后命令最长跑多久
 REBASE_FIXES = 2    # 变基后整批门禁没过，架构当场修几次
 
 
 def _verified(job, doing: str) -> bool:
     """整批门禁：本批改到的模块和依赖它们的模块，指纹没变的都会跳过。
-    没过的交给架构修，它改过代码就返回 False：要重新评审。和开发修错一样（规格 6.4）最多 GATE_FIXES 次，
+    没过的交给架构修，它改过代码就返回 False：要重新评审。和开发修错一样（规格 结构 7.10）最多 GATE_FIXES 次，
     同一个错连续出现的不等次数用完就进待决策池；一次没过就找用户的话，整批门禁一批常要过好几轮，批次会一直搁着等人。"""
     job.beat(doing)
     git.discard(job.wt, set(git.changed(job.wt)))       # 工单都提交了，还有没提交的只能是上次接手到一半断了的：重来
