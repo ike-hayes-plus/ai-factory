@@ -66,6 +66,7 @@ MARK_SIZE = 31   # 冲突标记的长度，取长一些，免得和正文里的�
 MAX_PARKED = 3   # 同时搁着等用户的批次数
 
 SELF_FIXES = 2   # 一批里计划写错自己改的次数，再停就找用户
+SCOPE_FIXES = 4  # 只往白名单补文件（不碰 docs/、不改工单别的内容）的自己改，另算次数（用户 2026-12-21 定：P5-02 为补一个登记文件停了 4 小时）
 
 DAILY = "每日检查"
 DAILY_SECONDS = float(os.environ.get("AIF_DAILY_SECONDS") or 86400)
@@ -138,6 +139,24 @@ def union_added(text: str) -> str | None:
         else:
             {"": out, "main": main, "base": base, "mine": mine}[part].append(line)
     return None if part else "".join(out)
+
+
+def scope_only(old: list[dict], new: list[dict]) -> bool:
+    """改前改后的工单：只给已有工单的白名单补了 docs/ 以外的路径（验收可以跟着补），别的一样不动。"""
+    keep = ("allowed_paths", "acceptance", "status", "started_at")
+    was = {t["id"]: t for t in old}
+    if not old or {t["id"] for t in new} != set(was):
+        return False
+    grew = False
+    for t in new:
+        o = was[t["id"]]
+        if {k: v for k, v in t.items() if k not in keep} != {k: v for k, v in o.items() if k not in keep}:
+            return False
+        before, after = set(o.get("allowed_paths") or []), set(t.get("allowed_paths") or [])
+        if before - after or any(p.startswith("docs/") for p in after - before):
+            return False
+        grew = grew or after != before
+    return grew
 
 
 class Stop(Exception):
@@ -292,17 +311,21 @@ class Autopilot:
         asks = qs.clean_asks(data)
         return (str(data.get("title") or "").strip() if asks else ""), asks
 
-    def fix_plan(self, batch: str, reason: str, detail: str) -> bool:
-        """工单停下是计划自己写错的，改好契约和工单，返回 True 接着做。要用户定的留下问题清单，返回 False。"""
+    def fix_plan(self, batch: str, reason: str, detail: str, only_scope: bool = False) -> bool:
+        """工单停下是计划自己写错的，改好契约和工单，返回 True 接着做。要用户定的留下问题清单，返回 False。
+        only_scope：普通的自己改次数已用完，只认只补白名单的改法（见 scope_only），改了别的照旧找用户。"""
         self.log(f"{batch} 停下：{reason[:200]}；正在查原因，计划写错的自己改")
         contract = self.contract_of(batch)
         before, backlog = set(self.dirty()), self.backlog_path.read_text(encoding="utf-8")
+        old_tasks = self.tasks()[1] if self.backlog_ok() else []
         # 门禁要全量时工厂当场停下，那张工单留在 pending，不是 blocked
         halted = (factory.next_task(self.tasks()[1]) or {}).get("id", "") if "NEED_FULL" in detail else ""
         tools = ["Read", "Grep", "Glob", "Edit", "Write", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)",
                  "Bash(git status:*)", "Bash(git grep:*)", "Bash(ls:*)"]
         _, out = self.claude("diagnose", batch, SELF_FIX_PROMPT.format(
-            batch=batch, reason=reason, detail=detail, contract=contract or "（无）", asks=self.rel(self.asks_file(batch)), asks_format=ASKS_FORMAT,
+            batch=batch, reason=reason, contract=contract or "（无）", asks=self.rel(self.asks_file(batch)), asks_format=ASKS_FORMAT,
+            detail=detail + ("\n\n## 这次只许补白名单\n\n这一批自己改计划的次数已用完。只有给已有工单的白名单补上 docs/ 以外的文件"
+                             "（验收可以跟着写明）就能做下去的，才算 FIXED，不改契约、不改工单别的内容；否则写问题清单交用户定。" if only_scope else ""),
             lessons="；".join(l[2:] for l in runner.plan_lessons(self.wt).splitlines()) or "（没有）", needs_user=self.bullets(self.cfg_list("needs_user"), indent="  "), self_decide=self.fill(str(self.cfg.get("self_decide") or ""))), tools)
         verdict, why = self.marker(out, "AUTOPILOT_DIAGNOSE")
         mine = set(self.dirty()) - before
@@ -319,7 +342,10 @@ class Autopilot:
         stuck = {t["id"] for t in tasks if t["status"] == "blocked"}
         roots = {t["id"] for t in tasks if t["id"] in stuck and not stuck & set(t["depends_on"])} | ({halted} if tasks and halted else set())
         fixed = {i for i in roots if re.search(rf"{re.escape(i)}(?!\d)", why)}
-        if verdict != "FIXED" or not fixed:
+        self.scope_only = verdict == "FIXED" and contract not in mine and scope_only(old_tasks, tasks)
+        if verdict != "FIXED" or not fixed or (only_scope and not self.scope_only):
+            if verdict == "FIXED" and fixed:
+                self.log(f"{batch} 自己改的次数用完了，这次不只是补白名单，交给你定")
             factory.discard(self.wt, mine)
             self.backlog_path.write_text(backlog, encoding="utf-8")
             return False
@@ -331,7 +357,7 @@ class Autopilot:
         self.asks_file(batch).unlink(missing_ok=True)
         lesson = next((m[1].strip() for l in out.splitlines() if (m := re.match(r"^\W*AUTOPILOT_LESSON:(.*)$", l.strip()))), "")
         runner.add_plan_lesson(self.wt, "" if lesson.startswith("无") else lesson[:300])
-        self.log(f"{batch} 计划写错的已自己改好，接着做：{why[:200]}")
+        self.log(f"{batch} 计划写错的已自己改好" + ("（只补了白名单）" if self.scope_only else "") + f"，接着做：{why[:200]}")
         return True
 
     def repair_gate(self, batch: str, problem: str) -> bool:
@@ -945,11 +971,17 @@ class Autopilot:
             raise Stop("这个工作间里已有工厂在跑，等它结束再启动自动驾驶")
         if not self.dirty():
             self.rebase_main(batch)      # 搁过一阵的先跟上主分支，冲突早点合
-        for fixes in range(SELF_FIXES + 1):
-            if self.build_once(batch, can_fix=fixes < SELF_FIXES):
+        fixes = scoped = 0
+        while True:
+            self.scope_only = False
+            if self.build_once(batch, can_fix=fixes < SELF_FIXES or scoped < SCOPE_FIXES, only_scope=fixes >= SELF_FIXES):
                 return
+            if self.scope_only and scoped < SCOPE_FIXES:
+                scoped += 1
+            else:
+                fixes += 1
 
-    def build_once(self, batch: str, can_fix: bool) -> bool:
+    def build_once(self, batch: str, can_fix: bool, only_scope: bool = False) -> bool:
         """跑一遍工厂。返回 False：计划写错的已改好，要再跑一遍。"""
         for run in (1, 2):
             self.log(f"{batch} 工厂开始" if run == 1 else f"{batch} 工厂中途退出，留下做了一半的工单，自动重启一次")
@@ -968,7 +1000,7 @@ class Autopilot:
         if blocked or pending:
             reason = f"工厂没做完：阻塞 {blocked}，未做 {pending}"
             detail = f"## ERRORS_ACTIVE\n\n{err_text[-3000:]}\n\n## 工厂输出末尾\n\n```\n{out[-1500:]}\n```"
-            if can_fix and (blocked or "NEED_FULL" in detail) and self.fix_plan(batch, reason, detail):
+            if can_fix and (blocked or "NEED_FULL" in detail) and self.fix_plan(batch, reason, detail, only_scope):
                 return False
             self.needs_user(batch, reason, detail, env=not blocked and "NEED_FULL" not in detail)
             raise Stop(f"{batch} 工厂阻塞")

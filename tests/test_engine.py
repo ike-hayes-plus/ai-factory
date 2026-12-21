@@ -132,6 +132,17 @@ class EngineTest(unittest.TestCase):
         self.assertIn("白跑了 40 秒", hub.slow_gates(wt)[1])
         self.assertEqual(hub.line_alerts(wt, autopilot.collect_status(wt)), [])     # 慢不用人处理，不打扰
 
+    def test_scope_only(self):
+        """只给已有工单的白名单补 docs/ 以外的文件、验收跟着补的，另算次数；碰 docs/、删路径、改别的、加工单的都不算。"""
+        old = [{"id": "A-1", "title": "t", "status": "blocked", "allowed_paths": ["src/a"], "acceptance": ["x"]}, {"id": "A-2", "title": "u", "allowed_paths": []}]
+        new = lambda **more: [{**old[0], **more}, old[1]]
+        self.assertTrue(autopilot.scope_only(old, new(allowed_paths=["src/a", "src/b.yaml"], acceptance=["x", "登记 b"], status="pending")))
+        self.assertFalse(autopilot.scope_only(old, old))                                       # 什么都没补
+        self.assertFalse(autopilot.scope_only(old, new(allowed_paths=["src/a", "docs/01.md"])))  # 改规则
+        self.assertFalse(autopilot.scope_only(old, new(allowed_paths=["src/b"])))               # 删了原来的
+        self.assertFalse(autopilot.scope_only(old, new(allowed_paths=["src/a", "src/b"], title="改了")))
+        self.assertFalse(autopilot.scope_only(old, [*new(allowed_paths=["src/a", "src/b"]), {"id": "A-3"}]))
+
     def test_static_fail_is_not_a_round(self):
         """整批门禁在静态检查就停下的不占评审轮次，最多让两次；真正的失败照常算轮。"""
         repo, wt = self.project("Style")
