@@ -65,7 +65,8 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, que
                 held.close()
                 held = None
             if held is None:
-                if not since and job:       # 开始排队：让出名额
+                if not since and job and not (store.load(project, "jobs", job) or {}).get("concurrent"):
+                    # 开始排队：让出名额。和评审同时跑的整批门禁不让：评审会话还在用这个名额
                     since = time.time()
                     store.change(project, "jobs", job, {"holds_slot": False, "waiting_since": since, "waiter": os.getpid()})
                 time.sleep(POLL)

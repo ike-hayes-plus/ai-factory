@@ -15,6 +15,7 @@ import store
 import watchdog
 
 LABEL = {"build": "构建", "test": "测试", "quick": "快测", "lint": "静态检查"}
+TIMED_OUT = "超过时限"
 BROKEN = 75     # 模块的命令用这个退出码表示环境坏了（容器没起、端口被占、连不上依赖的服务），不是代码的问题
 
 
@@ -23,16 +24,106 @@ def _git(wt: Path, *args: str, text: str | None = None) -> str:
                           text=True, check=True).stdout
 
 
+_SNAPSHOTS: dict[str, dict] = {}     # 工作间 → 各文件的内容哈希；工作间变了自动重算，跑过命令的也作废（forget）
+
+
+_STEADY: set[str] = set()
+
+
+@contextlib.contextmanager
+def steady(wt: Path):
+    """这段时间里工作间只会被这里跑的命令改（命令跑完会 forget）：算过的直接用，不再每次去看 git status。"""
+    _STEADY.add(str(wt))
+    try:
+        yield
+    finally:
+        _STEADY.discard(str(wt))
+
+
+def forget(wt: Path) -> None:
+    """工作间里的文件可能变了：下次算指纹重新读。"""
+    _SNAPSHOTS.pop(str(wt), None)
+
+
+def _token(wt: Path) -> tuple[tuple, list[str]]:
+    """工作间现在的样子：提交位置、没提交的改动清单和它们的大小、修改时间。只用来判断上次算的还能不能接着用，不进指纹。"""
+    head = subprocess.run(["git", "-C", str(wt), "rev-parse", "-q", "--verify", "HEAD"], stdout=subprocess.PIPE, text=True).stdout.strip()
+    dirty = [e[3:] for e in _git(wt, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames").split("\0") if len(e) > 3]
+    stamp = lambda f: (lambda st: (st.st_size, st.st_mtime_ns))((wt / f).stat()) if (wt / f).is_file() else None
+    return (head, tuple((f, stamp(f)) for f in dirty)), dirty
+
+
+def _snapshot(wt: Path) -> dict:
+    """整个工作间一次读完：已提交又没改的文件直接用 git 记着的哈希，只有改过的、新加的才重新算。
+    工作间没变的接着用上次算的。"""
+    key = str(wt)
+    if key in _STEADY and key in _SNAPSHOTS:     # 一次门禁当中：除了跑命令（跑完就 forget），没人动工作间
+        return _SNAPSHOTS[key]
+    token, dirty_paths = _token(wt)
+    if key in _SNAPSHOTS and _SNAPSHOTS[key]["token"] == token:
+        return _SNAPSHOTS[key]
+    hashes = {}
+    for entry in _git(wt, "ls-files", "-s", "-z").split("\0"):
+        if entry:
+            meta, path = entry.split("\t", 1)
+            mode, blob = meta.split()[:2]
+            if mode != "160000":        # 子模块不算
+                hashes[path] = blob
+    dirty = []
+    for path in dirty_paths:
+        hashes.pop(path, None)
+        if (wt / path).is_file():
+            dirty.append(path)
+    if dirty:
+        hashes.update(zip(dirty, _git(wt, "hash-object", "--stdin-paths", text="\n".join(dirty) + "\n").split()))
+    _SNAPSHOTS[key] = snap = {"token": token, "files": hashes, "content": {}}
+    return snap
+
+
+def _own(files: dict, path: str) -> list[str]:
+    return [f for f in files if not path or f == path or f.startswith(path + "/")]
+
+
 def content(wt: Path, cfg: dict, name: str) -> str:
-    """模块内容的指纹：git 管理的文件和没提交的改动，加上它依赖的模块。被忽略的生成物不算，不看文件时间。"""
-    m = cfg["modules"][name]
-    listed = _git(wt, "ls-files", "-co", "--exclude-standard", "-z", "--", m["path"]).split("\0")
-    files = sorted(f for f in listed if f and (wt / f).is_file())
-    hashes = _git(wt, "hash-object", "--stdin-paths", text="\n".join(files) + "\n").split() if files else []
-    h = hashlib.sha256("".join(f"{f}\0{x}\n" for f, x in zip(files, hashes)).encode())
-    for dep in sorted(m["deps"]):
-        h.update(content(wt, cfg, dep).encode())
-    return h.hexdigest()
+    """模块内容的指纹：git 管理的文件和没提交的改动，加上项目声明的全局文件（global_files）和它依赖的模块。
+    被忽略的生成物不算，不看文件时间。"""
+    return _content(_snapshot(wt), cfg, name)
+
+
+def _content(snap: dict, cfg: dict, name: str) -> str:
+    if name not in snap["content"]:
+        files, m = snap["files"], cfg["modules"][name]
+        mine = sorted(set(_own(files, m["path"])) | {f for g in cfg["global_files"] for f in _own(files, g)})
+        h = hashlib.sha256("".join(f"{f}\0{files[f]}\n" for f in mine).encode())
+        for dep in sorted(m["deps"]):
+            h.update(_content(snap, cfg, dep).encode())
+        snap["content"][name] = h.hexdigest()
+    return snap["content"][name]
+
+
+def execute(project: Path, job: str, command: str, cwd: Path, env: dict, limit: int, log: Path, *, heavy: bool = False) -> tuple[int, int, bool]:
+    """在自己的进程组里跑一条项目命令，输出写进 log。返回 (退出码, 用了几秒, 是不是超时停掉的)。
+    跑的期间作业没有别的动静：告诉看门狗最晚什么时候该有，进程记进作业的子进程；这段时间不算进会话的时限。
+    超时连它起的进程一起停掉。"""
+    started = time.time()
+    with open(log, "w") as out:
+        p = subprocess.Popen(["bash", "-c", command], cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
+                             start_new_session=True, preexec_fn=(lambda: os.nice(10)) if heavy else None)
+        if job:
+            store.change(project, "jobs", job, lambda j: j.update(
+                deadline=time.time() + limit + 60, building={"since": started, "pid": p.pid},
+                children=watchdog.living(j.get("children", [])) + [p.pid]))
+        timed_out = False
+        try:
+            code = p.wait(limit)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            code, timed_out = p.wait(), True
+            out.write(f"\n{TIMED_OUT} {limit} 秒，已停掉\n")
+    seconds = round(time.time() - started)
+    if job:
+        store.change(project, "jobs", job, lambda j: j.update(building=None, waited=j.get("waited", 0) + seconds))
+    return code, seconds, timed_out
 
 
 def fingerprint(wt: Path, cfg: dict, name: str, kind: str) -> str:
@@ -68,26 +159,15 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
            **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
     with channels.build(project, job, heavy) if kind != "lint" else contextlib.nullcontext():     # 静态检查不构建，不排队
         started = time.time()
-        with open(log, "w") as out:
-            p = subprocess.Popen(["bash", "-c", cfg["modules"][name][kind]], cwd=wt / cfg["modules"][name]["path"], env=env,
-                                 stdout=out, stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=(lambda: os.nice(10)) if heavy else None)
-            if job:     # 构建期间没有别的动静：告诉看门狗最晚什么时候该有；构建有自己的时限，这段时间不算进会话的时限
-                store.change(project, "jobs", job, lambda j: j.update(deadline=time.time() + limit + 60, building={"since": started, "pid": p.pid},
-                                                                      children=watchdog.living(j.get("children", [])) + [p.pid]))
-            try:
-                code = p.wait(limit)
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGKILL)
-                code = p.wait()
-                out.write(f"\n超过时限 {limit} 秒，已停掉\n")
-        seconds, ok = round(time.time() - started), code == 0
-        if job:
-            store.change(project, "jobs", job, lambda j: j.update(building=None, waited=j.get("waited", 0) + seconds))
+        code, seconds, timed_out = execute(project, job, cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env, limit, log, heavy=heavy)
+        forget(wt)
+    ok = code == 0
     text = log.read_text(encoding="utf-8", errors="replace")
     failed.unlink(missing_ok=True) if ok else shutil.copy(log, failed)
     # 命令自己往模块里写了 git 不忽略的文件：下次指纹对不上，同样的代码每次都白跑。记下来，报表里提示项目把生成物加进 .gitignore
     dirtied = fingerprint(wt, cfg, name, kind) != fp
-    records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=round(started - queued), dirtied=dirtied)
+    records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=round(started - queued),
+                dirtied=dirtied, timed_out=timed_out)
     if ok and kind == "build":
         store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp})
     elif ok:

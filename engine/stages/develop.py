@@ -73,7 +73,8 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
         else:
             job.beat(f"{tid} 过门禁")
             ok, problem = gate.check(job.project, job.wt, files, allowed=t["allowed_paths"], job=job.id)
-            ok = ok and rc == 0
+            if ok and rc != 0:      # 门禁过了、会话却没正常结束（多半是超时）：不能拿“通过”的清单当问题去修
+                ok, problem = False, "上次会话没有正常结束（多半是超时），代码已经过了门禁。逐条核对验收标准做完没有，没做完的接着做，做完就结束。"
         records.add(job.project, step="ticket", batch=batch["id"], ticket=tid, attempt=attempt, ok=ok, **use)
         if ok:
             done, why = git.commit(job.wt, message, files)
@@ -114,3 +115,4 @@ def run(job) -> str:
             _set(job, t["id"], status="doing", started=time.time())
             work(job, t, message)
         _set(job, t["id"], status="done")
+        store.change(job.project, "batches", job.target, {"strikes": 0})     # 有进展：之前被处置的次数不再算连续

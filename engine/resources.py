@@ -10,6 +10,8 @@ import store
 START = 1               # 起步几条线
 LOAD_BELOW = 70         # 处理器负载低于这个百分比才加
 FREE_ABOVE = 25         # 空闲内存高于这个百分比才加
+LOAD_ABOVE = 85         # 处理器负载高于这个百分比才减；夹在中间的保持，免得构建一跑负载上来线就减、跑完又加
+FREE_BELOW = 15         # 空闲内存低于这个百分比才减
 QUIET = 10 * 60         # 最近这么多秒没被限流才加
 OBSERVE = 5 * 60        # 每次只变 1，变完观察这么多秒
 
@@ -34,11 +36,12 @@ def limited() -> None:
 
 
 def decide(lines: int, since_change: float, load: float, free: int, since_limited: float, cores: int) -> int:
-    """三条都满足加 1，任何一条不满足减 1；上限是核数的一半，下限是 1。"""
+    """三条都宽裕加 1；负载过高、内存过紧或刚被限流减 1；夹在中间的不变。上限是核数的一半，下限是 1。"""
     if since_change < OBSERVE:
         return lines
     roomy = load < LOAD_BELOW and free > FREE_ABOVE and since_limited > QUIET
-    return max(1, min(cores // 2, lines + (1 if roomy else -1)))
+    tight = load > LOAD_ABOVE or free < FREE_BELOW or since_limited <= QUIET
+    return max(1, min(cores // 2, lines + (1 if roomy else -1 if tight else 0)))
 
 
 def capacity() -> int:

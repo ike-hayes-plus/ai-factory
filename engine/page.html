@@ -56,6 +56,7 @@
   <h2>提需求</h2>
   <div class="card">
     <textarea id="text" placeholder="用自己的话描述要做什么。工厂理解后会放到下面的待确认需求池，你确认了才开工。"></textarea>
+    <div class="row"><label class="inline">返工已交付的需求<select id="redo"><option value="">不是返工</option></select></label></div>
     <div class="row"><button id="submit">提交</button><span class="soft" id="analysing"></span></div>
   </div>
 
@@ -78,7 +79,7 @@ const $ = id => document.getElementById(id);
 const STATES = { new: "等分析", analyzing: "分析中", pending: "待确认", confirmed: "等设计", designing: "设计中", running: "进行中", checking: "整体检查",
                  delivered: "已交付", held: "等你决定", waiting: "未就绪", ready: "就绪" };
 const TICKETS = { done: "完成", doing: "正在做", todo: "未开始", held: "搁置中" };
-const KINDS = { requirement: "需求", design: "设计", batch: "批次", apply: "落实决定", check: "整体检查" };
+const KINDS = { requirement: "需求", design: "设计", batch: "批次", apply: "落实决定", check: "整体检查", daily: "每日检查" };
 let project = "", shown = {};
 
 // 只用 textContent 往页面上放内容：模型写的文字不会被当成网页代码
@@ -217,8 +218,13 @@ async function refresh() {
     b.onclick = () => post("withdraw", { id });
     return b;
   };
-  $("requirements").replaceChildren(table(["需求", "状态", "完成", "预计剩余", ""],
-    s.progress.requirements.map(x => [`${x.id} ${x.title}`, STATES[x.state] + (x.note ? `：${x.note.slice(0, 80)}` : ""), `${x.done} / ${x.total}`, duration(x.left), withdraw(x.id)])));
+  $("requirements").replaceChildren(table(["需求", "状态", "完成", "预计剩余", "确认到交付", "额度", "问了你", "返工", ""],
+    s.progress.requirements.map(x => [`${x.id} ${x.title}`, STATES[x.state] + (x.note ? `：${x.note.slice(0, 80)}` : ""), `${x.done} / ${x.total}`, duration(x.left),
+      x.lead ? duration(x.lead) : "—", x.cost ? "$" + x.cost.toFixed(2) : "—", `${x.asked} 次`, x.redone ? `${x.redone} 次` : "—", withdraw(x.id)])));
+  const redo = $("redo"), keep = redo.value;
+  redo.replaceChildren(el("option", "不是返工"), ...s.delivered.map(d => { const o = el("option", `${d.id} ${d.title}`); o.value = d.id; return o; }));
+  redo.firstChild.value = "";
+  redo.value = s.delivered.some(d => d.id === keep) ? keep : "";
   const stats = Object.fromEntries(s.stats.map(x => [x.batch, x]));
   $("batches").replaceChildren(table(["批次", "状态", "完成", "预计剩余", "已用", "排队占比", "一次通过", "额度", "评审的建议（没要求改，要做就提一条需求）"],
     s.progress.batches.map(b => {
@@ -229,7 +235,7 @@ async function refresh() {
     })));
 }
 
-$("submit").onclick = async () => { if (await post("requirement", { text: $("text").value })) $("text").value = ""; };
+$("submit").onclick = async () => { if (await post("requirement", { text: $("text").value, redo: $("redo").value })) { $("text").value = ""; $("redo").value = ""; } };
 $("auto").onchange = e => post("auto", { on: e.target.checked });
 $("project").onchange = e => { project = e.target.value; shown = {}; refresh(); };
 refresh();

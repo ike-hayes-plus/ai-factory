@@ -7,6 +7,7 @@ import shlex
 import sys
 
 raw = sys.stdin.read()
+payload = None
 try:
     payload = json.loads(raw)
     args, cwd = payload["tool_input"], payload.get("cwd") or os.getcwd()
@@ -34,10 +35,19 @@ try:
     words = shlex.split(command)
 except ValueError:
     words = command.split()
-paths = [str(args.get(k)) for k in ("file_path", "path") if args.get(k)] + [w.partition("=")[2] or w for w in words if "/" in w or w.startswith(".")]
-if ".factory/scenarios" in raw or any(reaches_state(p) for p in paths):
+paths = [str(args.get(k)) for k in ("file_path", "path", "notebook_path") if args.get(k)] + [w.partition("=")[2] or w for w in words if "/" in w or w.startswith(".")]
+# 只看路径和命令：写文件时内容里出现这几个字不算
+if any(".factory/scenarios" in str(args.get(k) or "") for k in ("file_path", "path", "pattern", "command")) or any(reaches_state(p) for p in paths):
     print("不许读工厂的状态目录（验收场景、别的会话的日志都在里面）", file=sys.stderr)
     sys.exit(2)
+
+# 写文件只许写进自己的工作间：工厂的代码、项目主目录、别的工作间都不许碰
+if payload_tool := (payload.get("tool_name") if isinstance(payload, dict) else ""):
+    if payload_tool in ("Edit", "Write", "MultiEdit", "NotebookEdit") and inner:
+        target = os.path.realpath(os.path.join(home, os.path.expanduser(str(args.get("file_path") or args.get("notebook_path") or ""))))
+        if not (target == base or target.startswith(base + os.sep)):
+            print(f"只能改自己工作间里的文件：{target} 不在 {base} 里", file=sys.stderr)
+            sys.exit(2)
 
 START = r"(?:^|[;&|\n`])\s*"
 GIT = START + r"git(?:\s+-[Cc]\s+\S+|\s+--?\S+)*\s+"      # git 和子命令之间可以夹着 -C 目录 之类的选项

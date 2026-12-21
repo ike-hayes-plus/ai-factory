@@ -92,8 +92,14 @@ def _batch(job: Job) -> tuple[bool, str]:
             if did == "dropped":
                 notice = "被新需求取代，没有留下的工单"
                 break
-            review.run(job)
-            delivered, pushing, notice = deliver.run(job)
+            early = deliver.start(job)
+            try:
+                review.run(job, early.wait if early else lambda: None)
+            except BaseException:
+                if early:       # 评审卡住了：等门禁那边跑完再走，不留下没人管的构建进程
+                    early.quiet()
+                raise
+            delivered, pushing, notice = deliver.run(job, early)
         note = "；".join(n for n in (pushing, notice) if n)
         git.give(job.project, "batches", job.target)
         store.change(job.project, "batches", job.target, {"state": "delivered", "note": note, "delivered": store.now(), "strikes": 0})
@@ -170,10 +176,30 @@ def _daily(job: Job) -> tuple[bool, str]:
     f = store.state(project) / "daily.json"
     last = store.read_json(f) or {}
     fixing = (store.load(project, "requirements", last.get("requirement", "")) or {}).get("state", "delivered") != "delivered"
-    rid = last.get("requirement", "") if ok or fixing else requirement.submit(
-        project, f"主分支的每日检查没过，把它修好。没过的是模块 {name}，输出的最后一段：\n\n{text[-3000:]}")
-    store.write_json(f, {**last, "head": head, "ok": ok, "requirement": rid})
+    rid = last.get("requirement", "")
+    if not ok and not fixing:
+        found = _traced(job, name, last.get("ok_at", ""))
+        rid = requirement.submit(project, f"主分支的每日检查没过，把它修好。没过的是模块 {name}。{found}输出的最后一段：\n\n{text[-3000:]}")
+    store.write_json(f, {**last, "head": head, "ok": ok, "requirement": rid, **({"ok_at": store.now()} if ok else {})})
     return True, "" if ok else f"模块 {name} 没过"
+
+
+def _traced(job: Job, name: str, since: str) -> str:
+    """兜底查出的问题是哪一批带进来的、那一批的整批门禁为什么没拦住：上次检查通过以后交付的、改到这个模块或它上游的批次。
+    记一笔，报表里看得出哪些模块的判断范围老是漏。"""
+    project, cfg = job.project, config.load(job.wt)
+    paths = [cfg["modules"][m]["path"] for m in {name} | config.upstream(cfg, {name}) if m in cfg["modules"]] + cfg["global_files"]
+    owner = {j["id"]: j["target"] for j in store.every(project, "jobs")}
+    tested = {owner.get(r.get("job", "")) for r in records.rows(project) if r.get("module") == name and r.get("step") in ("test", "quick")}
+    suspects = [b["id"] for b in store.every(project, "batches") if b["state"] == "delivered" and b.get("delivered", "") >= since
+                and any(git.within(a.rstrip("/"), paths) or git.within(p, [a]) for t in b["tickets"] for a in t["allowed_paths"] for p in paths)]
+    untested = [b for b in suspects if b not in tested]
+    records.add(project, step="backstop_miss", module=name, batches=suspects, untested=untested)
+    if not suspects:
+        return "上次检查通过以后没有交付过改到它或它上游的批次，多半是环境或别的来源的改动。"
+    return (f"上次检查通过以后改到它或它上游的批次：{'、'.join(suspects)}。"
+            + (f"其中 {'、'.join(untested)} 的整批门禁没跑它的测试（当时判断它不受影响）：修的时候看看要不要给项目补全局文件声明或测试。" if untested else "")
+            + "\n\n")
 
 
 KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply": _apply, "check": _check, "daily": _daily}

@@ -91,7 +91,7 @@ def sweep(project: Path) -> list[str]:
         target = store.load(project, kind, j["target"]) or {}
         if target.get("state") not in (midway, back):       # 它的活其实已经做完、或已经交给用户了，只是没来得及记账：不动
             continue
-        strikes = target.get("strikes", 0) + 1
+        strikes = target.get("strikes", 0) + (not old)     # 重启、死机不是这件活的问题，不算次数
         if strikes >= STRIKES:      # 老是这样，不再自动重来
             stuck = questions.Stuck(f"{j['target']} 连续 {strikes} 次做到一半没了动静。最后一次：{why}")
             qid = questions.hold(project, stuck, **{"batch" if kind == "batches" else "requirement": j["target"]})

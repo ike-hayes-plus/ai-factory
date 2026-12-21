@@ -10,7 +10,17 @@ BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60, 
 
 
 def add(project: Path, **row) -> None:
+    if row.get("model") is not None and not row.get("cost") and (row.get("input_tokens") or row.get("output_tokens")):
+        row.update(cost=_estimate(project, row), cost_estimated=True)
     store.append(store.state(project) / "records.jsonl", {"at": store.now(), **row})
+
+
+def _estimate(project: Path, row: dict) -> float:
+    """超时被停掉的会话拿不到金额：按这个项目同一个模型以往每个输出 token 和输入 token 的平均花费估。不写死价格，价格变了自己跟上。"""
+    same = [r for r in rows(project) if r.get("model") == row["model"] and r.get("cost") and not r.get("cost_estimated")]
+    tokens = sum(r.get("input_tokens", 0) + 5 * r.get("output_tokens", 0) for r in same)      # 输出大约贵五倍
+    rate = sum(r["cost"] for r in same) / tokens if tokens else 0.0
+    return round(rate * (row.get("input_tokens", 0) + 5 * row.get("output_tokens", 0)), 4)
 
 
 def rows(project: Path) -> list[dict]:
@@ -40,6 +50,17 @@ def over_budget() -> str:
     return f"这一周花了折合 {spent:.0f} 美元，到了设的上限 {b['limit']:.0f}，停下了。{b['resets'][:16]} 重置后自动接着做" if spent >= b["limit"] else ""
 
 
+def tight() -> bool:
+    """这一周的额度可能不够用：设了上限，照这周到现在的花钱速度推到重置时会超。没设上限的当作够用。"""
+    b = budget()
+    if not b:
+        return False
+    start = time.mktime(time.strptime(b["since"], "%Y-%m-%d %H:%M:%S"))
+    spent = sum(r.get("cost", 0) for p in store.read_json(store.HOME / "projects.json") or [] for r in rows(Path(p)) if r.get("at", "") >= b["since"])
+    elapsed = max(3600.0, time.time() - start)      # 刚重置的头一个小时不推算，免得一次花费就判成不够
+    return spent / elapsed * WEEK >= b["limit"]
+
+
 def expected(project: Path, step: str, module: str = "") -> int:
     """这种步骤预计用多少秒：做成了的历史用时的中位数，没有历史用起步值。构建和测试按模块分开算：模块之间快慢能差几十倍。"""
     took = [r["seconds"] for r in rows(project) if r.get("step") == step and r.get("ok") and not r.get("skipped")
@@ -55,7 +76,7 @@ def limit(project: Path, step: str, module: str = "") -> int:
 def progress(project: Path, lines: int) -> dict:
     """整体、每个需求、每个批次的完成度和预计剩余秒数（剩余工单数乘以历史中位数，除以线数）；
     整体还给出工单和批次各种状态各有多少，每个批次带上它的工单。"""
-    ticket = expected(project, "ticket")
+    ticket, each = expected(project, "ticket"), per_requirement(project)
     batches = []
     for b in store.every(project, "batches"):
         if b["state"] in ("withdrawn", "building"):
@@ -73,7 +94,34 @@ def progress(project: Path, lines: int) -> dict:
     return {"overall": {**total(batches), "tickets": count([t["status"] for b in batches for t in b["tickets"]]), "batches": count([b["state"] for b in batches])},
             "batches": [{**b, "left": round(b["left"])} for b in batches],
             "requirements": [{"id": r["id"], "title": r.get("title") or r["text"][:30], "state": r["state"], "note": r.get("note", ""),
-                              **total([b for b in batches if b["requirement"] == r["id"]])} for r in store.every(project, "requirements")]}
+                              **total([b for b in batches if b["requirement"] == r["id"]]), **each.get(r["id"], {})}
+                             for r in store.every(project, "requirements")]}
+
+
+def _seconds(stamp: str) -> float:
+    return time.mktime(time.strptime(stamp, "%Y-%m-%d %H:%M:%S"))
+
+
+def per_requirement(project: Path) -> dict[str, dict]:
+    """每个需求：花了多少额度（它自己的分析，加上它出的批次的全部步骤）、从确认到交付用了多久、问了用户几次、被返工了几次。"""
+    reqs = store.every(project, "requirements")
+    owner = {b["id"]: b.get("requirement", "") for b in store.every(project, "batches")}
+    owner |= {j["id"]: owner.get(j["target"], j["target"] if j["target"].startswith("R") else "") for j in store.every(project, "jobs")}
+    out = {r["id"]: {"cost": 0.0, "asked": 0, "redone": 0,
+                     "lead": round(_seconds(r["delivered"]) - _seconds(r["confirmed"])) if r.get("delivered") and r.get("confirmed") else 0}
+           for r in reqs}
+    for row in rows(project):
+        rid = row.get("requirement") or owner.get(row.get("batch") or row.get("target") or "", "") or owner.get(row.get("job", ""), "")
+        if rid in out and row.get("cost"):
+            out[rid]["cost"] = round(out[rid]["cost"] + row["cost"], 4)
+    for q in store.every(project, "questions"):
+        rid = q.get("requirement") or owner.get(q.get("batch", ""), "")
+        if rid in out and q.get("by") != "auto":
+            out[rid]["asked"] += 1
+    for r in reqs:
+        if r.get("redo") in out:
+            out[r["redo"]]["redone"] += 1
+    return out
 
 
 def report(project: Path) -> str:
@@ -90,6 +138,7 @@ def report(project: Path) -> str:
             s.update(ran=int(not r["skipped"]), skipped=int(r["skipped"]), failed=int(not r["ok"]), seconds=r["seconds"], wait=r["wait_seconds"])
             s["longest"] = max(s["longest"], r["seconds"])
             s["dirtied"] += int(r.get("dirtied", False))
+            s["timed_out"] += int(r.get("timed_out", False))
     minutes = lambda seconds: f"{seconds / 60:.1f} 分"
     lines = ["构建和测试（按总用时排）：模块 步骤 跑了几次 跳过几次 没过几次 平均 最长 排队合计"]
     lines += [f"  {m} {k} {s['ran']} {s['skipped']} {s['failed']} {minutes(s['seconds'] / max(1, s['ran']))} {minutes(s['longest'])} {minutes(s['wait'])}"
@@ -97,6 +146,18 @@ def report(project: Path) -> str:
     dirty = [f"  {m} {k} {s['dirtied']} 次" for (m, k), s in sorted(runs.items()) if s["dirtied"]]
     if dirty:
         lines += ["命令跑完模块内容变了（往模块里写了 git 不忽略的文件，同样的代码下次还得重跑；把生成物加进 .gitignore）："] + dirty
+    slow = [f"  {m} {k} {s['timed_out']} 次" for (m, k), s in sorted(runs.items()) if s["timed_out"]]
+    if slow:
+        lines += ["超时（第一次超时会原样再跑一次，不交给模型）："] + slow
+    misses = [r for r in rows(project) if r.get("step") == "backstop_miss"]
+    if misses:
+        lines += ["兜底查出、当时没拦住的：模块 可能引入的批次（其中整批门禁没跑它测试的）"]
+        lines += [f"  {r['module']} {'、'.join(r['batches']) or '—'}（{'、'.join(r['untested']) or '—'}）" for r in misses]
+    waits = [r["wait_seconds"] for r in rows(project) if r.get("step") == "dispatch"]
+    if waits:
+        lines += [f"批次就绪到派出：平均 {minutes(sum(waits) / len(waits))}，最长 {minutes(max(waits))}"]
+    lines += ["需求：编号 确认到交付 额度 问了几次 返工几次"]
+    lines += [f"  {rid} {minutes(v['lead']) if v['lead'] else '—'} {v['cost']:.2f} {v['asked']} {v['redone']}" for rid, v in per_requirement(project).items()]
     lines += ["花费（折合美元）：步骤 金额"] + [f"  {k} {v:.2f}" for k, v in cost.most_common() if v]
     lines += ["评审指出最多的（值得写进项目规范的）：次数 违反了哪一处"] + [f"  {n} {v}" for v, n in found.most_common(10)]
     lines += ["评审的建议（没要求改，要做就提一条需求）："]

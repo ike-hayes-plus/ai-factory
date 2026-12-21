@@ -1,4 +1,5 @@
 """待决策问题（规格 5.7）：必填项不全的拒收，记答案，“我不在，按推荐定”的开关。"""
+from collections import Counter
 from pathlib import Path
 
 import store
@@ -92,12 +93,14 @@ def auto(project: Path) -> list[str]:
     """开关打开时按推荐定。撤不回的、要花钱的、要授权改受保护路径的、环境和额度的问题不自动；同一批有次数上限。返回这次定了哪些。"""
     if not (store.read_json(store.state(project) / "settings.json") or {}).get("auto_recommend"):
         return []
-    done = []
+    done, every = [], store.every(project, "questions")
     owner = lambda q: q["batch"] or q["requirement"]
-    for q in waiting(project):
-        used = sum(1 for x in store.every(project, "questions") if x.get("by") == "auto" and owner(x) == owner(q))
+    used_by = Counter(owner(x) for x in every if x.get("by") == "auto")
+    for q in [x for x in every if x["state"] == "open"]:
+        used = used_by[owner(q)]
         # 依据是“没有依据”的（工厂自己兜底的“处理好了重试”）不自动：没有新信息的重试只是原样再错一遍
         if q["reversible"] and not q["costs_money"] and not q["options"][q["recommend"]].get("grant") and owner(q) and q["scope"] != "global" and q["basis"] != "没有依据" and used < AUTO_PER_BATCH:
             answer(project, q["id"], q["recommend"], by="auto")
+            used_by[owner(q)] += 1
             done.append(q["id"])
     return done

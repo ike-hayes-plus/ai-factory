@@ -106,7 +106,7 @@ def take(project: Path, kind: str, key: str, main: str) -> Path:
         using = {x["worktree"]: x["id"] for k in OWNERS for x in store.every(project, k) if x.get("worktree")}
         mine = next((w for w, owner in using.items() if owner == key), None)
         free = [w.name for w in sorted(folder.glob("W*")) if w.is_dir() and w.name not in using]
-        wt = folder / (mine or (free[0] if free else f"W{len(list(folder.glob('W*'))) + 1}"))
+        wt = folder / (mine or (free[0] if free else f"W{store.next_number(folder, 'W')}"))
         branch = f"factory/{key}"
         if not wt.is_dir():
             rc, out = sh(project, "worktree", "add", "-q", "--detach", str(wt), main)
@@ -199,13 +199,15 @@ def _remote(project: Path) -> str:
 
 
 def _advance(project: Path, main: str, to: str) -> str:
-    """把主分支快进到 to。主目录正好停在主分支上时连文件一起更新。"""
-    if sh(project, "merge-base", "--is-ancestor", main, to)[0] != 0:
+    """把主分支快进到 to。主目录正好停在主分支上时连文件一起更新（merge 自己会再核对一遍）；
+    不在主分支上时带着原来的位置更新，期间用户往主分支提交过的就失败，不会把它覆盖掉。"""
+    old = sh(project, "rev-parse", f"refs/heads/{main}")[1]
+    if sh(project, "merge-base", "--is-ancestor", old, to)[0] != 0:
         return f"{main} 不能快进到 {to}"
     if sh(project, "rev-parse", "--abbrev-ref", "HEAD")[1] == main:
         rc, out = sh(project, "merge", "-q", "--ff-only", to)
     else:
-        rc, out = sh(project, "update-ref", f"refs/heads/{main}", to)
+        rc, out = sh(project, "update-ref", f"refs/heads/{main}", to, old)
     return "" if rc == 0 else out
 
 
@@ -222,6 +224,13 @@ def sync_main(project: Path, main: str) -> str:
         return ""
     why = _advance(project, main, theirs)
     return why and f"本地 {main} 跟不上远程，要人来理：{why}"
+
+
+def blocking(project: Path, main: str, files: set[str]) -> list[str]:
+    """主目录正停在主分支上、又有没提交的改动碰到这些文件：合入时会改不动它们。推送之前先查，不然远程和本地会分叉。"""
+    if sh(project, "rev-parse", "--abbrev-ref", "HEAD")[1] != main:
+        return []
+    return sorted(set(changed(project)) & files)
 
 
 def merge(project: Path, main: str, branch: str) -> str:

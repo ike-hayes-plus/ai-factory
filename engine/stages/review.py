@@ -39,12 +39,14 @@ def _verdict(job, prompt: str, resume: str, step: str, name: str, runs: bool) ->
         job.wt, prompt, resume=resume, check=lambda d: [] if isinstance(d.get("blocking"), list) else ["blocking 是列表，没有阻断项就给空列表"],
         skill="review", models=job.cfg["models"], tools=session.READ_ONLY + ([f"Bash({job.cfg['run']}:*)"] if runs else []),
         limit=records.limit(job.project, step), env={"FACTORY_PROJECT": str(job.project), "FACTORY_BATCH" if step == "review" else "FACTORY_REQUIREMENT": name},
-        log=store.state(job.project) / "logs" / f"{name}-{step}-{job.id}.log", beat=lambda doing, **more: job.beat(f"评审 {doing}", **more), waited=job.waited,
+        log=store.state(job.project) / "logs" / f"{name}-{step}-{job.id}.log", beat=lambda doing, **more: job.beat(f"评审 {doing}", **more),
+        # 和整批门禁同时跑时，那边构建、排队的时间不是这个会话在等，不从它的时限里扣
+        waited=(lambda: 0.0) if (store.load(job.project, "jobs", job.id) or {}).get("concurrent") else job.waited,
         record=lambda ok, use: records.add(job.project, step=step, target=name, ok=ok, **use))
     if data:
         real = [b for b in data["blocking"] if isinstance(b, dict) and b.get("problem") and b.get("violates")]
         extra = [b.get("problem") for b in data["blocking"] if isinstance(b, dict) and b not in real]
-        for b in real:      # 记下来：哪一处被违反得最多，看得出该往项目规范里补什么
+        for b in real if not resume else []:      # 记下来：哪一处被违反得最多。只记完整通读的那一轮，复审重提的不重复计
             records.add(job.project, step="finding", target=name, violates=b["violates"])
         data = {"blocking": real, "suggestions": [s for s in [*(data.get("suggestions") or []), *extra] if s]}
     return data, sid, why
@@ -86,8 +88,8 @@ def _fix(job, batch: dict, blocking: list[dict]) -> None:
         develop.work(job, tickets[tid], message, problem, tickets[tid].get("session", ""))
 
 
-def run(job) -> None:
-    """评到没有阻断项为止。中断后从上次评到的地方接着来。"""
+def run(job, before_change=lambda: None) -> None:
+    """评到没有阻断项为止。中断后从上次评到的地方接着来。before_change 在要改代码之前调用（等同时跑的整批门禁跑完）。"""
     while True:
         batch = store.load(job.project, "batches", job.target)
         rv = batch.get("review") or {}
@@ -98,6 +100,7 @@ def run(job) -> None:
             store.change(job.project, "batches", job.target, {"review": {**rv, "passed": True}})
             return
         if rv.get("blocking"):
+            before_change()
             if rv.get("round", 0) < ROUNDS:
                 _fix(job, batch, rv["blocking"])
             elif rv.get("rescued"):

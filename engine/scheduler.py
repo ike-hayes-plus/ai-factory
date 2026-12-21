@@ -3,6 +3,7 @@
 
 作为后台服务运行：python3 engine/scheduler.py
 """
+import fcntl
 import os
 import subprocess
 import sys
@@ -52,7 +53,7 @@ def _wanted(project: Path) -> list[tuple[str, str]]:
             out.append(("check", r["id"]))
     for b in batches:
         if b["state"] == "waiting" and set(b.get("depends", [])) <= delivered:
-            b = store.change(project, "batches", b["id"], {"state": "ready"})
+            b = store.change(project, "batches", b["id"], {"state": "ready", "ready_at": time.time()})
         if b.get("pending_change"):
             if b["id"] not in asked:        # 落实没成、又问了用户的，等答完再试
                 out.append(("apply", b["id"]))
@@ -109,8 +110,35 @@ def _start(project: Path, kind: str, target: str) -> str:
     return key
 
 
+def _paths(b: dict) -> list[str]:
+    return [p.rstrip("/") for t in b.get("tickets", []) if t.get("status") != "done" for p in t.get("allowed_paths", [])]
+
+
+def _overlaps(project: Path, target: str, running: set[str]) -> bool:
+    """这一批还没做的工单，和在做的批次要改的路径有没有重叠。重叠的晚点派，合入时少冲突；只是排序，不挡着。"""
+    mine = _paths(store.load(project, "batches", target) or {})
+    theirs = [p for b in running for p in _paths(store.load(project, "batches", b) or {})]
+    return any(git.within(a, [b]) or git.within(b, [a]) for a in mine for b in theirs)
+
+
+def ready(project: Path) -> str:
+    """项目能不能派活：factory.toml 要已经提交到主分支、读得通。不能的返回原因。"""
+    try:
+        main = config.load(project)["main"]
+    except (OSError, ValueError) as e:
+        return f"factory.toml 读不通：{e}"
+    if git.sh(project, "cat-file", "-e", f"{main}:factory.toml")[0] != 0:
+        return f"factory.toml 还没提交到 {main}：工作间从 {main} 拉，里面没有它就开不了工。改好后提交"
+    return ""
+
+
+def busy(project: Path) -> int:
+    """这个项目在跑、占着名额的作业有几个。"""
+    return sum(1 for j in store.every(project, "jobs") if j["state"] in ("queued", "running") and j.get("holds_slot", True))
+
+
 def tick(project: Path, capacity: int) -> list[str]:
-    """过一遍一个项目。返回这次派了哪些作业。"""
+    """过一遍一个项目。capacity 是这个项目能用的名额（含它自己占着的）。返回这次派了哪些作业。"""
     watchdog.sweep(project)
     questions.auto(project)
     _notify(project)
@@ -120,10 +148,17 @@ def tick(project: Path, capacity: int) -> list[str]:
         return []           # 暂停了、花费到上限了，或环境、额度有问题：不派新活
     busy = {(j["kind"], j["target"]) for j in jobs}
     wanted = [w for w in _wanted(project) if w not in busy]
-    if any(j.get("waiting_since") for j in jobs):       # 构建在排队：先派不用马上构建的
-        wanted.sort(key=lambda w: w[0] in BUILDS)
+    running = {j["target"] for j in jobs if j["kind"] == "batch"}
+    queued = any(j.get("waiting_since") for j in jobs)
+    # 构建在排队：先派不用马上构建的；和在做的批次改同样文件的往后放
+    wanted.sort(key=lambda w: (queued and w[0] in BUILDS, w[0] == "batch" and _overlaps(project, w[1], running)))
     # 等通道的作业不占名额；它一等到就接着做，不用再排，所以这里只管新派的
-    started = [_start(project, kind, target) for kind, target in wanted[:max(0, capacity - sum(1 for j in jobs if j.get("holds_slot", True)))]]
+    started = []
+    for kind, target in wanted[:max(0, capacity - sum(1 for j in jobs if j.get("holds_slot", True)))]:
+        started.append(_start(project, kind, target))
+        if kind == "batch":
+            b = store.load(project, "batches", target) or {}
+            records.add(project, step="dispatch", batch=target, seconds=0, wait_seconds=round(time.time() - b.get("ready_at", time.time())))
     if today := _daily_due(project):        # 每日检查只构建和测试，不开会话，不占名额；机器忙不忙由构建通道管
         started.append(store.change(project, "jobs", _start(project, "daily", today), {"holds_slot": False})["id"])
     return started
@@ -153,14 +188,55 @@ def overview(project: Path) -> dict:
             "answer_first": best["question"] if best else ""}
 
 
+def _one_round() -> None:
+    """全部项目过一遍。名额全机共用：先数各项目占着的，剩下的轮流分，每轮从上次停下的项目接着。
+    一个项目出错不拖住别的：记成它自己的全局问题，别的照常。"""
+    global _turn
+    listed = [p for p in projects() if (p / "factory.toml").is_file()]
+    if not listed:
+        return
+    _turn %= len(listed)
+    order = listed[_turn:] + listed[:_turn]
+    _turn += 1
+    left = resources.capacity() - sum(busy(p) for p in listed)
+    for project in order:
+        try:
+            why = ready(project)
+            if why:
+                _problem(project, why)
+                continue
+            with LOCK:
+                left -= len([k for k in tick(project, left + busy(project)) if (store.load(project, "jobs", k) or {}).get("holds_slot", True)])
+        except Exception as e:      # noqa: BLE001 —— 别的项目照常跑；这个项目停下，原因写给用户
+            _problem(project, f"调度这个项目时出错：{type(e).__name__}: {e}")
+
+
+_turn = 0
+
+
+def _problem(project: Path, why: str) -> None:
+    """同样的原因只记一次。"""
+    if not any(q["scope"] == "global" and q["detail"].startswith(why[:200]) for q in questions.waiting(project)):
+        questions.hold(project, questions.Stuck(why, scope="global"))
+
+
+def _single() -> None:
+    """一台机器只跑一个调度：两个一起跑会把同一批派两次。"""
+    store.HOME.mkdir(parents=True, exist_ok=True)
+    global _LOCK_FILE
+    _LOCK_FILE = open(store.HOME / "scheduler.lock", "w")
+    try:
+        fcntl.flock(_LOCK_FILE, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("已经有一个调度在运行，这个不起了")
+
+
 def main() -> None:
+    _single()
     import web      # 页面和调度在同一个后台服务里；web 要用本文件，所以在这里才引入
     web.serve()
     while True:
-        for project in projects():
-            if (project / "factory.toml").is_file():
-                with LOCK:
-                    tick(project, resources.capacity())
+        _one_round()
         try:
             while os.waitpid(-1, os.WNOHANG)[0]:        # 收掉已经结束的作业进程
                 pass

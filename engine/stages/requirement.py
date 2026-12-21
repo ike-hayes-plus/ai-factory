@@ -7,8 +7,11 @@ import session
 import store
 
 
-def submit(project: Path, text: str) -> str:
-    return store.create(project, "requirements", "R", {"text": text.strip(), "state": "new", "submitted": store.now()})
+def submit(project: Path, text: str, redo: str = "") -> str:
+    """提一条需求。redo 是它返工的已交付需求（交付了不符合预期、回头再改的），报表里按它数返工。"""
+    if redo and (store.load(project, "requirements", redo) or {}).get("state") != "delivered":
+        raise ValueError(f"{redo} 不是已交付的需求")
+    return store.create(project, "requirements", "R", {"text": text.strip(), "state": "new", "submitted": store.now(), "redo": redo})
 
 
 def _ask(job, skill: str, prompt: str, check) -> dict:
@@ -51,14 +54,15 @@ def run(job) -> None:
         "受保护的路径（要改到的必须列进 grants 并写明 paths，没列的后面不许改）：" + "、".join(job.cfg["protected"]) if job.cfg["protected"] else "",
         "比它早提、还没交付的需求：\n" + "\n".join(others) if others else "", questions.decided(r)] if p), flaws)
     unclear = [{**u, "by": "requirement"} for u in found["unclear"]]
-    if unclear or len(found["modules"]) > 1:      # 没有歧义、只涉及一个模块的小需求不挑漏
-        missed = _ask(job, "critic", "\n\n".join([
-            f"用户提的需求：\n{r['text']}",
-            "需求职责的理解：\n无歧义：\n" + "\n".join(f"- {c}" for c in found["clear"]) + "\n有歧义、已经要问用户的：\n"
-            + "\n".join(f"- {u['point']}：{u['question']}" for u in unclear),
-            "已列出的授权：\n" + "\n".join(f"- {g['what']}" for g in found["grants"])]),
-            lambda d: [] if _points(d.get("missed")) else ["missed 每项要有 point、question、recommend、reason，没有就给空列表"])["missed"]
-        unclear += [{**m, "by": "critic"} for m in missed]
+    # 每个需求都挑漏，小需求也一样：验收场景是“做对”的依据，要有人查它覆盖了需求的每一条（规格 5.1）
+    missed = _ask(job, "critic", "\n\n".join([
+        f"用户提的需求：\n{r['text']}",
+        "需求职责的理解：\n无歧义：\n" + "\n".join(f"- {c}" for c in found["clear"]) + "\n有歧义、已经要问用户的：\n"
+        + "\n".join(f"- {u['point']}：{u['question']}" for u in unclear),
+        "验收场景（查它有没有覆盖需求的每一条；没覆盖到的也算漏问）：\n" + "\n".join(f"- {x}" for x in found["scenarios"]),
+        "已列出的授权：\n" + "\n".join(f"- {g['what']}" for g in found["grants"])]),
+        lambda d: [] if _points(d.get("missed")) else ["missed 每项要有 point、question、recommend、reason，没有就给空列表"])["missed"]
+    unclear += [{**m, "by": "critic"} for m in missed]
     store.write_text(store.state(job.project) / "scenarios" / f"{r['id']}.md", "\n".join(f"- {s}" for s in found["scenarios"]) + "\n")
     store.change(job.project, "requirements", r["id"], {
         "state": "pending", "title": found["title"], "clear": found["clear"], "unclear": unclear, "grants": found["grants"],

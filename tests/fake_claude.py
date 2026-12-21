@@ -40,7 +40,8 @@ def put(path: str, text: str, mode: str = "w") -> None:
 
 emit({"type": "assistant", "message": {"id": "m1", "usage": {"output_tokens": 3},
                                        "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/a/b.txt"}}]}})
-final = '{"blocking": [], "suggestions": []}' if role == "review" else "解决不了" if role == "architect" else "做完了"
+final = ('{"blocking": [], "suggestions": []}' if role == "review" else '{"missed": []}' if role == "critic"
+         else "解决不了" if role == "architect" else "做完了")
 for step in script[min(n, len(script)) - 1]:
     cmd, _, rest = step.partition(" ")
     if cmd == "put":
@@ -53,6 +54,10 @@ for step in script[min(n, len(script)) - 1]:
         final = rest
     elif cmd == "stop":
         final = f"做不了。\nFACTORY_STOP: {rest}"
+    elif cmd == "spam":         # 一直说个不停，直到被停掉
+        while True:
+            emit({"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": "还在说"}]}})
+            time.sleep(0.2)
     elif cmd == "hang":         # 卡在这里，直到测试放行
         (box / "pid").write_text(str(os.getpid()))
         while not (box / "go").exists():

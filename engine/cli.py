@@ -11,14 +11,17 @@
     factory budget off         不设上限
     factory notify <命令> | off   有新的事等你时运行这条命令（要说的话在环境变量 FACTORY_MESSAGE 里）；不配就不通知
     factory status
+    factory submit <需求> [--redo <已交付的需求编号>]   提一条需求；--redo 表示它是回头改那个已交付的需求
     factory todo               等你处理的：待确认的需求、待决定的问题
     factory confirm <需求编号> [回答 ...]   确认需求。有歧义的按顺序一条一个回答，不写或写 - 的按推荐
     factory answer <问题编号> <第几个选项，从 0 数> [补充说明]
     factory report             哪个模块的构建和测试慢、钱花在哪一步、评审最常指出什么
 
-todo、confirm、answer、report 针对当前目录所在的项目；不在项目里就是登记的第一个。前三个要后台服务在运行。
+submit、todo、confirm、answer、report 针对当前目录所在的项目；不在项目里就是登记的第一个。前四个要后台服务在运行。
+factory 命令由 install 放到 ~/.local/bin；没装服务时用 python3 engine/cli.py 代替。
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -35,6 +38,7 @@ import web
 
 ENGINE = Path(__file__).resolve().parent
 LABEL = "local.ai-factory"
+LAUNCHER = Path.home() / ".local/bin/factory"
 PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
 
 
@@ -74,12 +78,23 @@ def install() -> str:
 """)
     subprocess.run(["launchctl", "unload", str(PLIST)], stderr=subprocess.DEVNULL)
     rc = subprocess.run(["launchctl", "load", str(PLIST)]).returncode
-    return f"后台服务已安装并启动。页面：http://127.0.0.1:{web.PORT}" if rc == 0 else "launchctl 没有装成，看上面的报错"
+    return (f"后台服务已安装并启动。页面：http://127.0.0.1:{web.PORT}。{_launcher()}" if rc == 0
+            else "launchctl 没有装成，看上面的报错")
+
+
+def _launcher() -> str:
+    """放一个 factory 命令，说明里写的命令照敲就能用。"""
+    LAUNCHER.parent.mkdir(parents=True, exist_ok=True)
+    LAUNCHER.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{ENGINE / "cli.py"}" "$@"\n')
+    LAUNCHER.chmod(0o755)
+    on_path = str(LAUNCHER.parent) in os.environ.get("PATH", "").split(os.pathsep)
+    return f"命令 factory 放在 {LAUNCHER}" + ("" if on_path else f"；{LAUNCHER.parent} 不在 PATH 里，把它加进 shell 的配置")
 
 
 def uninstall() -> str:
     subprocess.run(["launchctl", "unload", str(PLIST)], stderr=subprocess.DEVNULL)
     PLIST.unlink(missing_ok=True)
+    LAUNCHER.unlink(missing_ok=True)
     return "后台服务已卸载。在跑的作业会做完手上的会话；项目里的状态都还在"
 
 
@@ -114,6 +129,13 @@ def _api(what: str, body: dict | None = None) -> dict:
         raise ValueError(json.loads(e.read() or b"{}").get("error") or f"服务拒绝了：{e.code}")
     except OSError:
         raise ValueError("连不上后台服务。先 factory install，或 factory run")
+
+
+def submit(args: list[str]) -> str:
+    redo = args[args.index("--redo") + 1] if "--redo" in args else ""
+    text = " ".join(a for i, a in enumerate(args) if a != "--redo" and (i == 0 or args[i - 1] != "--redo"))
+    _api("requirement", {"text": text, "redo": redo})
+    return "已提交，分析好了会出现在待确认里（factory todo）"
 
 
 def todo() -> str:
@@ -171,9 +193,10 @@ def main(argv: list[str]) -> int:
         job.service(paused=cmd == "pause")
     elif cmd == "notify" and args:
         job.service(notify="" if args == ["off"] else " ".join(args))
-    elif cmd in ("todo", "confirm", "answer"):
+    elif cmd in ("submit", "todo", "confirm", "answer"):
         try:
-            print(todo() if cmd == "todo" else confirm(args[0], args[1:]) if cmd == "confirm" else answer(args[0], args[1], " ".join(args[2:])))
+            print(submit(args) if cmd == "submit" else todo() if cmd == "todo" else confirm(args[0], args[1:]) if cmd == "confirm"
+                  else answer(args[0], args[1], " ".join(args[2:])))
         except (ValueError, IndexError) as e:
             print(e if isinstance(e, ValueError) and str(e) else __doc__)
             return 1

@@ -30,6 +30,7 @@ def view(project: Path) -> dict:
                                              "batch", "requirement", "scope")} for q in questions.waiting(project)],
         "progress": records.progress(project, lines), "stats": records.summary(project),
         "withdrawable": [r["id"] for r in reqs if requirement.can_withdraw(project, r)],
+        "delivered": [{"id": r["id"], "title": r.get("title", "")} for r in reqs if r["state"] == "delivered"],
         "working": [{"id": j["id"], "kind": j["kind"], "target": j["target"], "doing": j.get("doing", ""), "quiet": round(time.time() - j.get("beat", time.time())),
                      "queueing": bool(j.get("waiting_since"))} for j in store.every(project, "jobs") if j["state"] == "running"],
     }
@@ -39,7 +40,7 @@ def act(project: Path, what: str, body: dict) -> None:
     if what == "requirement":
         if not str(body.get("text") or "").strip():
             raise ValueError("需求不能是空的")
-        requirement.submit(project, body["text"])
+        requirement.submit(project, body["text"], str(body.get("redo") or ""))
     elif what == "confirm":
         requirement.confirm(project, body["id"], body["answers"])
     elif what == "withdraw":

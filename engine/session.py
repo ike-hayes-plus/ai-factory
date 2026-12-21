@@ -19,6 +19,8 @@ STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", 
             "backend": "cheap", "frontend": "cheap"}       # 各职责默认用强模型还是省的（规格第 3 节）
 EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责：只能通过工厂的入口跑测试
 READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)"]
+BEAT_SECONDS = 30       # 在做的事没变时，隔多久报一次还活着
+GUARDED = ("Bash", "Read", "Grep", "Glob", "Edit", "MultiEdit", "Write", "NotebookEdit")    # 过护栏的工具：读的查路径，写的只许写自己的工作间
 RETRY_SECONDS = int(os.environ.get("FACTORY_RETRY_SECONDS") or 60)
 # 连不上或额度用完时命令行报的错：等恢复就行。登录失效、参数不对不在内，等也没用
 UNREACHABLE = re.compile(r"^API Error: (?:.*\b(?:Can't reach|Unable to connect|Connection error|Connection closed|timed out|overloaded"
@@ -91,10 +93,12 @@ def _system(skill: str) -> str:
     return (FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + (FACTORY / f"skills/{skill}/SKILL.md").read_text(encoding="utf-8")
 
 
-def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit: int, env: dict, resume: str, beat, waited) -> tuple[int, str, dict]:
+def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit: int, env: dict, resume: str, beat, waited,
+          trace) -> tuple[int, str, dict]:
+    """跑一次命令行。每行原样写进 trace，中途被停掉也留得下对话。"""
     if not shutil.which("claude"):
         return 127, "找不到 claude 命令，先安装并登录 Claude Code 命令行", {}
-    guard = {"hooks": {"PreToolUse": [{"matcher": "Bash|Read|Grep|Glob", "hooks": [{"type": "command", "command": f"python3 {FACTORY / 'hooks/guard.py'}"}]}]}}
+    guard = {"hooks": {"PreToolUse": [{"matcher": "|".join(GUARDED), "hooks": [{"type": "command", "command": f"python3 {FACTORY / 'hooks/guard.py'}"}]}]}}
     cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
            "--strict-mcp-config",      # 无人值守时不连外部连接器
            "--disable-slash-commands",     # 用户装的技能一概不带：要用的那一个由工厂放进提示
@@ -117,20 +121,26 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
     threading.Thread(target=pump, daemon=True).start()
     s, timed_out, ended, base = _Stream(), False, False, waited()
     beat(s.doing, pid=p.pid)
+    told, told_at = s.doing, time.time()
     try:
         while True:
-            beat(s.doing)
+            # 在做的事变了才报；没变的隔一阵报一次，让看门狗知道还活着。每报一次要写一次盘
+            if s.doing != told or time.time() - told_at > BEAT_SECONDS:
+                beat(s.doing)
+                told, told_at = s.doing, time.time()
             try:
                 line = lines.get(timeout=2)
             except queue.Empty:
-                if time.time() - started - (waited() - base) > limit:      # 排队等构建的时间不算
-                    timed_out = True
-                    break
-                continue
+                line = ""
             if line is None:
                 ended = True
                 break
-            s.feed(line)
+            if line:
+                trace.write(line + "\n")
+                s.feed(line)
+            if time.time() - started - (waited() - base) > limit:      # 每行都比一次：一直有输出的也会超时。排队等构建的时间不算
+                timed_out = True
+                break
     finally:
         if not ended:       # 超时或引擎被中断：连它起的构建一起停掉
             for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
@@ -152,9 +162,12 @@ def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], li
         env: dict | None = None, resume: str = "") -> tuple[int, str, dict]:
     """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做。超时是 124，没装命令行是 127。
     连不上或额度用完时原地等恢复（页面顶部会显示）；连不上的等到上限还不恢复抛出 Stuck。"""
-    model, offline, since = str(models.get(STRENGTH[skill]) or ""), False, 0.0
+    model, offline, since, spent = str(models.get(STRENGTH[skill]) or ""), False, 0.0, []
+    log.parent.mkdir(parents=True, exist_ok=True)
+    trace = open(log, "w", encoding="utf-8")
     while True:
-        rc, out, use = _once(wt, prompt, skill, model, tools, limit, env or {}, resume, beat, waited)
+        rc, out, use = _once(wt, prompt, skill, model, tools, limit, env or {}, resume, beat, waited, trace)
+        spent.append(use)
         used_up = bool(USED_UP.search(out.strip()))
         if rc in (0, 124, 127) or not (used_up or UNREACHABLE.search(out.strip())):
             break
@@ -166,8 +179,10 @@ def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], li
         if use["tools"] and use["session"]:     # 已经动过手的接着那次对话，不从头来
             prompt, resume = CONTINUE, use["session"]
         time.sleep(RETRY_SECONDS)
-    log.parent.mkdir(parents=True, exist_ok=True)
-    log.write_text(f"退出码 {rc}{'（中途断过网）' if offline else ''}\n\n{out}\n", encoding="utf-8")
+    with trace:
+        trace.write(f"\n退出码 {rc}{'（中途断过网）' if offline else ''}\n\n{out}\n")
+    # 断网重试前几次也花了钱，都算上
+    use = {**use, **{k: sum(u.get(k) or 0 for u in spent) for k in ("input_tokens", "output_tokens", "cost", "seconds")}}
     return rc, out, use
 
 
