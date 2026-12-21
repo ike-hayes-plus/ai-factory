@@ -220,12 +220,12 @@ async function refresh() {
   $("requirements").replaceChildren(table(["需求", "状态", "完成", "预计剩余", ""],
     s.progress.requirements.map(x => [`${x.id} ${x.title}`, STATES[x.state] + (x.note ? `：${x.note.slice(0, 80)}` : ""), `${x.done} / ${x.total}`, duration(x.left), withdraw(x.id)])));
   const stats = Object.fromEntries(s.stats.map(x => [x.batch, x]));
-  $("batches").replaceChildren(table(["批次", "状态", "完成", "预计剩余", "已用", "排队占比", "一次通过", "额度"],
+  $("batches").replaceChildren(table(["批次", "状态", "完成", "预计剩余", "已用", "排队占比", "一次通过", "额度", "评审的建议（没要求改，要做就提一条需求）"],
     s.progress.batches.map(b => {
       const t = stats[b.id] || {};
       return [`${b.id} ${b.title}`, STATES[b.state] + (b.note ? `：${b.note.slice(0, 80)}` : ""), `${b.done} / ${b.total}`, duration(b.left),
               t.seconds ? duration(t.seconds) : "—", t.seconds ? Math.round(t.wait_share * 100) + "%" : "—",
-              t.tickets ? `${t.first_pass} / ${t.tickets}` : "—", t.cost ? "$" + t.cost.toFixed(2) : "—"];
+              t.tickets ? `${t.first_pass} / ${t.tickets}` : "—", t.cost ? "$" + t.cost.toFixed(2) : "—", b.suggestions.join("；") || "—"];
     })));
 }
 

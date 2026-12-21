@@ -718,10 +718,12 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual((r["state"], r["unclear"][0]["answer"], q["state"], q["note"], cli.todo()), ("confirmed", "按时间", "answered", "照 这个", "没有等你处理的事"))
         self.assertEqual(cli.main(["answer", qid, "0"]), 1)                             # 答过的不能再答
         records.add(self.repo, step="test", module="app", ok=True, skipped=False, seconds=120, wait_seconds=60)
-        records.add(self.repo, step="ticket", ok=True, cost=1.5)
+        records.add(self.repo, step="ticket", ok=True, cost=1.5, seconds=60, attempt=1)
         records.add(self.repo, step="finding", violates="CLAUDE.md 不写空方法")
+        store.change(self.repo, "batches", "B1", {"review": {"blocking": [], "suggestions": ["两处写法可以合成一处"]}})
+        self.assertEqual(records.progress(self.repo, 1)["batches"][0]["suggestions"], ["两处写法可以合成一处"])
         report = records.report(self.repo)
-        for part in ("app test 1 0 0 2.0 分 2.0 分 1.0 分", "ticket 1.50", "1 CLAUDE.md 不写空方法"):
+        for part in ("app test 1 0 0 2.0 分 2.0 分 1.0 分", "ticket 1.50", "1 CLAUDE.md 不写空方法", "B1 两处写法可以合成一处"):
             self.assertIn(part, report)
 
     def test_weekly_budget(self):

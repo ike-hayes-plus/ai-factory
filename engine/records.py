@@ -66,6 +66,7 @@ def progress(project: Path, lines: int) -> dict:
                     else "doing" if t["status"] == "doing" and b["state"] == "running" else "todo"} for t in b["tickets"]]
         done = sum(t["status"] == "done" for t in tickets)
         batches.append({"id": b["id"], "title": b.get("title", ""), "requirement": b.get("requirement", ""), "state": b["state"], "note": b.get("note", ""),
+                        "suggestions": (b.get("review") or {}).get("suggestions") or [],      # 评审没要求改、留给用户定的
                         "done": done, "total": len(tickets), "left": (len(tickets) - done) * ticket, "tickets": tickets})
     total = lambda rows: {"done": sum(r["done"] for r in rows), "total": sum(r["total"] for r in rows), "left": round(sum(r["left"] for r in rows) / max(1, lines))}
     count = lambda values: {v: values.count(v) for v in dict.fromkeys(values)}
@@ -94,6 +95,8 @@ def report(project: Path) -> str:
               for (m, k), s in sorted(runs.items(), key=lambda x: -x[1]["seconds"])]
     lines += ["花费（折合美元）：步骤 金额"] + [f"  {k} {v:.2f}" for k, v in cost.most_common() if v]
     lines += ["评审指出最多的（值得写进项目规范的）：次数 违反了哪一处"] + [f"  {n} {v}" for v, n in found.most_common(10)]
+    lines += ["评审的建议（没要求改，要做就提一条需求）："]
+    lines += [f"  {b['id']} {s}" for b in store.every(project, "batches") for s in (b.get("review") or {}).get("suggestions") or []]
     return "\n".join(lines)
 
 
