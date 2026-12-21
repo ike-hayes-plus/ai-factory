@@ -70,7 +70,12 @@ def resolve(job, files: list[str]) -> str:
     rc, _, _ = _session(job, "\n\n".join(p for p in [
         "变基到主分支时这些文件有冲突，自动合不了：" + "、".join(files),
         "两边的意图都要保留：读冲突标记两边的内容和各自的提交，改成两边的功能都在的样子，去掉冲突标记。"
-        "两边在业务上互相矛盾、不能都保留的，不要硬合，说明矛盾在哪。", questions.decided(owner)] if p), "resolve")
+        "两边在业务上互相矛盾、不能都保留的，不要硬合，说明矛盾在哪。只改这几个文件；不用执行 git add 和接着变基，引擎来做。",
+        questions.decided(owner)] if p), "resolve")
+    # 顺手改了别的文件的不要：留着没暂存的改动，变基接不下去
+    stray = [f for f in git.sh(job.wt, "diff", "--name-only")[1].splitlines() if f.strip() and f not in files]
+    if stray:
+        git.sh(job.wt, "checkout", "--", *stray)
     # 一边删了一边改了的、二进制的没有冲突标记，光看标记会当成合好了、丢掉一边：没动过的一律不算合好
     left = [f for f in files if rc != 0 or marked(read(f)) or read(f) == before[f]]
     if left:

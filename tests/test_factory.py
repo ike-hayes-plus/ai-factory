@@ -437,6 +437,14 @@ class FactoryTest(unittest.TestCase):
         store.change(self.repo, "jobs", key, {"state": state, "pid": p.pid, **more})
         return key
 
+    def test_conflict_resolved_by_architect(self):
+        """两边改到同一处、自动合不了：交给架构合；它顺手改的别的文件不要，变基照样接得下去。"""
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/list.txt 我改的", "selftest", "remote app/src/list.txt 别人加的"]),
+                                    architect_script=[["put app/src/list.txt 合好的", "append factory.toml # 顺手改的"]]))
+        self.assertEqual((b["state"], b["note"]), ("delivered", ""))
+        self.assertEqual(git(self.remote, "show", "main:app/src/list.txt").strip(), "合好的")
+        self.assertNotIn("顺手改的", git(self.remote, "show", "main:factory.toml"))
+
     def test_conflict_without_markers(self):
         """主分支改了、本批删了同一个文件：没有冲突标记，架构没处理就不算合好，搁置问用户，本批的提交不丢。"""
         key = self.batch(ticket("T1", ["hang", "put app/src/b.txt 好", "selftest"]))
