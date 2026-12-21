@@ -1,13 +1,18 @@
 """交付一批（规格 6.10，结构 7.5）：整批门禁，占合入通道，跟上主分支，变基，再验，推送，合入。"""
+import os
+import subprocess
+
 import channels
 import gate
 import git
 import questions
+import records
 import store
 from stages import design, develop
 
 PUSHES = 3      # 推送被拒（远程比本地新）最多重来几次
 GATE_FIXES = 3      # 整批门禁没过，架构最多修几次（规格 6.4）
+AFTER_MERGE_SECONDS = 1800      # 合入后命令最长跑多久
 REBASE_FIXES = 2    # 变基后整批门禁没过，架构当场修几次
 
 
@@ -54,6 +59,23 @@ def _rebased(job, base: str) -> bool:
     return False
 
 
+def _after_merge(job) -> str:
+    """项目配了合入后命令的（比如把新构件装给依赖本项目的别的项目用），占着合入通道在主目录里跑，一批接一批按顺序。
+    没成只告诉用户，不撤回合入：代码已经评审、验过了。返回要用户留意的事。"""
+    command = job.cfg["after_merge"]
+    if not command:
+        return ""
+    job.beat("合入后命令")
+    try:
+        p = subprocess.run(["bash", "-c", command], cwd=job.project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           timeout=AFTER_MERGE_SECONDS, env={**os.environ, "FACTORY_BATCH": job.target})
+        ok, out = p.returncode == 0, p.stdout
+    except subprocess.TimeoutExpired as e:
+        ok, out = False, f"超过 {AFTER_MERGE_SECONDS} 秒，已停掉\n{e.stdout or ''}"
+    records.add(job.project, step="after_merge", batch=job.target, ok=ok)
+    return "" if ok else f"合入后命令没成：{str(out)[-1000:]}"
+
+
 def run(job) -> tuple[bool, str]:
     """返回 (交付了没有, 要用户留意的事)。没交付是因为代码又改过，要重新评审；交付不了抛出 Stuck。"""
     if not _verified(job, "整批门禁"):
@@ -71,7 +93,7 @@ def land(job, verified=lambda base: True) -> tuple[bool, str]:
             if why:
                 raise questions.Stuck(why, scope="global")
             if git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", main)[0] == 0:
-                return True, ""         # 上次推送成功后、记账前断的：主分支上已经有了
+                return True, _after_merge(job)      # 上次合入后、记账前断的：主分支上已经有了，合入后命令补跑一次
             job.beat("变基")
             base = git.sh(job.wt, "merge-base", "HEAD", main)[1].strip()
             why = git.rebase(job.wt, main, lambda files: design.resolve(job, files))
@@ -86,5 +108,6 @@ def land(job, verified=lambda base: True) -> tuple[bool, str]:
             why = git.merge(job.project, main, branch)
             if why:
                 raise questions.Stuck(f"合入 {main} 没成：{why}", scope="global")
-            return True, f"已合入本地 {main}，但推送远程失败：{out}" if state == "failed" else ""
+            notes = [f"已合入本地 {main}，但推送远程失败：{out}" if state == "failed" else "", _after_merge(job)]
+            return True, "；".join(n for n in notes if n)
     raise questions.Stuck(f"推送被拒了 {PUSHES} 次：远程一直有新提交")

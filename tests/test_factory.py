@@ -612,6 +612,17 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual((b["state"], b["note"], git(self.remote, "rev-parse", "main")), ("delivered", "", before))
         self.assertEqual(git(self.repo, "log", "--format=%s", "-1", "main").strip(), "T1: 工单 T1")
 
+    def test_after_merge(self):
+        """合入后命令在主目录里跑，拿得到批次号；没成只告诉用户，不撤回合入。"""
+        self.configure(TOML.replace("main = \"main\"\n", 'main = "main"\nafter_merge = \'git log -1 --format=%s >> "$BOX/merged"; echo "$FACTORY_BATCH" >> "$BOX/merged"\'\n'))
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
+        self.assertEqual((b["state"], b["note"], self.lines("merged")), ("delivered", "", ["T1: 工单 T1", "B1"]))
+        self.configure(TOML.replace("main = \"main\"\n", 'main = "main"\nafter_merge = "echo 装不上; exit 1"\n'))
+        b = self.run_job(self.batch(ticket("T2", ["put app/src/b.txt 好", "selftest"])))
+        self.assertEqual(b["state"], "delivered")
+        self.assertIn("合入后命令没成", b["note"])
+        self.assertIn("装不上", b["note"])
+
     def test_only_affected_downstream(self):
         """整批门禁：依赖本批改动的模块里，提到了本批改过的已有文件的才一起验；没提到的不构建也不测。"""
         for name, text in (("web", "页面用到 list 这个文件\n"), ("mail", "和它没关系\n")):

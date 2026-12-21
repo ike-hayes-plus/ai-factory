@@ -16,7 +16,7 @@ def load(root: Path) -> dict:
         if missing:
             raise ValueError(f"factory.toml：模块 {name} 依赖的 {missing} 没有声明")
     return {"main": raw.get("main", "main"), "modules": modules, "models": {**MODELS, **raw.get("models", {})}, "run": raw.get("run", ""),
-            "push": bool(raw.get("push", False)), "protected": [str(p) for p in raw.get("protected", [])]}
+            "push": bool(raw.get("push", False)), "after_merge": raw.get("after_merge", ""), "protected": [str(p) for p in raw.get("protected", [])]}
 
 
 def owner(cfg: dict, path: str) -> str | None:
