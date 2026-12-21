@@ -1,5 +1,6 @@
 """页面（规格第 4 节）：提需求、待确认需求池、待决策问题池、进度和交付。只在本机开放。"""
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +15,7 @@ import scheduler
 import store
 from stages import requirement
 
-PORT = 8765
+PORT = int(os.environ.get("FACTORY_PORT") or 8765)      # 同一台机器上另开一份工厂时换个端口，和 FACTORY_HOME 一起用
 
 
 def view(project: Path) -> dict:
