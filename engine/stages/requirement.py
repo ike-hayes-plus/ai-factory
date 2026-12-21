@@ -32,7 +32,7 @@ def _points(items) -> bool:
 def run(job) -> None:
     """分析一个需求，放进待确认池。"""
     r, modules = store.load(job.project, "requirements", job.target), job.cfg["modules"]
-    earlier = {x["id"] for x in store.every(job.project, "requirements") if x["id"] < r["id"]}
+    earlier = {x["id"] for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"])}
 
     def flaws(d: dict) -> list[str]:
         strings = lambda v: isinstance(v, list) and all(isinstance(s, str) and s.strip() for s in v)

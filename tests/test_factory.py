@@ -84,6 +84,8 @@ class FactoryTest(unittest.TestCase):
         os.environ.update(BOX=str(self.box), FACTORY_HOME=str(self.box / "home"))
         store.HOME = self.box / "home"
         self.env = dict(os.environ)
+        load, resources.load_percent = resources.load_percent, lambda: 50      # 机器真实的负载忽高忽低：通道的用例不受它影响
+        self.addCleanup(lambda: setattr(resources, "load_percent", load))
 
     def batch(self, *tickets: dict, **scripts) -> str:
         store.save(self.repo, "batches", "B1", {"id": "B1", "state": "ready", "tickets": list(tickets), **scripts})
@@ -125,6 +127,8 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(b["state"], "delivered")
         self.assertEqual(self.lines("calls"), ["T1 new", "T1 resume", "review new"])
         self.assertEqual(b["tickets"][0]["attempts"], 2)
+        # 接着同一个对话做时命令行报的是累计用量（假 claude 也这样报）：两次各 0.5，不是 0.5 + 1.0
+        self.assertEqual(sum(r.get("cost", 0) for r in records.rows(self.repo) if r["step"] == "ticket"), 1.0)
 
     def test_same_error_goes_up(self):
         """同一个错连续出现，不等修满 3 次就交给架构；架构也解决不了的进待决策池，本批搁置，半截改动存成补丁撤出工作间。"""
@@ -660,17 +664,23 @@ class FactoryTest(unittest.TestCase):
         self.assertNotIn("库没编过", text)
 
     def test_whole_gate_fixed_in_rounds(self):
-        """整批门禁没过：架构修，每次的错不一样就接着修（最多 3 次），修好就交付，不一次没过就找用户。"""
-        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\nquick = "true"\ntest = \'cat src/a.txt; ! grep -rq 坏 src\'\n')
-        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 坏一", "selftest"]),
-                                    architect_script=[["put app/src/a.txt 坏二"], ["put app/src/a.txt 好"]]))
+        """整批门禁没过（下游模块的测试）：架构修，每次的错不一样就接着修（最多 3 次），修好就交付，不一次没过就找用户。"""
+        (self.repo / "web").mkdir()
+        (self.repo / "web/page.txt").write_text("用到 list\n")
+        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\ntest = "true"\n'
+                       '\n[modules.web]\npath = "web"\ndeps = ["app"]\ntest = \'cat ../app/src/list.txt; ! grep -rq 坏 ../app/src\'\n')
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/list.txt 坏一", "selftest"]),
+                                    architect_script=[["put app/src/list.txt 坏二"], ["put app/src/list.txt 好"]]))
         self.assertEqual((b["state"], b["gate_fixes"]["count"]), ("delivered", 2))
-        self.assertEqual(git(self.remote, "show", "main:app/src/a.txt"), "好\n")
+        self.assertEqual(git(self.remote, "show", "main:app/src/list.txt"), "好\n")
 
     def test_whole_gate_same_error_goes_up(self):
         """整批门禁修完还是同一个错：不等次数用完，停下问用户。"""
-        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\nquick = "true"\ntest = \'cat src/a.txt; ! grep -rq 坏 src\'\n')
-        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 坏", "selftest"]), architect_script=[["put app/src/b.txt 别的"]]))
+        (self.repo / "web").mkdir()
+        (self.repo / "web/page.txt").write_text("用到 list\n")
+        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\ntest = "true"\n'
+                       '\n[modules.web]\npath = "web"\ndeps = ["app"]\ntest = \'cat ../app/src/list.txt; ! grep -rq 坏 ../app/src\'\n')
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/list.txt 坏", "selftest"]), architect_script=[["put app/src/b.txt 别的"]]))
         self.assertEqual((b["state"], b["gate_fixes"]["count"]), ("held", 1))
         self.assertIn("同一个错连续出现", b["note"])
 
@@ -721,12 +731,12 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(locked(["docs/api/a.md", "docs/api/b.md"]), ["docs/api/b.md"])
 
     def test_quick_for_tickets(self):
-        """模块配了快测：工单用快测，整批才跑整套测试。快测读得到这次改了哪些文件；上次没过的，下一次读得到那次的输出。"""
+        """模块配了快测：工单和整批都用快测（改了什么测什么），整套测试由每日检查兜底。快测读得到这次改了哪些文件；上次没过的，下一次读得到那次的输出。"""
         (self.box / "quick.sh").write_text('echo quick >> "$BOX/quick"; cat "$FACTORY_CHANGED" >> "$BOX/changed"\n'
                                            'test -z "$FACTORY_LAST_FAILURE" || grep -c 坏 "$FACTORY_LAST_FAILURE" >> "$BOX/again"\n! grep -r 坏 src\n')
         self.configure(TOML + 'quick = \'bash "$BOX/quick.sh"\'\n')
         b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 坏"], ["put app/src/a.txt 好", "selftest"])))
-        self.assertEqual((b["state"], self.lines("quick"), self.lines("runs")), ("delivered", ["quick", "quick"], ["run"]))
+        self.assertEqual((b["state"], self.lines("quick"), self.lines("runs")), ("delivered", ["quick", "quick"], []))
         self.assertEqual((set(self.lines("changed")), self.lines("again")), ({"app/src/a.txt"}, ["1"]))
 
     def test_build_lanes(self):
@@ -1022,21 +1032,127 @@ class FactoryTest(unittest.TestCase):
             store.change(self.repo, "requirements", "R-001", {"state": "x"})
         self.assertEqual((bad.read_text(), [r["id"] for r in store.every(self.repo, "requirements")]), ("{坏了", ["R-002", "R-004"]))
 
-    def test_global_files(self):
-        """声明成全局的文件（根构建配置）改了，所有模块都重验；没声明的根目录文件（文档）改了不触发。"""
+    def test_shared_files(self):
+        """不属于任何模块的非文档文件（根构建配置）默认算影响全部模块：进每个模块的指纹；整批门禁说不清影响哪些时停下问用户，
+        不自己跑全量，问题不自动按推荐定；用户同意了才验全部。文档改了不触发。"""
         (self.repo / "pom.xml").write_text("<project/>\n")
         (self.repo / "README.md").write_text("说明\n")
-        self.configure('global_files = ["pom.xml"]\n' + TOML)
+        (self.repo / "lib").mkdir()
+        (self.repo / "lib/a.txt").write_text("有\n")
+        self.configure(TOML + '\n[modules.lib]\npath = "lib"\ntest = \'echo lib >> "$BOX/runs"\'\n')
         cfg = config.load(self.repo)
         first = build.fingerprint(self.repo, cfg, "app", "test")
         (self.repo / "README.md").write_text("改了说明\n")
-        build.forget(self.repo)
         self.assertEqual(build.fingerprint(self.repo, cfg, "app", "test"), first)
         self.assertEqual(gate.check(self.repo, self.repo, {"README.md"}, allowed=["README.md"]), (True, "没有改到需要构建或测试的模块"))
         (self.repo / "pom.xml").write_text("<project>改了</project>\n")
-        ok, text = gate.check(self.repo, self.repo, {"pom.xml"}, allowed=["pom.xml"])
-        self.assertEqual((ok, self.lines("runs")), (True, ["run"]))
         self.assertNotEqual(build.fingerprint(self.repo, cfg, "app", "test"), first)
+        self.assertEqual(gate.check(self.repo, self.repo, {"pom.xml"}, allowed=["pom.xml"]), (True, "没有改到需要构建或测试的模块"))     # 工单不铺开
+        with self.assertRaises(questions.Stuck) as e:
+            gate.check(self.repo, self.repo, {"pom.xml"}, whole=True)
+        self.assertTrue(any("wide" in o for o in e.exception.draft["options"]) and not questions.flaws(e.exception.draft))
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "held", "tickets": []})
+        store.write_json(store.state(self.repo) / "settings.json", {"auto_recommend": True})
+        qid = questions.hold(self.repo, e.exception, batch="B1")
+        self.assertEqual(questions.auto(self.repo), [])                          # 要不要跑全量不替用户定
+        questions.answer(self.repo, qid, 0)
+        wide = [d["wide"] for d in store.load(self.repo, "batches", "B1")["decisions"]]
+        self.assertEqual(gate.check(self.repo, self.repo, {"pom.xml"}, whole=True, wide=wide[-1])[0], True)
+        self.assertEqual(sorted(self.lines("runs")), ["lib", "run"])
+        self.configure('scope = "echo app"\n' + TOML + '\n[modules.lib]\npath = "lib"\ntest = \'echo lib >> "$BOX/runs"\'\n')
+        (self.box / "runs").unlink()
+        (self.repo / "pom.xml").write_text("<project>又改了</project>\n")
+        self.assertEqual(gate.check(self.repo, self.repo, {"pom.xml"}, whole=True)[0], True)    # 范围命令说只影响 app：不问
+        self.assertEqual(self.lines("runs"), ["run"])
+
+    def test_whole_repo_module(self):
+        """模块路径写成 "." 就是整个仓库：改哪都归它，指纹跟着变。"""
+        self.configure(TOML.replace('path = "app"', 'path = "."'))
+        cfg = config.load(self.repo)
+        first = build.fingerprint(self.repo, cfg, "app", "test")
+        (self.repo / "app/src/list.txt").write_text("改了\n")
+        self.assertEqual((config.owner(cfg, "app/src/list.txt"), build.fingerprint(self.repo, cfg, "app", "test") != first), ("app", True))
+
+    def test_renamed_counts_both(self):
+        """本批把文件从一个模块挪到另一个：两个模块都要验。"""
+        git(self.repo, "checkout", "-qb", "factory/B1")
+        (self.repo / "lib").mkdir()
+        git(self.repo, "mv", "app/src/list.txt", "lib/list.txt")
+        git(self.repo, "commit", "-qm", "挪")
+        self.assertEqual(engine_git.batch_files(self.repo, "main"), {"app/src/list.txt", "lib/list.txt"})
+
+    def test_failed_build_forgets_products(self):
+        """构建到一半没过：本工作间的产物记录作废，内容改回去也要重新构建，不拿半新半旧的产物接着用。"""
+        self.configure(TOML + 'build = \'echo b >> "$BOX/builds"; ! grep -rq 坏 src\'\n')
+        cfg = config.load(self.repo)
+        build.run(self.repo, self.repo, cfg, "app", "build")
+        (self.repo / "app/src/list.txt").write_text("坏\n")
+        build.run(self.repo, self.repo, cfg, "app", "build")
+        (self.repo / "app/src/list.txt").write_text("原有\n")
+        self.assertFalse(build.run(self.repo, self.repo, cfg, "app", "build")[2])        # 没跳过
+        self.assertEqual(len(self.lines("builds")), 3)
+
+    def test_assertions_kept(self):
+        """开发为过门禁改掉已有的测试断言，程序拦下；工单写明这条旧行为要变的放行。本批新加的断言不算已有的。"""
+        (self.repo / "app/tests").mkdir()
+        (self.repo / "app/tests/test_list.py").write_text("def test_a():\n    assert f() == 1\n")
+        self.configure(TOML)
+        (self.repo / "app/tests/test_list.py").write_text("def test_a():\n    assert f() == 2\n")
+        ok, text = gate.check(self.repo, self.repo, {"app/tests/test_list.py"}, allowed=["app/"])
+        self.assertIn("已有的测试断言", text)
+        self.assertTrue(gate.check(self.repo, self.repo, {"app/tests/test_list.py"}, allowed=["app/"], assertions=["app/tests/test_list.py"])[0])
+        (self.repo / "app/tests/test_new.py").write_text("def test_b():\n    assert g()\n")
+        self.assertTrue(gate.check(self.repo, self.repo, {"app/tests/test_new.py"}, allowed=["app/"])[0])
+
+    def test_reaping_is_left_to_owner(self):
+        """看门狗看进程活没活着时不替别人收进程：别的线程等着的测试命令照样拿到它真实的退出码。"""
+        codes = []
+        for _ in range(5):
+            p = subprocess.Popen(["sh", "-c", "sleep 0.2; exit 1"])
+            stop = threading.Event()
+            spy = threading.Thread(target=lambda: [watchdog.living([p.pid]) for _ in iter(lambda: stop.is_set(), True)], daemon=True)
+            spy.start()
+            codes.append(p.wait())
+            stop.set()
+            spy.join()
+        self.assertEqual(codes, [1] * 5)
+
+    def test_beat_keeps_build_deadline(self):
+        """有构建在跑时报动静不把截止时间提前：和评审同时跑的整批门禁跑得比评审久，不会被当成失联。"""
+        key = job.new(self.repo, "batch", "B1")
+        sleeper = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(sleeper.kill)
+        far = time.time() + 3600
+        store.change(self.repo, "jobs", key, {"building": {"pid": sleeper.pid, "since": time.time()}, "deadline": far})
+        job.Job(self.repo, key).beat("等整批门禁跑完")
+        self.assertEqual(store.load(self.repo, "jobs", key)["deadline"], far)
+
+    def test_rows_threads(self):
+        """记录文件被几个线程同时读：读出来的行数不变，不重复。"""
+        f = self.box / "rows.jsonl"
+        f.write_text("".join(json.dumps({"n": i}) + "\n" for i in range(5000)))
+        ts = [threading.Thread(target=store.rows, args=(f,)) for _ in range(4)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(len(store.rows(f)), 5000)
+
+    def test_unexpected_error_asks(self):
+        """作业出了意料之外的错：直接交给用户，写明错在哪、日志在哪；不当成失联原样重来，也不计处置次数。"""
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "ready", "tickets": "坏了"})
+        key = job.new(self.repo, "batch", "B1")
+        self.start(key).wait(60)
+        b = store.load(self.repo, "batches", "B1")
+        q = store.load(self.repo, "questions", b["question"])
+        self.assertEqual((b["state"], b.get("strikes", 0)), ("held", 0))
+        self.assertIn(f"logs/{key}.log", q["detail"])
+        self.assertEqual(scheduler.tick(self.repo, 1), [])
+
+    def test_missing_tool_is_environment(self):
+        """命令找不到（后台服务的环境里缺 mvn 这类）：算环境坏了，不让开发为它改代码。"""
+        self.configure(TOML + 'lint = "no-such-tool-xyz --check"\n')
+        with self.assertRaises(questions.Stuck) as e:
+            build.run(self.repo, self.repo, config.load(self.repo), "app", "lint")
+        self.assertEqual(e.exception.scope, "global")
 
     def test_downstream_always_built(self):
         """整批门禁：依赖本批模块的下游一律构建；测试只跑提到了改过的文件名的，常见的名字不算。"""
@@ -1108,6 +1224,10 @@ class FactoryTest(unittest.TestCase):
         read = subprocess.run([sys.executable, str(SRC / "hooks/guard.py")], text=True, stderr=subprocess.DEVNULL,
                               input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": "/p/.factory/scenarios/R-001.md"}}))
         self.assertEqual(read.returncode, 2)                                        # 验收场景谁都不许自己读
+        for path, code in (("/p/.env", 2), ("/p/conf/.env.local", 2), ("/p/certs/server.pem", 2), ("/home/u/.ssh/id_rsa", 2), ("/p/.env.example", 0)):
+            secret = subprocess.run([sys.executable, str(SRC / "hooks/guard.py")], text=True, stderr=subprocess.DEVNULL,
+                                    input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": path}}))
+            self.assertEqual(secret.returncode, code, path)                         # 密钥文件不许读
         for bad in ("git push origin main", "cd x && git push -f", "git -C . push origin HEAD:main", "git reset --hard HEAD~1", "rm -rf ~", "rm -rf /", "mysql -e 'DROP TABLE t'"):
             self.assertEqual(rc(bad), 2, bad)
         for fine in ("rm -rf target", "git status", "mvn -q test", "git log --oneline", "git log --grep push"):

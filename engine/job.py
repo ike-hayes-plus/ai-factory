@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import config
@@ -34,7 +35,10 @@ class Job:
     def beat(self, doing: str, pid: int = 0, within: int = ALIVE) -> None:
         """报动静：在做什么。within 秒内没有下一次动静就算失联；pid 是刚起的子进程，记下来，处置时一起结束。"""
         def edit(j: dict) -> None:
-            j.update(doing=doing, beat=time.time(), deadline=time.time() + within)
+            # 有构建在跑时，它的截止时间按命令的时限算，报动静不把它提前（和评审同时跑的整批门禁就是这样）
+            building = j.get("building") or {}
+            later = j.get("deadline", 0) if building and watchdog.alive(building.get("pid")) else 0
+            j.update(doing=doing, beat=time.time(), deadline=max(time.time() + within, later))
             if j.get("waiting_since") and not watchdog.queueing(j):      # 会话里排队的自测被停掉了，没人在排了：收回名额，重新计时
                 j.update(holds_slot=True, waited=j.get("waited", 0) + time.time() - j["waiting_since"], waiting_since=0)
             if pid:
@@ -68,15 +72,24 @@ def new(project: Path, kind: str, target: str) -> str:
     return store.create(project, "jobs", "J", {"kind": kind, "target": target, "state": "queued", "holds_slot": True, "waited": 0, "created": time.time()})
 
 
+def _unexpected(job: Job, error: BaseException) -> questions.Stuck:
+    """作业出了意料之外的错：确定还会再出，不当成失联让看门狗原样重来，直接交给用户，写明错在哪、日志在哪。"""
+    if isinstance(error, questions.Stuck):
+        return error
+    tail = "".join(traceback.format_exception(error))[-1500:]
+    return questions.Stuck(f"{job.kind} 作业出了意料之外的错（日志 .factory/logs/{job.id}.log）：\n{tail}")
+
+
 def _on_batch(job: Job, stage) -> tuple[bool, str]:
     """在批次的工作间里跑一段；卡住的进待决策池，这一批搁置。"""
     project, key = job.project, job.target
-    job.wt = git.take(project, "batches", key, job.cfg["main"])
-    job.cfg = config.load(job.wt)
-    git.sh(job.wt, "rebase", "--abort")         # 上次变基到一半断的，退回去重来
     try:
+        job.wt = git.take(project, "batches", key, job.cfg["main"])
+        job.cfg = config.load(job.wt)
+        git.sh(job.wt, "rebase", "--abort")         # 上次变基到一半断的，退回去重来
         return True, stage() or ""
-    except questions.Stuck as stuck:
+    except Exception as error:      # noqa: BLE001
+        stuck = _unexpected(job, error)
         store.change(project, "batches", key, {"state": "held", "note": stuck.why, "question": questions.hold(project, stuck, batch=key)})
         return False, stuck.why
 
@@ -92,7 +105,7 @@ def _batch(job: Job) -> tuple[bool, str]:
             if did == "dropped":
                 notice = "被新需求取代，没有留下的工单"
                 break
-            early = deliver.start(job)
+            early = deliver.start(job, bool(store.load(job.project, "batches", job.target).get("final")))
             try:
                 review.run(job, early.wait if early else lambda: None)
             except BaseException:
@@ -123,7 +136,8 @@ def _on_requirement(job: Job, state: str, resume_as: str, stage) -> tuple[bool, 
         stage()
         store.change(project, "requirements", key, {"strikes": 0})
         return True, ""
-    except questions.Stuck as stuck:
+    except Exception as error:      # noqa: BLE001
+        stuck = _unexpected(job, error)
         questions.hold(project, stuck, requirement=key)
         back = "confirmed" if (store.load(project, "requirements", key) or {}).get("findings") else resume_as      # 有待修的问题：回去出修正批次
         store.change(project, "requirements", key, {"state": "held", "resume_as": back, "note": stuck.why})
@@ -170,7 +184,8 @@ def _daily(job: Job) -> tuple[bool, str]:
     job.beat("每日检查")
     try:
         ok, text, name = gate.everything(project, job.wt, job.id)
-    except questions.Stuck as stuck:
+    except Exception as error:      # noqa: BLE001
+        stuck = _unexpected(job, error)
         questions.hold(project, stuck)
         return False, stuck.why
     f = store.state(project) / "daily.json"
@@ -188,17 +203,18 @@ def _traced(job: Job, name: str, since: str) -> str:
     """兜底查出的问题是哪一批带进来的、那一批的整批门禁为什么没拦住：上次检查通过以后交付的、改到这个模块或它上游的批次。
     记一笔，报表里看得出哪些模块的判断范围老是漏。"""
     project, cfg = job.project, config.load(job.wt)
-    paths = [cfg["modules"][m]["path"] for m in {name} | config.upstream(cfg, {name}) if m in cfg["modules"]] + cfg["global_files"]
+    paths = [cfg["modules"][m]["path"] for m in {name} | config.upstream(cfg, {name}) if m in cfg["modules"]]
     owner = {j["id"]: j["target"] for j in store.every(project, "jobs")}
     tested = {owner.get(r.get("job", "")) for r in records.rows(project) if r.get("module") == name and r.get("step") in ("test", "quick")}
     suspects = [b["id"] for b in store.every(project, "batches") if b["state"] == "delivered" and b.get("delivered", "") >= since
-                and any(git.within(a.rstrip("/"), paths) or git.within(p, [a]) for t in b["tickets"] for a in t["allowed_paths"] for p in paths)]
+                and any(git.within(a.rstrip("/"), paths) or config.shared(cfg, a.rstrip("/")) or any(git.within(p, [a]) for p in paths)
+                        for t in b["tickets"] for a in t["allowed_paths"])]
     untested = [b for b in suspects if b not in tested]
     records.add(project, step="backstop_miss", module=name, batches=suspects, untested=untested)
     if not suspects:
         return "上次检查通过以后没有交付过改到它或它上游的批次，多半是环境或别的来源的改动。"
     return (f"上次检查通过以后改到它或它上游的批次：{'、'.join(suspects)}。"
-            + (f"其中 {'、'.join(untested)} 的整批门禁没跑它的测试（当时判断它不受影响）：修的时候看看要不要给项目补全局文件声明或测试。" if untested else "")
+            + (f"其中 {'、'.join(untested)} 的整批门禁没跑它的测试（当时判断它不受影响）：修的时候看看要不要补测试，或给项目配上范围命令（scope）。" if untested else "")
             + "\n\n")
 
 
@@ -212,8 +228,13 @@ def main() -> int:
     job.beat("开工")
     if sys.platform == "darwin" and shutil.which("caffeinate"):     # 有作业在跑时不让电脑空闲休眠；作业结束它跟着退出
         subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    job.cfg = config.load(project)
-    ok, why = KINDS[job.kind](job)
+    try:
+        job.cfg = config.committed(project)
+        ok, why = KINDS[job.kind](job)
+    except Exception as error:      # noqa: BLE001 —— 各类作业自己没接住的：记下来交给用户，不让看门狗当失联原样重来
+        why = _unexpected(job, error).why
+        questions.hold(project, questions.Stuck(why, scope="global"))
+        ok = False
     store.change(project, "jobs", key, {"state": "done" if ok else "failed", "note": why, "ended": time.time(), "children": []})
     return 0 if ok else 1
 

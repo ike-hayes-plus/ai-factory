@@ -45,7 +45,7 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
         draft = (session.reply_json(out) or {}).get("question")
     files = set(git.changed(job.wt))
     if files and not draft:
-        ok, text = gate.check(job.project, job.wt, files, allowed=paths, job=job.id)
+        ok, text = gate.check(job.project, job.wt, files, allowed=paths, assertions=gate.allowed(batch, key="assertions"), job=job.id)
         if ok:
             done, why = git.commit(job.wt, message, files)
             if done:
@@ -208,6 +208,7 @@ def release(job) -> None:
 def _tickets(bid: str, drafts: list[dict], start: int) -> list[dict]:
     return [{"id": f"{bid}-T{start + n + 1}", "title": t["title"], "role": t["role"], "status": "todo", "acceptance": t["acceptance"],
              "out_of_scope": t.get("out_of_scope") or [], "allowed_paths": t["allowed_paths"],
+             "assertions": [a for a in t.get("assertions") or [] if isinstance(a, str) and git.within(a, t["allowed_paths"])],
              "depends_on": [f"{bid}-T{start + d + 1}" for d in t.get("depends_on") or []]} for n, t in enumerate(drafts)]
 
 
@@ -248,7 +249,7 @@ def apply(job) -> None:
         for t in b["tickets"]:
             change = next((x for x in data["tickets"] if x.get("id") == t["id"]), None)
             if change:
-                t.update({k: change[k] for k in ("title", "role", "acceptance", "allowed_paths") if k in change}, out_of_scope=change.get("out_of_scope") or [])
+                t.update({k: change[k] for k in ("title", "role", "acceptance", "allowed_paths", "assertions") if k in change}, out_of_scope=change.get("out_of_scope") or [])
         b["tickets"] += _tickets(bid, new, len(b["tickets"]))
         b.pop("pending_change")
         b.get("review", {}).pop("passed", None)

@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -92,8 +93,14 @@ def next_number(folder: Path, prefix: str) -> int:
     return n
 
 
+def order(key: str) -> tuple:
+    """编号按数排：R-1000 在 R-999 后面。"""
+    head, _, n = key.rpartition("-")
+    return (head, int(n)) if n.isdigit() else (key, 0)
+
+
 def every(project: Path, kind: str) -> list[dict]:
-    rows = [read_json(f) for f in sorted((state(project) / kind).glob("*.json"))]
+    rows = [read_json(f) for f in sorted((state(project) / kind).glob("*.json"), key=lambda f: order(f.stem))]
     return [r for r in rows if isinstance(r, dict)]
 
 
@@ -110,10 +117,16 @@ def append(path: Path, row: dict) -> None:
 
 
 _ROWS: dict[str, tuple] = {}     # 记录文件 → (文件号, 读到哪, 读出来的行)
+_ROWS_LOCK = threading.Lock()       # 页面的请求线程、和评审同时跑的门禁线程都会来读
 
 
 def rows(path: Path) -> list[dict]:
     """记录文件里的全部行。同一个进程里记住读到哪，下次只读新加的；返回的列表只读，不要改它。"""
+    with _ROWS_LOCK:
+        return _rows(path)
+
+
+def _rows(path: Path) -> list[dict]:
     try:
         st = Path(path).stat()
     except OSError:
@@ -121,6 +134,7 @@ def rows(path: Path) -> list[dict]:
     ino, at, out = _ROWS.get(str(path), (None, 0, []))
     if ino != st.st_ino or st.st_size < at:     # 换了文件或被截短：从头读
         at, out = 0, []
+    out = list(out)     # 新的一份：别的线程手里拿着的旧列表不变
     if st.st_size > at:
         with open(path, "rb") as f:
             f.seek(at)

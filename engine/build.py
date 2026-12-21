@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import channels
+import config
 import questions
 import records
 import store
@@ -85,7 +86,7 @@ def _own(files: dict, path: str) -> list[str]:
 
 
 def content(wt: Path, cfg: dict, name: str) -> str:
-    """模块内容的指纹：git 管理的文件和没提交的改动，加上项目声明的全局文件（global_files）和它依赖的模块。
+    """模块内容的指纹：git 管理的文件和没提交的改动，加上不属于任何模块的非文档文件（config.shared）和它依赖的模块。
     被忽略的生成物不算，不看文件时间。"""
     return _content(_snapshot(wt), cfg, name)
 
@@ -93,7 +94,9 @@ def content(wt: Path, cfg: dict, name: str) -> str:
 def _content(snap: dict, cfg: dict, name: str) -> str:
     if name not in snap["content"]:
         files, m = snap["files"], cfg["modules"][name]
-        mine = sorted(set(_own(files, m["path"])) | {f for g in cfg["global_files"] for f in _own(files, g)})
+        if "shared" not in snap:
+            snap["shared"] = {f for f in files if config.shared(cfg, f)}
+        mine = sorted(set(_own(files, m["path"])) | snap["shared"])
         h = hashlib.sha256("".join(f"{f}\0{files[f]}\n" for f in mine).encode())
         for dep in sorted(m["deps"]):
             h.update(_content(snap, cfg, dep).encode())
@@ -117,9 +120,16 @@ def execute(project: Path, job: str, command: str, cwd: Path, env: dict, limit: 
         try:
             code = p.wait(limit)
         except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            code, timed_out = p.wait(), True
+            code, timed_out = None, True
             out.write(f"\n{TIMED_OUT} {limit} 秒，已停掉\n")
+        finally:        # 超时，或调用它的进程被停掉（会话超时时自测收到 SIGTERM）：连它起的进程一起停，不留没人管的构建
+            if p.poll() is None or timed_out:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                p.wait()
+        code = p.returncode if code is None else code
     seconds = round(time.time() - started)
     if job:
         store.change(project, "jobs", job, lambda j: j.update(building=None, waited=j.get("waited", 0) + seconds))
@@ -150,14 +160,19 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     fp = fingerprint(wt, cfg, name, kind)
     if _passed(project, wt, cfg, name, kind):
         records.add(project, step=kind, module=name, job=job, ok=True, skipped=True, seconds=0, wait_seconds=0)
-        return True, "", True
+        return True, "", True, False
     queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
     log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
     listing, failed = log.with_suffix(".changed"), log.with_suffix(".failed")
     store.write_text(listing, "".join(f"{f}\n" for f in sorted(changed)))
-    env = {**os.environ, "FACTORY_CHANGED": str(listing), "FACTORY_FINGERPRINT": fp,
+    # 只有快测拿改动清单：整套测试（test）要跑全，它的通过记录是每日兜底跳过的依据，按改动挑着跑的话兜底就失效了
+    env = {**os.environ, "FACTORY_FINGERPRINT": fp, "FACTORY_WORKTREE": wt.name,
+           **({"FACTORY_CHANGED": str(listing)} if kind == "quick" else {}),
            **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
-    with channels.build(project, job, heavy) if kind != "lint" else contextlib.nullcontext():     # 静态检查不构建，不排队
+    if kind == "build":     # 构建到一半没过，产物可能半新半旧：先作废记录，成功了再记
+        store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k != name})
+    with channels.build(project, job, heavy) if kind != "lint" else contextlib.nullcontext() as lane:     # 静态检查不构建，不排队
+        env["FACTORY_LANE"] = str(lane or 0)        # 同时跑的构建各自一个号：测试拿它错开端口和库名
         started = time.time()
         code, seconds, timed_out = execute(project, job, cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env, limit, log, heavy=heavy)
         forget(wt)
@@ -173,6 +188,6 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     elif ok:
         store.write_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json",
                          {"ok": True, "at": store.now(), "job": job, "seconds": seconds})
-    if code == BROKEN:
+    if code in (BROKEN, 126, 127):      # 126、127 是命令找不到、不能执行：多半是服务的环境里缺东西，改代码没用
         raise questions.Stuck(f"模块 {name} 的{LABEL[kind]}命令报告环境坏了，不是代码的问题：\n{text[-1500:]}", scope="global")
-    return ok, text, False
+    return ok, text, False, timed_out

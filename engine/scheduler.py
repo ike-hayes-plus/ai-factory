@@ -66,7 +66,7 @@ def _push_again(project: Path) -> None:
     """全局问题答完了：之前合入了没推上去的，补推。"""
     for q in store.every(project, "questions"):
         if q["scope"] == "global" and q["state"] == "answered" and not q["batch"] and not q["requirement"] and not q.get("handled"):
-            main = config.load(project)["main"]
+            main = config.committed(project)["main"]
             state, out = git.push(project, main, main)
             store.change(project, "questions", q["id"], {"handled": True})
             if state in ("failed", "rejected"):
@@ -81,8 +81,8 @@ def _notify(project: Path) -> None:
     known = set(store.read_json(told) or [])
     fresh = [f"{k} {v}" for k, v in needs.items() if k not in known]
     if fresh and job.service().get("notify"):
-        subprocess.Popen(["bash", "-c", job.service()["notify"]], env={**os.environ, "FACTORY_MESSAGE": f"{project.name} 有 {len(fresh)} 件事等你：\n" + "\n".join(fresh)},
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        _CHILDREN.append(subprocess.Popen(["bash", "-c", job.service()["notify"]], env={**os.environ, "FACTORY_MESSAGE": f"{project.name} 有 {len(fresh)} 件事等你：\n" + "\n".join(fresh)},
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
     if set(needs) != known:
         store.write_json(told, sorted(needs))
 
@@ -93,7 +93,7 @@ def _daily_due(project: Path) -> str:
     last = store.read_json(f)
     if last and last["date"] == today:
         return ""
-    head = git.sh(project, "rev-parse", config.load(project)["main"])[1]
+    head = git.sh(project, "rev-parse", config.committed(project)["main"])[1]
     git.hide_state(project)
     store.write_json(f, {**(last or {"head": head}), "date": today})        # 头一回只记下现在的样子，从明天起检查
     return today if last and head != last.get("head") else ""
@@ -106,6 +106,7 @@ def _start(project: Path, kind: str, target: str) -> str:
     with open(log, "w") as out:
         p = subprocess.Popen([sys.executable, str(Path(__file__).with_name("job.py")), str(project), key], stdout=out, stderr=out,
                              stdin=subprocess.DEVNULL, start_new_session=True)
+    _CHILDREN.append(p)
     store.change(project, "jobs", key, {"pid": p.pid})
     return key
 
@@ -124,9 +125,9 @@ def _overlaps(project: Path, target: str, running: set[str]) -> bool:
 def ready(project: Path) -> str:
     """项目能不能派活：factory.toml 要已经提交到主分支、读得通。不能的返回原因。"""
     try:
-        main = config.load(project)["main"]
+        main = config.committed(project)["main"]
     except (OSError, ValueError) as e:
-        return f"factory.toml 读不通：{e}"
+        return f"factory.toml 读不通（看的是已提交的）：{e}"
     if git.sh(project, "cat-file", "-e", f"{main}:factory.toml")[0] != 0:
         return f"factory.toml 还没提交到 {main}：工作间从 {main} 拉，里面没有它就开不了工。改好后提交"
     return ""
@@ -203,6 +204,7 @@ def _one_round() -> None:
         try:
             why = ready(project)
             if why:
+                watchdog.sweep(project)     # 不派新活，在跑的作业照样要查超时、失联（能派活时 tick 里查）
                 _problem(project, why)
                 continue
             with LOCK:
@@ -212,6 +214,7 @@ def _one_round() -> None:
 
 
 _turn = 0
+_CHILDREN: list[subprocess.Popen] = []      # 这个调度起的作业进程和通知命令
 
 
 def _problem(project: Path, why: str) -> None:
@@ -237,11 +240,8 @@ def main() -> None:
     web.serve()
     while True:
         _one_round()
-        try:
-            while os.waitpid(-1, os.WNOHANG)[0]:        # 收掉已经结束的作业进程
-                pass
-        except ChildProcessError:
-            pass
+        # 收掉已经结束的作业进程。只收自己起的：waitpid(-1) 会把页面线程里正在跑的 git 也收走，那边就拿不到退出码
+        _CHILDREN[:] = [p for p in _CHILDREN if p.poll() is None]
         time.sleep(EVERY)
 
 

@@ -29,6 +29,11 @@ def free_percent() -> int:
         return 0
 
 
+def load_percent() -> float:
+    """处理器负载占核数的百分比（1 分钟平均）。"""
+    return os.getloadavg()[0] * 100 / (os.cpu_count() or 2)
+
+
 def limited() -> None:
     """记一笔：刚被模型限流了。"""
     store.HOME.mkdir(parents=True, exist_ok=True)
@@ -51,7 +56,7 @@ def capacity() -> int:
     if not f.exists():
         store.write_json(f, saved)
     flag = store.HOME / "limited"
-    lines = decide(saved["lines"], now - saved["changed"], os.getloadavg()[0] * 100 / cores, free_percent(),
+    lines = decide(saved["lines"], now - saved["changed"], load_percent(), free_percent(),
                    now - flag.stat().st_mtime if flag.exists() else QUIET + 1, cores)
     if lines != saved["lines"]:
         store.write_json(f, {"lines": lines, "changed": now})

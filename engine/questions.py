@@ -54,7 +54,8 @@ def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user
     """记下答案，把等它的批次或需求放开。批次的答案要改文件的，等落实后再放开。"""
     q = store.change(project, "questions", qid, {"state": "answered", "choice": choice, "note": note, "by": by, "answered": store.now()})
     option = q["options"][choice]
-    decision = {"question": q["title"], "decision": option["label"], "note": note, "id": qid}
+    decision = {"question": q["title"], "decision": option["label"], "note": note, "id": qid,
+                **({"wide": option["wide"]} if "wide" in option else {})}       # 要不要验全部模块：门禁按它定范围
     if option.get("grant"):     # 用户同意改受保护的路径：记到需求的授权里
         rid = q["requirement"] or (store.load(project, "batches", q["batch"]) or {}).get("requirement", "")
         store.change(project, "requirements", rid, lambda r: r.setdefault("grants", []).append({"what": q["title"], "why": "用户的决定", "paths": option["grant"]}))
@@ -90,7 +91,7 @@ def waiting(project: Path) -> list[dict]:
 
 
 def auto(project: Path) -> list[str]:
-    """开关打开时按推荐定。撤不回的、要花钱的、要授权改受保护路径的、环境和额度的问题不自动；同一批有次数上限。返回这次定了哪些。"""
+    """开关打开时按推荐定。撤不回的、要花钱的、要授权改受保护路径的、要不要跑全量的、环境和额度的问题不自动；同一批有次数上限。返回这次定了哪些。"""
     if not (store.read_json(store.state(project) / "settings.json") or {}).get("auto_recommend"):
         return []
     done, every = [], store.every(project, "questions")
@@ -99,7 +100,9 @@ def auto(project: Path) -> list[str]:
     for q in [x for x in every if x["state"] == "open"]:
         used = used_by[owner(q)]
         # 依据是“没有依据”的（工厂自己兜底的“处理好了重试”）不自动：没有新信息的重试只是原样再错一遍
-        if q["reversible"] and not q["costs_money"] and not q["options"][q["recommend"]].get("grant") and owner(q) and q["scope"] != "global" and q["basis"] != "没有依据" and used < AUTO_PER_BATCH:
+        # 要不要跑全量也不自动：全量只在用户同意时跑（规格 1.3 第 3 条）
+        if (q["reversible"] and not q["costs_money"] and not q["options"][q["recommend"]].get("grant") and owner(q) and q["scope"] != "global"
+                and q["basis"] != "没有依据" and not any("wide" in o for o in q["options"]) and used < AUTO_PER_BATCH):
             answer(project, q["id"], q["recommend"], by="auto")
             used_by[owner(q)] += 1
             done.append(q["id"])

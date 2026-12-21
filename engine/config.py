@@ -1,4 +1,5 @@
 """读项目的 factory.toml：有哪些模块、模块间的依赖、各自的命令（规格 5.3）。"""
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -6,20 +7,37 @@ from pathlib import Path
 MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构、评审、挑漏用强的，开发用省的（规格第 3 节）
 
 
-TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "global_files"}
+TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope"}
 MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit"}
 
 
+def committed(project: Path) -> dict:
+    """项目主目录里已经提交的配置。用户改到一半、还没提交的不算：工作间从提交的拉，派活也按提交的。"""
+    p = subprocess.run(["git", "show", "HEAD:factory.toml"], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p.returncode != 0:
+        raise ValueError(f"factory.toml 还没提交：{p.stderr.strip()[-200:]}")
+    return parse(p.stdout)
+
+
 def load(root: Path) -> dict:
+    """读工作间（或测试里给的目录）里的配置。"""
+    return parse((Path(root) / "factory.toml").read_text(encoding="utf-8"))
+
+
+def parse(text: str) -> dict:
     """读出来并查一遍：拼错的键、缺的路径、没声明的依赖、成环的依赖，都在这里报出来，不等跑到一半才崩。"""
-    raw = tomllib.loads((Path(root) / "factory.toml").read_text(encoding="utf-8"))
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"factory.toml 写得不对：{e}") from e
     problems = [f"不认识的配置项 {k}" for k in sorted(set(raw) - TOP)]
     for name, m in raw.get("modules", {}).items():
         problems += [f"模块 {name} 不认识的配置项 {k}" for k in sorted(set(m) - MODULE)]
         problems += [f"模块 {name} 没写 path"] if not m.get("path") else []
     if problems:
         raise ValueError("factory.toml：" + "；".join(problems))
-    modules = {name: {"path": m["path"].strip("/"), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
+    whole = lambda path: "" if path.strip("/") in ("", ".") else path.strip("/")       # "." 是整个仓库
+    modules = {name: {"path": whole(m["path"]), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
                       "test": m.get("test", ""), "quick": m.get("quick", ""), "lint": m.get("lint", ""),
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0))}
                for name, m in raw.get("modules", {}).items()}
@@ -32,8 +50,7 @@ def load(root: Path) -> dict:
         raise ValueError(f"factory.toml：模块依赖成环：{' → '.join(loop)}")
     return {"main": raw.get("main", "main"), "modules": modules, "models": {**MODELS, **raw.get("models", {})},
             "run": raw.get("run", ""), "push": bool(raw.get("push", False)), "after_merge": raw.get("after_merge", ""),
-            "protected": [str(p) for p in raw.get("protected", [])],
-            "global_files": [str(p).strip("/") for p in raw.get("global_files", [])]}
+            "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", "")}
 
 
 def _cycle(modules: dict) -> list[str]:
@@ -60,14 +77,21 @@ def _cycle(modules: dict) -> list[str]:
     return []
 
 
-def is_global(cfg: dict, path: str) -> bool:
-    """项目声明的、影响全部模块的文件（根构建配置这类）。"""
-    return any(path == g or path.startswith(g + "/") for g in cfg["global_files"])
+DOCS = (".md", ".txt", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg")
+OWN = ("factory.toml", ".gitignore")       # 工厂自己的配置（命令变了指纹本来就变）、忽略规则（只影响哪些文件算进来）
+
+
+def shared(cfg: dict, path: str) -> bool:
+    """不属于任何模块、又不是文档的文件（根构建配置、共用的质量规则这类）：可能影响全部模块，影响到哪些程序判断不了。
+    默认从严：没声明成模块的都算，免得改坏了没人验。工厂写的需求和设计文档（factory/）不算。"""
+    name = path.rsplit("/", 1)[-1]
+    return (owner(cfg, path) is None and not path.lower().endswith(DOCS) and not path.startswith("factory/")
+            and path not in OWN and not name.upper().startswith("LICENSE"))
 
 
 def owner(cfg: dict, path: str) -> str | None:
     """文件属于哪个模块；模块目录有嵌套时取最深的。不属于任何模块的（文档、根目录文件）返回 None。"""
-    hits = [n for n, m in cfg["modules"].items() if path == m["path"] or path.startswith(m["path"] + "/")]
+    hits = [n for n, m in cfg["modules"].items() if not m["path"] or path == m["path"] or path.startswith(m["path"] + "/")]
     return max(hits, key=lambda n: len(cfg["modules"][n]["path"])) if hits else None
 
 

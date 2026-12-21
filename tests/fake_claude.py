@@ -68,6 +68,10 @@ for step in script[min(n, len(script)) - 1]:
         put(str(other / path), text, mode="a")
         for args in (["add", "-A"], ["commit", "-qm", "别人的提交"], ["push", "-q", "origin", "main"]):
             subprocess.run(["git", "-C", str(other), *args], check=True)
-emit({"type": "result", "is_error": False, "result": final, "num_turns": 1,
-      "session_id": sys.argv[sys.argv.index("--resume") + 1] if resumed else f"s{os.getpid()}",
-      "modelUsage": {"fake": {"inputTokens": 1, "outputTokens": 10, "costUSD": 0.5}}})
+# 和真的命令行一样：接着同一个对话做时，报的是整个对话的累计用量
+sid = sys.argv[sys.argv.index("--resume") + 1] if resumed else f"s{os.getpid()}"
+with open(box / "sessions", "a") as f:
+    f.write(sid + "\n")
+times = (box / "sessions").read_text().split().count(sid)
+emit({"type": "result", "is_error": False, "result": final, "num_turns": 1, "session_id": sid,
+      "modelUsage": {"fake": {"inputTokens": times, "outputTokens": 10 * times, "costUSD": 0.5 * times}}})

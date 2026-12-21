@@ -1,4 +1,5 @@
 """工作间领用和交还、提交、变基、冲突自动合、合入、推送（规格 5.6）。"""
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -7,6 +8,8 @@ import config
 import store
 
 MARK = 31       # 冲突标记的长度：比文件里可能出现的 <<<<<<< 长，认不错
+# 只查状态的命令不去刷新索引、不占 index.lock：用户同时在项目主目录里提交时不会撞上
+os.environ["GIT_OPTIONAL_LOCKS"] = "0"
 
 
 def sh(cwd: Path, *args: str) -> tuple[int, str]:
@@ -20,6 +23,17 @@ def changed(wt: Path) -> dict[str, bool]:
     """没提交的改动：路径 → 是不是新文件。"""
     out = subprocess.run(["git", "status", "--porcelain", "-z", "-uall", "--no-renames"], cwd=wt, stdout=subprocess.PIPE, text=True).stdout
     return {e[3:]: e[:2] == "??" for e in out.split("\0") if len(e) > 3}
+
+
+def batch_files(wt: Path, main: str) -> set[str]:
+    """本批相对主分支改到的文件。改名的新旧两个路径都算：只算新的，原来所在的模块就漏验了。"""
+    return {f for f in sh(wt, "diff", "--name-only", "--no-renames", f"{main}...HEAD")[1].splitlines() if f.strip()}
+
+
+def clean(wt: Path) -> None:
+    """撤掉全部没提交的改动，新文件删掉；git 忽略的构建产物不动，下次接着用。"""
+    sh(wt, "reset", "-q", "--hard")
+    sh(wt, "clean", "-fdq")
 
 
 def within(path: str, allowed: list[str]) -> bool:
@@ -92,6 +106,7 @@ def daily(project: Path, main: str) -> Path:
     wt = store.state(project) / "worktrees" / "daily"
     if not wt.is_dir():
         sh(project, "worktree", "add", "-q", "--detach", str(wt), main)
+    clean(wt)       # 上次构建留下的、git 不忽略的文件：不清掉切不过去，也会混进这次的指纹
     rc, out = sh(wt, "checkout", "-q", "--detach", main)
     if rc != 0:
         raise RuntimeError(f"每日检查的工作间切不到 {main}：{out}")
@@ -126,6 +141,7 @@ def give(project: Path, kind: str, key: str) -> None:
     wt = store.state(project) / "worktrees" / ((store.load(project, kind, key) or {}).get("worktree") or "-")
     if wt.is_dir():
         sh(wt, "checkout", "-q", "--detach")
+        clean(wt)       # 没提交的改动不带给下一个用它的：要留的（搁置的半截工单）此前已存成补丁
         sh(project, "branch", "-q", "-D", f"factory/{key}")
     store.change(project, kind, key, {"worktree": ""})
 
@@ -195,7 +211,7 @@ def rebase(wt: Path, main: str, resolve=None) -> str:
 # ---------- 主分支和远程 ----------
 def _remote(project: Path) -> str:
     """推到哪个远程。项目没打开推送（默认不推）或没配远程的是空串：只合入本地。"""
-    return "origin" if config.load(project)["push"] and "origin" in sh(project, "remote")[1].split() else ""
+    return "origin" if config.committed(project)["push"] and "origin" in sh(project, "remote")[1].split() else ""
 
 
 def _advance(project: Path, main: str, to: str) -> str:

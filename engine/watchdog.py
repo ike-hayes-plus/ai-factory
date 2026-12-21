@@ -18,17 +18,16 @@ START = 60      # 作业派出去这么多秒还没起来，算没了
 
 
 def alive(pid) -> bool:
+    """进程还在跑。结束了还没人收的（僵尸）不算。不替别人收进程：收走了，等它的那一边拿到的退出码就成了 0。"""
     try:
         pid = int(pid)
-        try:
-            if os.waitpid(pid, os.WNOHANG)[0] == pid:       # 是本进程起的、已经结束：收掉，不然它一直像是还在
-                return False
-        except ChildProcessError:
-            pass
         os.kill(pid, 0)
+    except PermissionError:
         return True
     except (OSError, TypeError, ValueError):
         return False
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    return bool(stat) and not stat.startswith("Z")
 
 
 def queueing(j: dict) -> bool:
@@ -36,8 +35,17 @@ def queueing(j: dict) -> bool:
     return bool(j.get("waiting_since")) and alive(j.get("waiter"))
 
 
+_BOOTED: list[float] = []
+
+
 def booted() -> float:
     """这台机器什么时候开机的。"""
+    if not _BOOTED:
+        _BOOTED.append(_boot_time())
+    return _BOOTED[0]
+
+
+def _boot_time() -> float:
     if sys.platform == "darwin":
         out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], stdout=subprocess.PIPE, text=True).stdout
         found = re.search(r"sec = (\d+)", out)

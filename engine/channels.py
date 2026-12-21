@@ -8,10 +8,13 @@ from pathlib import Path
 
 import resources
 import store
+import watchdog
 
 BUILD_LANES = 2     # 同时能跑几个构建
 TIGHT = 15          # 空闲内存不到这个百分比时，一次只跑一个构建
+OVERLOADED = 200    # 处理器负载超过核数的这么多倍（百分比）时，也一次只跑一个构建
 POLL = 0.5
+STALLED = "等内存"     # 排队记录里的记号：排在前面的这位占得到通道，只是在等机器腾出内存
 
 
 def _grab(path: Path):
@@ -25,23 +28,14 @@ def _grab(path: Path):
         return None
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
 def _ahead(queue: Path, me: Path) -> set[str]:
     """排在我前面、还活着的等待者要的通道。进程没了的排队记录顺手清掉。"""
     out: set[str] = set()
     for f in sorted(queue.glob("*.json")):
         if f.name >= me.name:
             break
-        if not _alive(int(f.stem.rsplit("-", 1)[1])):
+        # 开机以前排上的：进程号可能已经是别人的了，不能拿来判断
+        if float(f.stem.split("-", 1)[0]) < watchdog.booted() or not watchdog.alive(int(f.stem.rsplit("-", 1)[1])):
             f.unlink(missing_ok=True)
             continue
         out |= set(store.read_json(f) or [])
@@ -61,7 +55,11 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, que
         while held is None:
             taken = _ahead(waiting, me)
             held = next(filter(None, map(_grab, (p for p in paths if p.name not in taken))), None)
-            if held and not ready():        # 占到了但现在不该开始：放开接着等
+            if held and not ready():        # 占到了但现在不该开始：放开接着等，排在后面的也不许趁这时进去
+                held.close()
+                held = None
+                store.write_json(me, [p.name for p in paths] + [STALLED])
+            elif STALLED in taken and held:     # 排在前面的在等机器腾出内存：它没进去，后来的也不进
                 held.close()
                 held = None
             if held is None:
@@ -76,7 +74,7 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, que
         store.change(project, "jobs", job, lambda j: j.update(
             holds_slot=True, waiting_since=0, waited=j.get("waited", 0) + time.time() - since, deadline=time.time() + 300))
     try:
-        yield
+        yield int(Path(held.name).stem.rsplit("-", 1)[-1]) if Path(held.name).stem.rsplit("-", 1)[-1].isdigit() else 0     # 占到的是第几条
     finally:
         held.close()
 
@@ -86,8 +84,8 @@ def build(project: Path, job: str = "", heavy: bool = False):
     lanes = [store.HOME / f"channels/build-{i}.lock" for i in range(BUILD_LANES)]
 
     def roomy() -> bool:
-        """内存够，或者没有别的构建在跑。内存吃紧时再挤一个进去，两个都会慢，还会把测试拖到超时。"""
-        if resources.free_percent() > TIGHT:
+        """内存够、机器不过载，或者没有别的构建在跑。吃紧时再挤一个进去，两个都会慢，还会把测试拖到超时。"""
+        if resources.free_percent() > TIGHT and resources.load_percent() < OVERLOADED:
             return True
         others = [f for f in map(_grab, lanes) if f]        # 自己占着的那条再占不上；别的都占得上就是没人在跑
         for f in others:

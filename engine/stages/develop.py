@@ -56,12 +56,13 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
         prompt = (f"工单 {tid} 还有下面的问题。一次改完，同类问题在本工单的改动里一并查，改完再自测。\n\n```\n{problem[-8000:]}\n```"
                   + (f"\n\n{questions.decided(batch)}" if attempt == 1 else "") if resume
                   else _prompt(batch, t, bool(git.changed(job.wt))) + (f"\n\n要解决的问题：\n{problem[-8000:]}" if problem else ""))
-        rc, out, use = session.run(job.wt, prompt, skill=t["role"], models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, "ticket"),
-                                   env=env, resume=resume, log=store.state(job.project) / "logs" / f"{tid}-{job.id}-{attempt}.log",
-                                   beat=lambda doing, **more: job.beat(f"{tid} {doing}", **more), waited=job.waited)
-        if session.unusable(rc, use) and not resume:
+        try:
+            rc, out, use = session.run(job.wt, prompt, skill=t["role"], models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, "ticket"),
+                                       env=env, resume=resume, log=store.state(job.project) / "logs" / f"{tid}-{job.id}-{attempt}.log",
+                                       beat=lambda doing, **more: job.beat(f"{tid} {doing}", **more), waited=job.waited)
+        except questions.Stuck:     # 命令行用不了、断网太久：半截改动存起来，恢复后接着做
             git.save_patch(job.wt, patch)
-            raise questions.Stuck(f"Claude 命令行用不了：{out.strip()[-300:]}", scope="global")
+            raise
         if broken := (store.load(job.project, "jobs", job.id) or {}).get("environment"):      # 自测时环境坏了：改到一半的留在工作间，修好后接着做
             raise questions.Stuck(broken, scope="global")
         files = set(git.changed(job.wt))
@@ -72,7 +73,7 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
             ok, problem = False, "没有改动任何文件。"
         else:
             job.beat(f"{tid} 过门禁")
-            ok, problem = gate.check(job.project, job.wt, files, allowed=t["allowed_paths"], job=job.id)
+            ok, problem = gate.check(job.project, job.wt, files, allowed=t["allowed_paths"], assertions=t.get("assertions") or [], job=job.id)
             if ok and rc != 0:      # 门禁过了、会话却没正常结束（多半是超时）：不能拿“通过”的清单当问题去修
                 ok, problem = False, "上次会话没有正常结束（多半是超时），代码已经过了门禁。逐条核对验收标准做完没有，没做完的接着做，做完就结束。"
         records.add(job.project, step="ticket", batch=batch["id"], ticket=tid, attempt=attempt, ok=ok, **use)

@@ -12,6 +12,8 @@ from pathlib import Path
 
 import questions
 import resources
+import store
+import watchdog
 
 FACTORY = Path(__file__).resolve().parent.parent
 GATE = FACTORY / "engine/gate.py"
@@ -142,20 +144,43 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
                 timed_out = True
                 break
     finally:
-        if not ended:       # 超时或引擎被中断：连它起的构建一起停掉
+        if not ended:       # 超时或引擎被中断：停掉会话
             for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
                 try:
                     os.killpg(p.pid, sig)
                     p.wait(grace)
                 except (ProcessLookupError, subprocess.TimeoutExpired):
                     pass
+        _stop_builds(env)
     rc, out = p.wait(), s.text()
     if timed_out and s.rc is None:
         rc, out = 124, f"{out}\n超过时限 {limit} 秒（不含排队）"
     elif s.rc is not None:
         rc = s.rc
     return rc, out, {"model": model, "turns": s.turns, "tools": s.tools, "session": s.session,
-                     "seconds": round(time.time() - started - (waited() - base)), **s.usage()}
+                     "seconds": round(time.time() - started - (waited() - base)), **_fresh(env, s, bool(resume))}
+
+
+SPENT = ("input_tokens", "output_tokens", "cost")
+
+
+def _fresh(env: dict, s: "_Stream", resumed: bool) -> dict:
+    """这一次的用量。接着同一个对话做时，命令行报的是整个对话的累计：减掉这个对话以前记过的，不重复计。"""
+    use = s.usage()
+    if not (s.models and s.session and env.get("FACTORY_PROJECT")):
+        return use
+    f = store.state(Path(env["FACTORY_PROJECT"])) / "sessions" / f"{s.session}.json"
+    before = (store.read_json(f) or {}) if resumed else {}
+    store.write_json(f, {k: use[k] for k in SPENT})
+    return {**use, **{k: max(0, round(use[k] - before.get(k, 0), 4)) for k in SPENT}}
+
+
+def _stop_builds(env: dict) -> None:
+    """会话里自测起的构建在自己的进程组里，会话停了它不会跟着停：停掉，免得它接着往工作间里写、占着构建通道。"""
+    project, job = env.get("FACTORY_PROJECT"), env.get("FACTORY_JOB")
+    building = ((store.load(Path(project), "jobs", job) or {}).get("building") or {}) if project and job else {}
+    if watchdog.alive(building.get("pid")):
+        watchdog.stop([building["pid"]])
 
 
 def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], limit: int, log: Path, beat, waited=lambda: 0.0,
@@ -169,7 +194,12 @@ def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], li
         rc, out, use = _once(wt, prompt, skill, model, tools, limit, env or {}, resume, beat, waited, trace)
         spent.append(use)
         used_up = bool(USED_UP.search(out.strip()))
-        if rc in (0, 124, 127) or not (used_up or UNREACHABLE.search(out.strip())):
+        waiting = used_up or bool(UNREACHABLE.search(out.strip()))
+        if unusable(rc, use) and not resume and not waiting:     # 没登录、参数不对：哪个职责来都一样，整个工厂停一次，不一个个地问
+            trace.write(f"\n退出码 {rc}\n\n{out}\n")
+            trace.close()
+            raise questions.Stuck(f"Claude 命令行用不了：{out.strip()[-300:]}", scope="global")
+        if rc in (0, 124, 127) or not waiting:
             break
         offline, since = True, since or time.time()
         resources.limited()

@@ -29,6 +29,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import job
 import records
@@ -70,7 +71,7 @@ def install() -> str:
 <plist version="1.0"><dict>
 <key>Label</key><string>{LABEL}</string>
 <key>ProgramArguments</key><array>{args}</array>
-<key>EnvironmentVariables</key><dict><key>PATH</key><string>{Path(shutil.which("claude") or "/usr/local/bin/claude").parent}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+<key>EnvironmentVariables</key><dict>{"".join(f"<key>{k}</key><string>{escape(v)}</string>" for k, v in _service_env().items())}</dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
 <key>StandardOutPath</key><string>{store.HOME / "logs/service.log"}</string>
 <key>StandardErrorPath</key><string>{store.HOME / "logs/service.log"}</string>
@@ -78,8 +79,20 @@ def install() -> str:
 """)
     subprocess.run(["launchctl", "unload", str(PLIST)], stderr=subprocess.DEVNULL)
     rc = subprocess.run(["launchctl", "load", str(PLIST)]).returncode
-    return (f"后台服务已安装并启动。页面：http://127.0.0.1:{web.PORT}。{_launcher()}" if rc == 0
+    return (f"后台服务已安装并启动（用的是这个终端的 PATH、JAVA_HOME 等环境，换了 JDK 或工具后重新 install）。"
+            f"页面：http://127.0.0.1:{web.PORT}。{_launcher()}" if rc == 0
             else "launchctl 没有装成，看上面的报错")
+
+
+# 后台服务拿不到终端里设的环境：项目的构建命令要用的 JDK、Maven、Node 都靠这些找到。安装时照抄当前终端的
+CARRIED = ("JAVA_HOME", "MAVEN_HOME", "M2_HOME", "MAVEN_OPTS", "GRADLE_HOME", "NVM_DIR", "SDKMAN_DIR", "PNPM_HOME", "LANG", "LC_ALL")
+
+
+def _service_env() -> dict[str, str]:
+    claude = str(Path(shutil.which("claude") or "/usr/local/bin/claude").parent)
+    path = list(dict.fromkeys([claude, *os.environ.get("PATH", "").split(os.pathsep), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]))
+    return {"PATH": os.pathsep.join(p for p in path if p), "LANG": "zh_CN.UTF-8",
+            **{k: os.environ[k] for k in CARRIED if os.environ.get(k)}}
 
 
 def _launcher() -> str:

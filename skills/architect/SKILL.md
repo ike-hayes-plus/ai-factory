@@ -28,12 +28,13 @@ description: 架构职责：设计、定接口契约、拆任务分批；接手�
 {"design_doc": "factory/design/文件名.md",
  "batches": [{"title": "这一批做什么", "depends": [0, "B-003"],
    "tickets": [{"title": "", "role": "backend | frontend", "acceptance": ["验收标准"], "out_of_scope": ["不做什么"],
-                "allowed_paths": ["只许改的路径"], "depends_on": [0]}]}],
+                "allowed_paths": ["只许改的路径"], "assertions": ["旧行为本来就要变、允许改断言的已有测试文件"], "depends_on": [0]}]}],
  "revise": [{"batch": "还没开工的批次号", "tickets": []}],
  "stop": ["要停下重拆的批次号"],
  "questions": []}
 ```
 
+- `assertions`：已有测试的断言，开发不许为过门禁改，门禁会拦。需求就是要改这条旧行为的，把那个测试文件写进来（同时也要在 `allowed_paths` 里）；没有就不写。
 - `depends`：数字是本次第几个批次（从 0 数，只能指向前面的），字符串是已有的批次号。`depends_on` 是本批第几张工单，只能指向前面的。
 - `questions` 里每一项的格式见“要用户决定的问题”里 `question` 的内容。
 
