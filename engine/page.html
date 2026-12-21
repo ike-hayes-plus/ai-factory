@@ -141,7 +141,7 @@ function pendingCard(r, scenarios) {
     box.append(title, el("div", `推荐：${u.recommend}（${u.reason}）。照推荐就不用改，要别的直接改下面这一格。`, "soft"), input);
     card.append(box);
   });
-  if (r.grants.length) card.append(el("div", "确认即授权："), list(r.grants.map(g => `${g.what}（${g.why}）`)));
+  if (r.grants.length) card.append(el("div", "确认即授权："), list(r.grants.map(g => `${g.what}（${g.why}）${(g.paths || []).length ? "：" + g.paths.join("、") : ""}`)));
   card.append(el("div", "做完后按这些场景验收："), el("pre", scenarios, "soft"));
   const ok = el("button", "确认，开工");
   ok.onclick = () => post("confirm", { id: r.id, answers: inputs.map(i => i.value) });

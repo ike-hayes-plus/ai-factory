@@ -38,8 +38,8 @@ def run(job) -> None:
             (not strings(d.get("clear")) or not _points(d.get("unclear")), "clear 是字符串列表；unclear 每项要有 point、question、recommend、reason"),
             (not d.get("clear") and not d.get("unclear"), "clear 和 unclear 不能都空"),
             (not strings(d.get("scenarios")) or not d.get("scenarios"), "scenarios 至少一条"),
-            (not isinstance(d.get("grants"), list) or not all(isinstance(g, dict) and g.get("what") and g.get("why") for g in d["grants"]),
-             "grants 每项要有 what 和 why，没有就给空列表"),
+            (not isinstance(d.get("grants"), list) or not all(isinstance(g, dict) and g.get("what") and g.get("why") and strings(g.get("paths", [])) for g in d["grants"]),
+             "grants 每项要有 what 和 why，paths 是路径的列表；没有就给空列表"),
             (not d.get("modules") or not set(d["modules"]) <= set(modules), f"modules 只能从这些里选，至少一个：{'、'.join(modules)}"),
             (not strings(d.get("depends", [])) or not set(d.get("depends", [])) <= earlier, f"depends 只能从比它早提的需求里选：{'、'.join(sorted(earlier)) or '现在没有'}"),
         ) if bad]
@@ -48,6 +48,7 @@ def run(job) -> None:
     found = _ask(job, "requirement", "\n\n".join(p for p in [
         f"用户提的需求（{r['id']}）：\n{r['text']}",
         "项目的模块：\n" + "\n".join(f"- {n}：{m['path']}" for n, m in modules.items()),
+        "受保护的路径（要改到的必须列进 grants 并写明 paths，没列的后面不许改）：" + "、".join(job.cfg["protected"]) if job.cfg["protected"] else "",
         "比它早提、还没交付的需求：\n" + "\n".join(others) if others else "", questions.decided(r)] if p), flaws)
     unclear = [{**u, "by": "requirement"} for u in found["unclear"]]
     if unclear or len(found["modules"]) > 1:      # 没有歧义、只涉及一个模块的小需求不挑漏
@@ -112,5 +113,5 @@ def document(r: dict) -> str:
     if r["unclear"]:
         parts += ["## 用户的决定", "\n".join(f"- {u['point']}：{u['question']} → {u['answer']}" for u in r["unclear"])]
     if r["grants"]:
-        parts += ["## 用户已授权", "\n".join(f"- {g['what']}（{g['why']}）" for g in r["grants"])]
+        parts += ["## 用户已授权", "\n".join(f"- {g['what']}（{g['why']}）" + (f"：{'、'.join(g['paths'])}" if g.get("paths") else "") for g in r["grants"])]
     return "\n\n".join(parts) + "\n"

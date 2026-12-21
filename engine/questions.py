@@ -23,6 +23,8 @@ def flaws(q: dict) -> list[str]:
         out.append("options 至少一项，每项要有 label 和 effect")
     elif not (isinstance(q.get("recommend"), int) and 0 <= q["recommend"] < len(options)):
         out.append("缺 recommend：推荐第几个选项（从 0 数）")
+    elif not all(isinstance(o.get("grant", []), list) and all(isinstance(p, str) and p.strip() for p in o.get("grant", [])) for o in options):
+        out.append("选项的 grant 是路径的列表")
     if q.get("basis") not in BASES:
         out.append(f"basis 必须是其中之一：{'、'.join(BASES)}")
     out += [f"{k} 必须是 true 或 false" for k in ("reversible", "costs_money") if not isinstance(q.get(k), bool)]
@@ -52,6 +54,9 @@ def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user
     q = store.change(project, "questions", qid, {"state": "answered", "choice": choice, "note": note, "by": by, "answered": store.now()})
     option = q["options"][choice]
     decision = {"question": q["title"], "decision": option["label"], "note": note, "id": qid}
+    if option.get("grant"):     # 用户同意改受保护的路径：记到需求的授权里
+        rid = q["requirement"] or (store.load(project, "batches", q["batch"]) or {}).get("requirement", "")
+        store.change(project, "requirements", rid, lambda r: r.setdefault("grants", []).append({"what": q["title"], "why": "用户的决定", "paths": option["grant"]}))
     if q["batch"]:
         def edit(b: dict) -> None:
             b.setdefault("decisions", []).append(decision)
@@ -82,7 +87,7 @@ def waiting(project: Path) -> list[dict]:
 
 
 def auto(project: Path) -> list[str]:
-    """开关打开时按推荐定。撤不回的、要花钱的、环境和额度的问题不自动；同一批有次数上限。返回这次定了哪些。"""
+    """开关打开时按推荐定。撤不回的、要花钱的、要授权改受保护路径的、环境和额度的问题不自动；同一批有次数上限。返回这次定了哪些。"""
     if not (store.read_json(store.state(project) / "settings.json") or {}).get("auto_recommend"):
         return []
     done = []
@@ -90,7 +95,7 @@ def auto(project: Path) -> list[str]:
     for q in waiting(project):
         used = sum(1 for x in store.every(project, "questions") if x.get("by") == "auto" and owner(x) == owner(q))
         # 依据是“没有依据”的（工厂自己兜底的“处理好了重试”）不自动：没有新信息的重试只是原样再错一遍
-        if q["reversible"] and not q["costs_money"] and owner(q) and q["scope"] != "global" and q["basis"] != "没有依据" and used < AUTO_PER_BATCH:
+        if q["reversible"] and not q["costs_money"] and not q["options"][q["recommend"]].get("grant") and owner(q) and q["scope"] != "global" and q["basis"] != "没有依据" and used < AUTO_PER_BATCH:
             answer(project, q["id"], q["recommend"], by="auto")
             done.append(q["id"])
     return done

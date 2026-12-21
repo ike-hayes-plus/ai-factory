@@ -16,7 +16,7 @@ import store
 
 SECRET = re.compile(rb"(AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY"
                     rb"|(^|[^a-zA-Z0-9])sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{30,}|xox[baprs]-[a-zA-Z0-9-]{10,})")
-FROZEN = ("docs/requirements/", "docs/design/", "factory.toml")     # 已确认的需求、契约和项目配置，开发不许改
+FROZEN = ("factory/requirements/", "factory/design/", "factory.toml")     # 已确认的需求、契约和项目配置，开发不许改
 
 
 def violations(wt: Path, files: set[str], allowed: list[str]) -> list[str]:
@@ -32,21 +32,37 @@ def violations(wt: Path, files: set[str], allowed: list[str]) -> list[str]:
     return out
 
 
+def unauthorized(paths: list[str], cfg: dict, requirement: dict | None) -> list[str]:
+    """这些允许修改的路径里，碰到项目受保护的路径、而用户没有在这个需求上授权的。"""
+    granted = [p for g in (requirement or {}).get("grants") or [] for p in g.get("paths") or []]
+    touches = lambda a: any(git.within(a, [p]) or git.within(p.rstrip("/"), [a]) for p in cfg["protected"])
+    return [a for a in paths if touches(a.rstrip("/")) and not git.within(a.rstrip("/"), granted)]
+
+
+def _mentioned(wt: Path, cfg: dict, name: str, words: set[str]) -> bool:
+    """模块里有没有提到这些名字（整词）。"""
+    return bool(words) and git.sh(wt, "grep", "-q", "-w", "-F", *(x for w in sorted(words) for x in ("-e", w)), "--", cfg["modules"][name]["path"])[0] == 0
+
+
 def allowed(batch: dict, ticket: str = "") -> list[str]:
     """一张工单允许改的路径；不指定工单就是整批的。"""
     return sorted({p for t in batch["tickets"] if not ticket or t["id"] == ticket for p in t["allowed_paths"]})
 
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, whole: bool = False, job: str = "") -> tuple[bool, str]:
-    """files 是要验的改动。allowed 给了就查白名单（工单）；whole 是整批：另把依赖它们的模块构建一遍，确认没被改得编译不过。
-    只有改到的模块跑测试。它们依赖的模块先构建出来；构建都是本工作间里已有同样内容的产物就跳过。"""
+    """files 是要验的改动。allowed 给了就查白名单（工单）；whole 是整批：依赖它们的模块里受这批改动影响的也一起验。
+    受影响是指提到了本批改过或删掉的已有文件的名字；本批新加的文件别的模块还用不到，没提到的模块不构建也不测。
+    要验的模块依赖的模块先构建出来，本工作间里已有同样内容的产物就跳过。"""
     cfg = config.load(wt)
     bad = violations(wt, files, allowed) if allowed is not None else []
     if bad:
         return False, "改动不合规：\n" + "\n".join(f"- {b}" for b in bad)
     names = {n for n in (config.owner(cfg, f) for f in files) if n}
-    built, lines = config.downstream(cfg, names) if whole else names, []
-    for name in config.ordered(cfg, built | config.upstream(cfg, built)):
+    lines = []
+    if whole:
+        old = {Path(f).stem for f in git.sh(wt, "diff", "--name-only", "--no-renames", "--diff-filter=MD", f"{cfg['main']}...HEAD")[1].splitlines()}
+        names |= {n for n in config.downstream(cfg, names) - names if _mentioned(wt, cfg, n, old)}
+    for name in config.ordered(cfg, names | config.upstream(cfg, names)):
         for kind in ("build", "test") if name in names else ("build",):
             if not cfg["modules"][name][kind]:
                 continue

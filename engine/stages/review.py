@@ -123,7 +123,7 @@ def check(job) -> None:
     contracts = sorted({b["contract"] for b in mine if b.get("contract")})
     data, _, why = _verdict(job, "\n\n".join(p for p in [
         f"需求 {rid} 的批次都合入了，做整体检查。它的全部改动：`git diff {r['base']}..HEAD`（里面可能混有同期别的需求的改动，不用管）。",
-        f"需求文档：docs/requirements/{rid}.md", f"设计和契约：{'、'.join(contracts)}",
+        f"需求文档：factory/requirements/{rid}.md", f"设计和契约：{'、'.join(contracts)}",
         "各批已经分别评审过，不重新逐行评审。只做两件事：按下面的验收场景逐条核对整个需求做对了没有；查各批之间有没有重复的代码。",
         f"验收场景：\n{scenarios}",
         f"这个需求有批次被后来的需求 {'、'.join(changed_by)} 叫停或改过，验收场景里被它取代的部分不算问题。" if changed_by else "", questions.decided(r),

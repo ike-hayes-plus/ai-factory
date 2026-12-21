@@ -44,7 +44,7 @@ python3 engine/cli.py install            # 装成后台服务（macOS）；只�
 ## 项目里会多出什么
 
 - `factory.toml`：项目配置（提交）。
-- `docs/requirements/`、`docs/design/`：工厂写的需求文档、设计和接口契约（提交）。
+- `factory/requirements/`、`factory/design/`：工厂写的需求文档、设计和接口契约（提交）。
 - `.factory/`：工厂的状态、工作间、日志（不提交，工厂自己把它排除在版本库之外）。任何时候中断，重启后从这里接着做。
 
 ## 改工厂自己
