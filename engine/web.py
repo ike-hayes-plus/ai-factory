@@ -51,7 +51,7 @@ def act(project: Path, what: str, body: dict) -> None:
     elif what == "auto":
         store.write_json(store.state(project) / "settings.json", {"auto_recommend": bool(body["on"])})
     elif what == "pause":
-        store.write_json(store.HOME / "service.json", {"paused": bool(body["on"])})
+        job.service(paused=bool(body["on"]))
     else:
         raise ValueError(f"没有这个操作：{what}")
 

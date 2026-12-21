@@ -9,7 +9,7 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 def load(root: Path) -> dict:
     raw = tomllib.loads((Path(root) / "factory.toml").read_text(encoding="utf-8"))
     modules = {name: {"path": m["path"].strip("/"), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
-                      "test": m.get("test", ""), "role": m.get("role", "backend"), "limit": int(m.get("limit", 0))}
+                      "test": m.get("test", ""), "quick": m.get("quick", ""), "role": m.get("role", "backend"), "limit": int(m.get("limit", 0))}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]

@@ -78,14 +78,30 @@ def commit(wt: Path, message: str, paths: set[str]) -> tuple[bool, str]:
 OWNERS = ("batches", "requirements")       # 谁会占工作间：做批次的，做设计的
 
 
-def take(project: Path, kind: str, key: str, main: str) -> Path:
-    """领一个工作间：它原来用的那个，或一个空着的，都没有就新建。分支是 factory/<编号>，从主分支拉。"""
-    folder = store.state(project) / "worktrees"
+def hide_state(project: Path) -> None:
+    """工厂的状态目录不进项目的版本库。"""
     exclude = Path(sh(project, "rev-parse", "--path-format=absolute", "--git-common-dir")[1]) / "info/exclude"
-    if ".factory/" not in (exclude.read_text().split() if exclude.is_file() else []):      # 工厂的状态目录不进项目的版本库
+    if ".factory/" not in (exclude.read_text().split() if exclude.is_file() else []):
         exclude.parent.mkdir(parents=True, exist_ok=True)
         with open(exclude, "a") as f:
             f.write(".factory/\n")
+
+
+def daily(project: Path, main: str) -> Path:
+    """每日检查专用的工作间，停在主分支最新的提交上；里面的构建产物留着，下次只构建变过的。"""
+    wt = store.state(project) / "worktrees" / "daily"
+    if not wt.is_dir():
+        sh(project, "worktree", "add", "-q", "--detach", str(wt), main)
+    rc, out = sh(wt, "checkout", "-q", "--detach", main)
+    if rc != 0:
+        raise RuntimeError(f"每日检查的工作间切不到 {main}：{out}")
+    return wt
+
+
+def take(project: Path, kind: str, key: str, main: str) -> Path:
+    """领一个工作间：它原来用的那个，或一个空着的，都没有就新建。分支是 factory/<编号>，从主分支拉。"""
+    folder = store.state(project) / "worktrees"
+    hide_state(project)
     with store.locked(folder):
         using = {x["worktree"]: x["id"] for k in OWNERS for x in store.every(project, k) if x.get("worktree")}
         mine = next((w for w, owner in using.items() if owner == key), None)

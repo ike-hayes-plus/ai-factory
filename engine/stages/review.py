@@ -44,6 +44,8 @@ def _verdict(job, prompt: str, resume: str, step: str, name: str, runs: bool) ->
     if data:
         real = [b for b in data["blocking"] if isinstance(b, dict) and b.get("problem") and b.get("violates")]
         extra = [b.get("problem") for b in data["blocking"] if isinstance(b, dict) and b not in real]
+        for b in real:      # 记下来：哪一处被违反得最多，看得出该往项目规范里补什么
+            records.add(job.project, step="finding", target=name, violates=b["violates"])
         data = {"blocking": real, "suggestions": [s for s in [*(data.get("suggestions") or []), *extra] if s]}
     return data, sid, why
 

@@ -85,6 +85,8 @@ def sweep(project: Path) -> list[str]:
         why = f"{j['kind']} 作业{'进程没了' if gone else '超过时限没有动静'}（当时在：{j.get('doing', '还没开工')}），已结束干净"
         store.change(project, "jobs", j["id"], {"state": "failed", "note": why, "ended": time.time(), "children": []})
         handled.append(j["id"])
+        if j["kind"] not in BACK:       # 每日检查：没有要退回的东西，明天再做
+            continue
         kind, midway, back = BACK[j["kind"]]
         target = store.load(project, kind, j["target"]) or {}
         if target.get("state") not in (midway, back):       # 它的活其实已经做完、或已经交给用户了，只是没来得及记账：不动

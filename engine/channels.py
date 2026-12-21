@@ -6,9 +6,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import resources
 import store
 
 BUILD_LANES = 2     # 同时能跑几个构建
+TIGHT = 15          # 空闲内存不到这个百分比时，一次只跑一个构建
 POLL = 0.5
 
 
@@ -24,10 +26,13 @@ def _grab(path: Path):
 
 
 @contextmanager
-def _channel(paths: list[Path], project: Path, job: str):
+def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True):
     held, since = None, 0.0
     while held is None:
         held = next(filter(None, map(_grab, paths)), None)
+        if held and not ready():        # 占到了但现在不该开始：放开接着等
+            held.close()
+            held = None
         if held is None:
             if not since and job:       # 开始排队：让出名额
                 since = time.time()
@@ -42,8 +47,19 @@ def _channel(paths: list[Path], project: Path, job: str):
         held.close()
 
 
-def build(project: Path, job: str = ""):
-    return _channel([store.HOME / f"channels/build-{i}.lock" for i in range(BUILD_LANES)], project, job)
+def build(project: Path, job: str = "", heavy: bool = False):
+    """heavy 是整批的构建和测试，又长又重：留一条通道不给它用，工单的不用排在它后面。"""
+    lanes = [store.HOME / f"channels/build-{i}.lock" for i in range(BUILD_LANES)]
+
+    def roomy() -> bool:
+        """内存够，或者没有别的构建在跑。内存吃紧时再挤一个进去，两个都会慢，还会把测试拖到超时。"""
+        if resources.free_percent() > TIGHT:
+            return True
+        others = [f for f in map(_grab, lanes) if f]        # 自己占着的那条再占不上；别的都占得上就是没人在跑
+        for f in others:
+            f.close()
+        return len(others) == len(lanes) - 1
+    return _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, roomy)
 
 
 def merge(project: Path, job: str = ""):

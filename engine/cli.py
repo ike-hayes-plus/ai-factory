@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""命令入口（结构第 1、7.9 节）：登记项目、安装和卸载后台服务、暂停和恢复、看状态。其余的事都在页面上做。
+"""命令入口（结构第 1、7.9 节）：登记项目、安装和卸载后台服务、暂停和恢复、看状态；不在电脑前时用它代替页面答问题、确认需求。
 
     factory add <项目目录>     登记项目；没有 factory.toml 的放一份模板进去
     factory remove <项目目录>
@@ -9,12 +9,22 @@
     factory pause | resume     暂停：不派新活，在跑的做完手上这一步停下
     factory budget <上限> <起算时刻>   每周花费上限，折合美元；起算时刻是周额度哪天几点重置，如 "2026-12-21 12:00"。到了上限停下，重置后自动接着做
     factory budget off         不设上限
+    factory notify <命令> | off   有新的事等你时运行这条命令（要说的话在环境变量 FACTORY_MESSAGE 里）；不配就不通知
     factory status
+    factory todo               等你处理的：待确认的需求、待决定的问题
+    factory confirm <需求编号> [回答 ...]   确认需求。有歧义的按顺序一条一个回答，不写或写 - 的按推荐
+    factory answer <问题编号> <第几个选项，从 0 数> [补充说明]
+    factory report             哪个模块的构建和测试慢、钱花在哪一步、评审最常指出什么
+
+todo、confirm、answer、report 针对当前目录所在的项目；不在项目里就是登记的第一个。前三个要后台服务在运行。
 """
+import json
 import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import job
@@ -87,6 +97,56 @@ def budget(args: list[str]) -> str:
     return f"每周最多花折合 {limit:.0f} 美元，从 {since} 起每 7 天重置"
 
 
+def _here() -> Path | None:
+    """当前目录所在的项目；不在哪个项目里就是登记的第一个。"""
+    known = scheduler.projects()
+    return next((p for p in known if Path.cwd().resolve().is_relative_to(p)), known[0] if known else None)
+
+
+def _api(what: str, body: dict | None = None) -> dict:
+    """和页面走同一个入口：不给 body 是读页面的全部内容，给了是做一个操作。"""
+    url = f"http://127.0.0.1:{web.PORT}/api/" + (what if body is not None else f"state?project={urllib.request.quote(str(_here() or ''))}")
+    data = json.dumps({**body, "project": str(_here() or "")}).encode() if body is not None else None
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}), timeout=30) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise ValueError(json.loads(e.read() or b"{}").get("error") or f"服务拒绝了：{e.code}")
+    except OSError:
+        raise ValueError("连不上后台服务。先 factory install，或 factory run")
+
+
+def todo() -> str:
+    s, lines = _api("state"), []
+    if s["stopped"]["stopped"]:
+        lines.append(s["stopped"]["why"])
+    for r in s["pending"]:
+        lines += [f"{r['id']} 需求待确认：{r['title']}", *(f"  - {c}" for c in r["clear"])]
+        lines += [f"  有歧义 {i}：{u['point']}——{u['question']}\n    推荐：{u['recommend']}（{u['reason']}）" for i, u in enumerate(r["unclear"], 1)]
+        lines += [f"  确认即授权：{g['what']}（{g['why']}）{'：' + '、'.join(g['paths']) if g.get('paths') else ''}" for g in r["grants"]]
+        lines += ["  验收场景：", *(f"    {line}" for line in s["scenarios"][r["id"]].splitlines()), f"  确认：factory confirm {r['id']}" + " <回答>" * len(r["unclear"])]
+    for q in s["questions"]:
+        lines += [f"{q['id']} {q['batch'] or q['requirement'] or '全局'}：{q['title']}", *(f"  {line}" for line in q["detail"].splitlines())]
+        lines += [f"  {i}. {o['label']}：{o['effect']}{'  ← 推荐' if i == q['recommend'] else ''}" for i, o in enumerate(q["options"])]
+        lines += [f"  理由：{q['reason']}（依据：{q['basis']}）", f"  代价：{q['cost']}；{'能' if q['reversible'] else '不能'}撤回；{'要' if q['costs_money'] else '不'}花钱",
+                  f"  回答：factory answer {q['id']} <第几个选项>"]
+    return "\n".join(lines) or "没有等你处理的事"
+
+
+def confirm(rid: str, answers: list[str]) -> str:
+    r = next((r for r in _api("state")["pending"] if r["id"] == rid), None)
+    if not r:
+        return f"{rid} 不在待确认"
+    given = answers + ["-"] * (len(r["unclear"]) - len(answers))
+    _api("confirm", {"id": rid, "answers": [u["recommend"] if a == "-" else a for u, a in zip(r["unclear"], given)]})
+    return f"{rid} 已确认，开始做了"
+
+
+def answer(qid: str, choice: str, note: str) -> str:
+    _api("answer", {"id": qid, "choice": int(choice), "note": note})
+    return f"{qid} 已回答"
+
+
 def status() -> str:
     lines = [f"页面：http://127.0.0.1:{web.PORT}", records.over_budget() or ("已暂停" if job.paused() else "运行中（服务没装或没启动时什么都不会做）")]
     for p in scheduler.projects():
@@ -108,7 +168,17 @@ def main(argv: list[str]) -> int:
     elif cmd == "run":
         scheduler.main()
     elif cmd in ("pause", "resume"):
-        store.write_json(store.HOME / "service.json", {"paused": cmd == "pause"})
+        job.service(paused=cmd == "pause")
+    elif cmd == "notify" and args:
+        job.service(notify="" if args == ["off"] else " ".join(args))
+    elif cmd in ("todo", "confirm", "answer"):
+        try:
+            print(todo() if cmd == "todo" else confirm(args[0], args[1:]) if cmd == "confirm" else answer(args[0], args[1], " ".join(args[2:])))
+        except (ValueError, IndexError) as e:
+            print(e if isinstance(e, ValueError) and str(e) else __doc__)
+            return 1
+    elif cmd == "report":
+        print(records.report(_here()) if _here() else "先登记项目：factory add <项目目录>")
     elif cmd == "budget" and args:
         print(budget(args))
     elif cmd == "status":

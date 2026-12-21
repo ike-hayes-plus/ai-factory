@@ -1,6 +1,7 @@
 """构建索引：按内容指纹决定跳过还是重跑（规格 5.3）。测试结果各条线共用；构建产物只认本工作间的。"""
 import hashlib
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -12,6 +13,7 @@ import records
 import store
 import watchdog
 
+LABEL = {"build": "构建", "test": "测试", "quick": "快测"}
 BROKEN = 75     # 模块的命令用这个退出码表示环境坏了（容器没起、端口被占、连不上依赖的服务），不是代码的问题
 
 
@@ -41,27 +43,31 @@ def _products(wt: Path) -> Path:
     return Path(_git(wt, "rev-parse", "--path-format=absolute", "--git-dir").strip()) / "factory-built.json"
 
 
-def _passed(project: Path, wt: Path, name: str, kind: str, fp: str) -> bool:
+def _passed(project: Path, wt: Path, cfg: dict, name: str, kind: str) -> bool:
     if kind == "build":
-        return (store.read_json(_products(wt)) or {}).get(name) == fp
-    return bool((store.read_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json") or {}).get("ok"))
+        return (store.read_json(_products(wt)) or {}).get(name) == fingerprint(wt, cfg, name, kind)
+    done = lambda k: bool((store.read_json(store.state(project) / "build" / f"{name}-{k}-{fingerprint(wt, cfg, name, k)}.json") or {}).get("ok"))
+    return done(kind) or kind == "quick" and done("test")       # 整套测试过了的内容，快测不用再跑
 
 
-def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "") -> tuple[bool, str, bool]:
-    """跑一个模块的构建（kind=build）或测试（kind=test）。返回 (通过, 输出, 是不是跳过的)。
-    命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。"""
+def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "", *, heavy: bool = False, changed=()) -> tuple[bool, str, bool]:
+    """跑一个模块的构建（build）、整套测试（test）或工单用的快测（quick）。返回 (通过, 输出, 是不是跳过的)。
+    heavy 是整批的：只用一部分构建通道、降低优先级，给工单的让路。changed 是这次要验的改动，命令从 FACTORY_CHANGED 指的文件里读得到；
+    同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。"""
     fp = fingerprint(wt, cfg, name, kind)
-    if _passed(project, wt, name, kind, fp):
+    if _passed(project, wt, cfg, name, kind):
         records.add(project, step=kind, module=name, job=job, ok=True, skipped=True, seconds=0, wait_seconds=0)
         return True, "", True
     queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
-    with channels.build(project, job):
+    log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
+    listing, failed = log.with_suffix(".changed"), log.with_suffix(".failed")
+    store.write_text(listing, "".join(f"{f}\n" for f in sorted(changed)))
+    env = {**os.environ, "FACTORY_CHANGED": str(listing), **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
+    with channels.build(project, job, heavy):
         started = time.time()
-        log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
-        log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "w") as out:
-            p = subprocess.Popen(["bash", "-c", cfg["modules"][name][kind]], cwd=wt / cfg["modules"][name]["path"],
-                                 stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+            p = subprocess.Popen(["bash", "-c", cfg["modules"][name][kind]], cwd=wt / cfg["modules"][name]["path"], env=env,
+                                 stdout=out, stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=(lambda: os.nice(10)) if heavy else None)
             if job:     # 构建期间没有别的动静：告诉看门狗最晚什么时候该有；构建有自己的时限，这段时间不算进会话的时限
                 store.change(project, "jobs", job, lambda j: j.update(deadline=time.time() + limit + 60, building={"since": started, "pid": p.pid},
                                                                       children=watchdog.living(j.get("children", [])) + [p.pid]))
@@ -75,6 +81,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "")
         if job:
             store.change(project, "jobs", job, lambda j: j.update(building=None, waited=j.get("waited", 0) + seconds))
     text = log.read_text(encoding="utf-8", errors="replace")
+    failed.unlink(missing_ok=True) if ok else shutil.copy(log, failed)
     records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=round(started - queued))
     if ok and kind == "build":
         store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp})
@@ -82,5 +89,5 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "")
         store.write_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json",
                          {"ok": True, "at": store.now(), "job": job, "seconds": seconds})
     if code == BROKEN:
-        raise questions.Stuck(f"模块 {name} 的{'构建' if kind == 'build' else '测试'}命令报告环境坏了，不是代码的问题：\n{text[-1500:]}", scope="global")
+        raise questions.Stuck(f"模块 {name} 的{LABEL[kind]}命令报告环境坏了，不是代码的问题：\n{text[-1500:]}", scope="global")
     return ok, text, False

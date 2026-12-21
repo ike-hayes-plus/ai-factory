@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -628,6 +629,100 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(questions.auto(self.repo), [])
         questions.answer(self.repo, qid, 0)
         self.assertEqual(locked(["docs/api/a.md", "docs/api/b.md"]), ["docs/api/b.md"])
+
+    def test_quick_for_tickets(self):
+        """模块配了快测：工单用快测，整批才跑整套测试。快测读得到这次改了哪些文件；上次没过的，下一次读得到那次的输出。"""
+        (self.box / "quick.sh").write_text('echo quick >> "$BOX/quick"; cat "$FACTORY_CHANGED" >> "$BOX/changed"\n'
+                                           'test -z "$FACTORY_LAST_FAILURE" || grep -c 坏 "$FACTORY_LAST_FAILURE" >> "$BOX/again"\n! grep -r 坏 src\n')
+        self.configure(TOML + 'quick = \'bash "$BOX/quick.sh"\'\n')
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 坏"], ["put app/src/a.txt 好", "selftest"])))
+        self.assertEqual((b["state"], self.lines("quick"), self.lines("runs")), ("delivered", ["quick", "quick"], ["run"]))
+        self.assertEqual((set(self.lines("changed")), self.lines("again")), ({"app/src/a.txt"}, ["1"]))
+
+    def test_build_lanes(self):
+        """整批的构建留一条通道不用，工单的不用排在它后面；内存吃紧时一次只跑一个构建。"""
+        lane = lambda i: store.HOME / "channels" / f"build-{i}.lock"
+        entered = []
+
+        def enter(tag: str, heavy: bool) -> threading.Thread:
+            def body() -> None:
+                with channels.build(self.repo, heavy=heavy):
+                    entered.append(tag)
+            t = threading.Thread(target=body, daemon=True)
+            t.start()
+            return t
+
+        free, resources.free_percent = resources.free_percent, lambda: 50
+        self.addCleanup(lambda: setattr(resources, "free_percent", free))
+        lane(0).parent.mkdir(parents=True)
+        first = open(lane(0), "a")
+        fcntl.flock(first, fcntl.LOCK_EX)                   # 一个构建在跑
+        heavy = enter("整批", True)
+        enter("工单", False).join(5)
+        self.assertEqual(entered, ["工单"])                 # 工单的用第二条通道；整批的只能等第一条
+        resources.free_percent = lambda: 5
+        tight = enter("内存紧", False)
+        time.sleep(1.5)
+        self.assertEqual(entered, ["工单"])                 # 第二条通道空着，但内存吃紧、别的构建还在跑：等
+        first.close()
+        heavy.join(5)
+        tight.join(5)
+        self.assertEqual(sorted(entered), ["内存紧", "工单", "整批"])
+
+    def test_daily_check(self):
+        """每日检查：主分支变过，一天验一次全部模块；没过的替用户提一条需求去修，等用户确认。头一回只记下现在的样子。"""
+        self.assertEqual((scheduler.tick(self.repo, 0), self.lines("runs")), ([], []))
+        daily = self.repo / ".factory/daily.json"
+        store.write_json(daily, {**store.read_json(daily), "date": "2000-01-01"})
+        self.assertEqual(scheduler.tick(self.repo, 0), [])                              # 主分支没变过：不验
+        (self.repo / "app/src/b.txt").write_text("坏\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "有人直接改坏了主分支")
+        store.write_json(daily, {**store.read_json(daily), "date": "2000-01-01"})
+        key, = scheduler.tick(self.repo, 0)                                             # 不占名额：没有空线也派
+        self.drive(lambda: self.state("jobs", key) == "done", "每日检查做完")
+        r, = store.every(self.repo, "requirements")
+        self.assertIn("每日检查没过", r["text"])
+        self.assertEqual((store.read_json(daily)["ok"], self.lines("runs"), git(self.repo, "status", "--porcelain")), (False, ["run"], ""))
+
+    def test_notify_once(self):
+        """配了通知命令：有新的事等用户时运行一次，同一件事不重复说。暂停和通知命令互不覆盖。"""
+        cli.main(["notify", 'echo "$FACTORY_MESSAGE"', '>>', '"$BOX/told"'])
+        cli.main(["pause"])
+        self.assertEqual((job.paused(), bool(job.service()["notify"])), (True, True))
+        self.requirement("pending", title="加列表")
+        for _ in range(3):
+            scheduler.tick(self.repo, 1)
+        end = time.time() + 10
+        while not self.lines("told") and time.time() < end:
+            time.sleep(0.1)
+        time.sleep(0.5)
+        self.assertEqual(self.lines("told"), ["repo 有 1 件事等你：", "R-001 需求待确认：加列表"])
+
+    def test_cli_instead_of_page(self):
+        """不在电脑前：命令行里看得到等自己处理的事，确认需求（不写回答的按推荐）、回答问题；报表列出慢的、花钱的、常犯的。"""
+        cli._projects(lambda known: known | {str(self.repo)})
+        real = cli._api
+        cli._api = lambda what, body=None: web.view(self.repo) if body is None else web.act(self.repo, what, body)
+        self.addCleanup(lambda: setattr(cli, "_api", real))
+        rid = self.requirement("pending", **{**self.FOUND, "unclear": [self.POINT]})
+        store.write_text(self.repo / ".factory/scenarios/R-001.md", "- 打开能看到列表\n")
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "held", "tickets": []})
+        qid = questions.ask(self.repo, {"title": "接口返回什么", "detail": "契约没写", "options": [{"label": "返回列表", "effect": "前端不用改", "change": False}],
+                                        "recommend": 0, "basis": "业内通行做法", "reason": "通行做法", "cost": "无", "reversible": True, "costs_money": False}, batch="B1")
+        text = cli.todo()
+        for part in ("R-001 需求待确认：加列表", "有歧义 1：排序——按什么排", "推荐：按时间", "打开能看到列表", f"{qid} B1：接口返回什么", "0. 返回列表：前端不用改  ← 推荐"):
+            self.assertIn(part, text)
+        self.assertEqual((cli.main(["confirm", rid]), cli.main(["answer", qid, "0", "照", "这个"])), (0, 0))
+        r, q = store.load(self.repo, "requirements", rid), store.load(self.repo, "questions", qid)
+        self.assertEqual((r["state"], r["unclear"][0]["answer"], q["state"], q["note"], cli.todo()), ("confirmed", "按时间", "answered", "照 这个", "没有等你处理的事"))
+        self.assertEqual(cli.main(["answer", qid, "0"]), 1)                             # 答过的不能再答
+        records.add(self.repo, step="test", module="app", ok=True, skipped=False, seconds=120, wait_seconds=60)
+        records.add(self.repo, step="ticket", ok=True, cost=1.5)
+        records.add(self.repo, step="finding", violates="CLAUDE.md 不写空方法")
+        report = records.report(self.repo)
+        for part in ("app test 1 0 0 2.0 分 2.0 分 1.0 分", "ticket 1.50", "1 CLAUDE.md 不写空方法"):
+            self.assertIn(part, report)
 
     def test_weekly_budget(self):
         """这一周的花费到了上限：不派新活，在跑的做完手上这一步停下，页面顶部写明什么时候重置；上一周花的不算。"""

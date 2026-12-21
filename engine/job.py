@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import config
+import gate
 import git
 import questions
 import records
@@ -50,9 +51,17 @@ class Job:
                 + (time.time() - building["since"] if watchdog.alive(building.get("pid")) else 0))
 
 
+def service(**changes) -> dict:
+    """全机的服务设置：暂停了没有（paused）、有事等用户时运行的通知命令（notify）。给了就改，返回改后的。"""
+    now = {**(store.read_json(store.HOME / "service.json") or {}), **changes}
+    if changes:
+        store.write_json(store.HOME / "service.json", now)
+    return now
+
+
 def paused() -> bool:
     """用户按了暂停，或这一周的花费到了上限：不派新活，在跑的做完手上这一步停下。"""
-    return bool((store.read_json(store.HOME / "service.json") or {}).get("paused") or records.over_budget())
+    return bool(service().get("paused") or records.over_budget())
 
 
 def new(project: Path, kind: str, target: str) -> str:
@@ -145,7 +154,27 @@ def _check(job: Job) -> tuple[bool, str]:
     return _on_requirement(job, "checking", "checking", lambda: _in_worktree(job, stage))
 
 
-KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply": _apply, "check": _check}
+def _daily(job: Job) -> tuple[bool, str]:
+    """每日检查（规格 5.3）：没过的替用户提一条需求去修，进待确认池，用户确认了才做。上一条还没修完的不重复提。"""
+    project = job.project
+    job.wt = git.daily(project, job.cfg["main"])
+    head = git.sh(job.wt, "rev-parse", "HEAD")[1]
+    job.beat("每日检查")
+    try:
+        ok, text, name = gate.everything(project, job.wt, job.id)
+    except questions.Stuck as stuck:
+        questions.hold(project, stuck)
+        return False, stuck.why
+    f = store.state(project) / "daily.json"
+    last = store.read_json(f) or {}
+    fixing = (store.load(project, "requirements", last.get("requirement", "")) or {}).get("state", "delivered") != "delivered"
+    rid = last.get("requirement", "") if ok or fixing else requirement.submit(
+        project, f"主分支的每日检查没过，把它修好。没过的是模块 {name}，输出的最后一段：\n\n{text[-3000:]}")
+    store.write_json(f, {**last, "head": head, "ok": ok, "requirement": rid})
+    return True, "" if ok else f"模块 {name} 没过"
+
+
+KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply": _apply, "check": _check, "daily": _daily}
 
 
 def main() -> int:

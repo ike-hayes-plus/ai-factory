@@ -49,28 +49,41 @@ def allowed(batch: dict, ticket: str = "") -> list[str]:
     return sorted({p for t in batch["tickets"] if not ticket or t["id"] == ticket for p in t["allowed_paths"]})
 
 
+def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str]) -> tuple[bool, str, str]:
+    """按顺序跑这些模块的这些步骤，遇到没过的停下。返回 (通过, 说明, 没过的模块)。"""
+    lines = []
+    for name, kind in plan:
+        if not cfg["modules"][name][kind]:
+            continue
+        ok, out, skipped = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed)
+        lines.append(f"[{name} {build.LABEL[kind]}] " + ("内容没变，上次已通过，跳过" if skipped else "通过" if ok else "没过"))
+        if not ok:
+            return False, "\n".join(lines) + f"\n\n{out[-6000:]}", name
+    return True, "\n".join(lines) or "没有改到需要构建或测试的模块", ""
+
+
+def everything(project: Path, wt: Path, job: str = "") -> tuple[bool, str, str]:
+    """每日检查：主分支上全部模块构建并跑整套测试，内容没变、上次通过的跳过。返回 (通过, 说明, 没过的模块)。"""
+    cfg = config.load(wt)
+    return _verify(project, wt, cfg, [(n, k) for n in config.ordered(cfg, set(cfg["modules"])) for k in ("build", "test")], job, True, set())
+
+
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, whole: bool = False, job: str = "") -> tuple[bool, str]:
     """files 是要验的改动。allowed 给了就查白名单（工单）；whole 是整批：依赖它们的模块里受这批改动影响的也一起验。
     受影响是指提到了本批改过或删掉的已有文件的名字；本批新加的文件别的模块还用不到，没提到的模块不构建也不测。
-    要验的模块依赖的模块先构建出来，本工作间里已有同样内容的产物就跳过。"""
+    要验的模块依赖的模块先构建出来，本工作间里已有同样内容的产物就跳过。
+    模块配了快测的，工单用快测，整批才跑整套测试。"""
     cfg = config.load(wt)
     bad = violations(wt, files, allowed) if allowed is not None else []
     if bad:
         return False, "改动不合规：\n" + "\n".join(f"- {b}" for b in bad)
     names = {n for n in (config.owner(cfg, f) for f in files) if n}
-    lines = []
     if whole:
         old = {Path(f).stem for f in git.sh(wt, "diff", "--name-only", "--no-renames", "--diff-filter=MD", f"{cfg['main']}...HEAD")[1].splitlines()}
         names |= {n for n in config.downstream(cfg, names) - names if _mentioned(wt, cfg, n, old)}
-    for name in config.ordered(cfg, names | config.upstream(cfg, names)):
-        for kind in ("build", "test") if name in names else ("build",):
-            if not cfg["modules"][name][kind]:
-                continue
-            ok, out, skipped = build.run(project, wt, cfg, name, kind, job)
-            lines.append(f"[{name} {kind}] " + ("内容没变，上次已通过，跳过" if skipped else "通过" if ok else "没过"))
-            if not ok:
-                return False, "\n".join(lines) + f"\n\n{out[-6000:]}"
-    return True, "\n".join(lines) or "没有改到需要构建或测试的模块"
+    test = lambda n: "test" if whole or not cfg["modules"][n]["quick"] else "quick"
+    plan = [(n, k) for n in config.ordered(cfg, names | config.upstream(cfg, names)) for k in (("build", test(n)) if n in names else ("build",))]
+    return _verify(project, wt, cfg, plan, job, whole, files)[:2]
 
 
 def main() -> int:

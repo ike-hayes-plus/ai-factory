@@ -1,11 +1,12 @@
 """运行记录：每一步的用时、排队时间、额度、结果；由它算时限、完成度、预计剩余时间（规格 5.8、5.12，结构 7.6、7.8）。"""
 import statistics
 import time
+from collections import Counter
 from pathlib import Path
 
 import store
 
-BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60}      # 没有历史时的起步值，秒；没列的步骤是 40 分钟
+BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60}      # 没有历史时的起步值，秒；没列的步骤是 40 分钟
 
 
 def add(project: Path, **row) -> None:
@@ -72,6 +73,28 @@ def progress(project: Path, lines: int) -> dict:
             "batches": [{**b, "left": round(b["left"])} for b in batches],
             "requirements": [{"id": r["id"], "title": r.get("title") or r["text"][:30], "state": r["state"], "note": r.get("note", ""),
                               **total([b for b in batches if b["requirement"] == r["id"]])} for r in store.every(project, "requirements")]}
+
+
+def report(project: Path) -> str:
+    """给用户看的三张表：哪个模块的构建和测试慢、排了多久；钱花在哪一步；评审最常指出违反哪一处。"""
+    runs: dict[tuple, dict] = {}
+    cost: Counter = Counter()
+    found: Counter = Counter()
+    for r in rows(project):
+        cost[r.get("step", "")] += r.get("cost", 0)
+        if r.get("step") == "finding":
+            found[r["violates"]] += 1
+        elif r.get("step") in ("build", "test", "quick"):
+            s = runs.setdefault((r["module"], r["step"]), Counter())
+            s.update(ran=int(not r["skipped"]), skipped=int(r["skipped"]), failed=int(not r["ok"]), seconds=r["seconds"], wait=r["wait_seconds"])
+            s["longest"] = max(s["longest"], r["seconds"])
+    minutes = lambda seconds: f"{seconds / 60:.1f} 分"
+    lines = ["构建和测试（按总用时排）：模块 步骤 跑了几次 跳过几次 没过几次 平均 最长 排队合计"]
+    lines += [f"  {m} {k} {s['ran']} {s['skipped']} {s['failed']} {minutes(s['seconds'] / max(1, s['ran']))} {minutes(s['longest'])} {minutes(s['wait'])}"
+              for (m, k), s in sorted(runs.items(), key=lambda x: -x[1]["seconds"])]
+    lines += ["花费（折合美元）：步骤 金额"] + [f"  {k} {v:.2f}" for k, v in cost.most_common() if v]
+    lines += ["评审指出最多的（值得写进项目规范的）：次数 违反了哪一处"] + [f"  {n} {v}" for v, n in found.most_common(10)]
+    return "\n".join(lines)
 
 
 def summary(project: Path) -> list[dict]:
