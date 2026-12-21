@@ -309,9 +309,10 @@ class FactoryTest(unittest.TestCase):
         q = {"title": "t", "detail": "d", "options": [{"label": "改", "effect": "e", "change": True}], "recommend": 0, "basis": "模型自己的判断",
              "reason": "r", "cost": "c", "reversible": True, "costs_money": False}
         self.batch(ticket("T1"), architect_script=[self.say({"tickets": [{**self.TICKET, "id": "T1", "title": "改过的"}, self.TICKET]})])
-        store.change(self.repo, "batches", "B1", {"state": "held"})
+        store.change(self.repo, "batches", "B1", {"state": "held", "review": {"blocking": [{"problem": "照旧内容提的"}], "head": "x", "round": 3}})
         questions.answer(self.repo, questions.ask(self.repo, q, batch="B1"), 0)
         self.assertEqual(store.load(self.repo, "batches", "B1")["state"], "held")          # 要改的先不放开
+        self.assertEqual(store.load(self.repo, "batches", "B1")["review"], {"head": "x"})  # 照旧内容提的评审意见作废
         self.run_kind("apply", "B1")
         b = store.load(self.repo, "batches", "B1")
         self.assertEqual((b["state"], [t["title"] for t in b["tickets"]], "pending_change" in b), ("ready", ["改过的", "写列表"], False))
