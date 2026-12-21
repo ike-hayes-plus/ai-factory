@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import config
 import store
 
 MARK = 31       # 冲突标记的长度：比文件里可能出现的 <<<<<<< 长，认不错
@@ -177,7 +178,8 @@ def rebase(wt: Path, main: str, resolve=None) -> str:
 
 # ---------- 主分支和远程 ----------
 def _remote(project: Path) -> str:
-    return "origin" if "origin" in sh(project, "remote")[1].split() else ""
+    """推到哪个远程。项目没打开推送（默认不推）或没配远程的是空串：只合入本地。"""
+    return "origin" if config.load(project)["push"] and "origin" in sh(project, "remote")[1].split() else ""
 
 
 def _advance(project: Path, main: str, to: str) -> str:
@@ -211,7 +213,7 @@ def merge(project: Path, main: str, branch: str) -> str:
 
 
 def push(project: Path, main: str, source: str) -> tuple[str, str]:
-    """把 source 推成远程的主分支。返回 (ok / rejected / failed / none, 输出)。rejected 是远程比本地新；none 是没配远程。"""
+    """把 source 推成远程的主分支。返回 (ok / rejected / failed / none, 输出)。rejected 是远程比本地新；none 是不用推。"""
     remote = _remote(project)
     if not remote:
         return "none", ""

@@ -15,7 +15,8 @@ def load(root: Path) -> dict:
         missing = [d for d in m["deps"] if d not in modules]
         if missing:
             raise ValueError(f"factory.toml：模块 {name} 依赖的 {missing} 没有声明")
-    return {"main": raw.get("main", "main"), "modules": modules, "models": {**MODELS, **raw.get("models", {})}, "run": raw.get("run", "")}
+    return {"main": raw.get("main", "main"), "modules": modules, "models": {**MODELS, **raw.get("models", {})}, "run": raw.get("run", ""),
+            "push": bool(raw.get("push", False))}
 
 
 def owner(cfg: dict, path: str) -> str | None:

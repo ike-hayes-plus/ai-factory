@@ -1,5 +1,6 @@
 """运行记录：每一步的用时、排队时间、额度、结果；由它算时限、完成度、预计剩余时间（规格 5.8、5.12，结构 7.6、7.8）。"""
 import statistics
+import time
 from pathlib import Path
 
 import store
@@ -13,6 +14,29 @@ def add(project: Path, **row) -> None:
 
 def rows(project: Path) -> list[dict]:
     return store.rows(store.state(project) / "records.jsonl")
+
+
+WEEK = 7 * 86400
+
+
+def budget() -> dict | None:
+    """用户设的每周花费上限（规格 6.12）：上限，和现在这一周的起止时刻。没设返回 None。"""
+    b = store.read_json(store.HOME / "budget.json")
+    if not b:
+        return None
+    start = time.mktime(time.strptime(b["since"], "%Y-%m-%d %H:%M"))
+    start += max(0, (time.time() - start) // WEEK) * WEEK
+    stamp = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+    return {"limit": b["limit"], "since": stamp(start), "resets": stamp(start + WEEK)}
+
+
+def over_budget() -> str:
+    """这一周全部项目的花费到上限了没有。到了返回给用户看的话；没到或没设上限返回空串。"""
+    b = budget()
+    if not b:
+        return ""
+    spent = sum(r.get("cost", 0) for p in store.read_json(store.HOME / "projects.json") or [] for r in rows(Path(p)) if r.get("at", "") >= b["since"])
+    return f"这一周花了折合 {spent:.0f} 美元，到了设的上限 {b['limit']:.0f}，停下了。{b['resets'][:16]} 重置后自动接着做" if spent >= b["limit"] else ""
 
 
 def expected(project: Path, step: str, module: str = "") -> int:

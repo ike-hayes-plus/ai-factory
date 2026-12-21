@@ -14,6 +14,7 @@ import config
 import git
 import job
 import questions
+import records
 import resources
 import session
 import store
@@ -78,7 +79,7 @@ def tick(project: Path, capacity: int) -> list[str]:
     _push_again(project)
     jobs = [j for j in store.every(project, "jobs") if j["state"] in ("queued", "running")]
     if job.paused() or any(q["scope"] == "global" for q in questions.waiting(project)):
-        return []           # 暂停了，或环境、额度有问题：不派新活
+        return []           # 暂停了、花费到上限了，或环境、额度有问题：不派新活
     busy = {(j["kind"], j["target"]) for j in jobs}
     wanted = [w for w in _wanted(project) if w not in busy]
     if any(j.get("waiting_since") for j in jobs):       # 构建在排队：先派不用马上构建的
@@ -104,6 +105,8 @@ def overview(project: Path) -> dict:
     world = [q for q in asked if q["scope"] == "global"]
     if world:
         return {"stopped": True, "why": f"环境或额度有问题，全部停下了：{world[0]['title']}", "answer_first": world[0]["id"]}
+    if spent := records.over_budget():
+        return {"stopped": True, "why": spent, "answer_first": ""}
     if any(j["state"] == "running" and session.OFFLINE in j.get("doing", "") for j in store.every(project, "jobs")):
         return {"stopped": True, "why": f"{session.OFFLINE}。恢复后自动接着做，不用你处理", "answer_first": ""}
     if not batches or any(b["state"] in ("ready", "running") for b in batches) or not any(b["state"] == "held" for b in batches):

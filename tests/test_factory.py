@@ -37,6 +37,7 @@ import web  # noqa: E402
 from stages import design, requirement  # noqa: E402
 
 TOML = '''main = "main"
+push = true
 
 [modules.app]
 path = "app"
@@ -590,6 +591,36 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "T1 resume", "architect new", "review new"]))
         self.assertEqual(b["tickets"][0]["allowed_paths"], ["app/", "registry/"])
         self.assertTrue((self.repo / "registry/list.txt").is_file())
+
+    def test_no_push_by_default(self):
+        """项目没打开推送：只合入本地的主分支，远程不动。"""
+        self.configure(TOML.replace("push = true\n", ""))
+        before = git(self.remote, "rev-parse", "main")
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
+        self.assertEqual((b["state"], b["note"], git(self.remote, "rev-parse", "main")), ("delivered", "", before))
+        self.assertEqual(git(self.repo, "log", "--format=%s", "-1", "main").strip(), "T1: 工单 T1")
+
+    def test_downstream_only_built(self):
+        """整批门禁：依赖本批改动的模块只构建一遍（确认没被改得编译不过），不跑它们的测试。"""
+        (self.repo / "web").mkdir()
+        (self.repo / "web/a.txt").write_text("页面\n")
+        self.configure(TOML + '\n[modules.web]\npath = "web"\ndeps = ["app"]\nbuild = \'echo web >> "$BOX/builds"\'\ntest = \'echo web >> "$BOX/runs"\'\n')
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
+        self.assertEqual((b["state"], self.lines("builds"), self.lines("runs")), ("delivered", ["web"], ["run"]))
+
+    def test_weekly_budget(self):
+        """这一周的花费到了上限：不派新活，在跑的做完手上这一步停下，页面顶部写明什么时候重置；上一周花的不算。"""
+        cli._projects(lambda known: known | {str(self.repo)})
+        self.batch(ticket("T1"))
+        week = lambda days: time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - days * 86400))
+        store.append(self.repo / ".factory/records.jsonl", {"at": week(9) + ":00", "step": "ticket", "ok": True, "cost": 50})
+        self.assertIn("每周最多花折合 10 美元", cli.budget(["10", week(8)]))
+        self.assertEqual((records.over_budget(), job.paused()), ("", False))        # 九天前花的在上一周
+        records.add(self.repo, step="ticket", ok=True, cost=10)
+        self.assertEqual((job.paused(), scheduler.tick(self.repo, 1)), (True, []))
+        self.assertIn("重置后自动接着做", scheduler.overview(self.repo)["why"])
+        cli.budget(["off"])
+        self.assertFalse(job.paused())
 
     def test_limits_per_module(self):
         """构建和测试的时限按模块各算各的：快的模块不会把慢模块的时限拉短。"""

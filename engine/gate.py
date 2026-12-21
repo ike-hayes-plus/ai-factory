@@ -38,16 +38,16 @@ def allowed(batch: dict, ticket: str = "") -> list[str]:
 
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, whole: bool = False, job: str = "") -> tuple[bool, str]:
-    """files 是要验的改动。allowed 给了就查白名单（工单）；whole 时连依赖它们的模块一起验（整批）。
-    要验的模块依赖的模块先构建出来（本工作间里已有同样内容的产物就跳过），不跑它们的测试。"""
+    """files 是要验的改动。allowed 给了就查白名单（工单）；whole 是整批：另把依赖它们的模块构建一遍，确认没被改得编译不过。
+    只有改到的模块跑测试。它们依赖的模块先构建出来；构建都是本工作间里已有同样内容的产物就跳过。"""
     cfg = config.load(wt)
     bad = violations(wt, files, allowed) if allowed is not None else []
     if bad:
         return False, "改动不合规：\n" + "\n".join(f"- {b}" for b in bad)
     names = {n for n in (config.owner(cfg, f) for f in files) if n}
-    targets, lines = config.downstream(cfg, names) if whole else names, []
-    for name in config.ordered(cfg, targets | config.upstream(cfg, targets)):
-        for kind in ("build", "test") if name in targets else ("build",):
+    built, lines = config.downstream(cfg, names) if whole else names, []
+    for name in config.ordered(cfg, built | config.upstream(cfg, built)):
+        for kind in ("build", "test") if name in names else ("build",):
             if not cfg["modules"][name][kind]:
                 continue
             ok, out, skipped = build.run(project, wt, cfg, name, kind, job)

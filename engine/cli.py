@@ -7,14 +7,18 @@
     factory uninstall
     factory run                不装服务，在前台运行
     factory pause | resume     暂停：不派新活，在跑的做完手上这一步停下
+    factory budget <上限> <起算时刻>   每周花费上限，折合美元；起算时刻是周额度哪天几点重置，如 "2026-12-21 12:00"。到了上限停下，重置后自动接着做
+    factory budget off         不设上限
     factory status
 """
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import job
+import records
 import scheduler
 import store
 import web
@@ -69,8 +73,22 @@ def uninstall() -> str:
     return "后台服务已卸载。在跑的作业会做完手上的会话；项目里的状态都还在"
 
 
+def budget(args: list[str]) -> str:
+    f = store.HOME / "budget.json"
+    if args == ["off"]:
+        f.unlink(missing_ok=True)
+        return "不设上限了"
+    try:
+        limit, since = float(args[0]), args[1]
+        time.strptime(since, "%Y-%m-%d %H:%M")
+    except (ValueError, IndexError):
+        return __doc__
+    store.write_json(f, {"limit": limit, "since": since})
+    return f"每周最多花折合 {limit:.0f} 美元，从 {since} 起每 7 天重置"
+
+
 def status() -> str:
-    lines = [f"页面：http://127.0.0.1:{web.PORT}", "已暂停" if job.paused() else "运行中（服务没装或没启动时什么都不会做）"]
+    lines = [f"页面：http://127.0.0.1:{web.PORT}", records.over_budget() or ("已暂停" if job.paused() else "运行中（服务没装或没启动时什么都不会做）")]
     for p in scheduler.projects():
         working = [j for j in store.every(p, "jobs") if j["state"] == "running"]
         lines.append(f"{p}：{len(working)} 个作业在跑" + "".join(f"\n  {j['id']} {j['kind']} {j['target']}：{j.get('doing', '')}" for j in working))
@@ -91,6 +109,8 @@ def main(argv: list[str]) -> int:
         scheduler.main()
     elif cmd in ("pause", "resume"):
         store.write_json(store.HOME / "service.json", {"paused": cmd == "pause"})
+    elif cmd == "budget" and args:
+        print(budget(args))
     elif cmd == "status":
         print(status())
     else:

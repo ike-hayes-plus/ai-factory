@@ -13,6 +13,7 @@ from pathlib import Path
 import config
 import git
 import questions
+import records
 import store
 import watchdog
 from stages import deliver, design, develop, requirement, review
@@ -50,8 +51,8 @@ class Job:
 
 
 def paused() -> bool:
-    """用户按了暂停：不派新活，在跑的做完手上这一步停下。"""
-    return bool((store.read_json(store.HOME / "service.json") or {}).get("paused"))
+    """用户按了暂停，或这一周的花费到了上限：不派新活，在跑的做完手上这一步停下。"""
+    return bool((store.read_json(store.HOME / "service.json") or {}).get("paused") or records.over_budget())
 
 
 def new(project: Path, kind: str, target: str) -> str:
