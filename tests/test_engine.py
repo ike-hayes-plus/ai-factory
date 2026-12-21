@@ -548,6 +548,23 @@ class EngineTest(unittest.TestCase):
         self.assertEqual({q["status"] for q in autopilot.collect_status(wt)["queue"]}, {"merged"})
         self.assertEqual((self.calls("plan Skip"), self.calls("plan Next")), (2, 1))
 
+    def test_fixed_after_rebase(self):
+        """整批 full 过了之后主分支才动：变基合出来的门禁没过，当场修、再跑 quick 就合入，不退回评审步骤重跑 full。"""
+        repo, wt = self.project("Moved")
+        (repo / "src/list.txt").write_text("原\n")
+        # 第二次门禁（整批 full）跑的时候，别的线往主分支的同一份清单加了一行
+        (repo / "move.sh").write_text('n=$(cat ../n 2>/dev/null || echo 0); echo $((n + 1)) > ../n; [ "$n" != 1 ] && exit 0\n'
+                                      'echo 撞 >> ../repo/src/list.txt && git -C ../repo commit -qam 别的线合入\n')
+        profile = repo / ".ai-factory/project-profile.yaml"
+        profile.write_text(profile.read_text().replace(
+            "autopilot:", '  - "bash move.sh"\n  - "! (grep -q Add src/list.txt && grep -q 撞 src/list.txt)"\nautopilot:', 1))
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "清单")
+        self.finish(self.start(wt), wt)
+        log = (wt / ".ai-factory/state/autopilot/LOG.md").read_text()
+        self.assertEqual((repo / "src/list.txt").read_text(), "原\n好\nAdd\n")
+        self.assertEqual((self.calls("review Moved"), self.calls("fix rebased"), log.count("当场修"), log.count("退回评审步骤")), (1, 1, 1, 0))
+
     def test_new_engine_without_stopping(self):
         """主分支上换了引擎：在跑的线做完手上这批就自己换上，不用停线；新引擎起不来的不换，旧的接着跑。"""
         repo, wt = self.project("NewA [DepA]", "NewB [DepB]")

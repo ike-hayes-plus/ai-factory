@@ -16,7 +16,8 @@
             因为计划写错停下的（白名单漏文件、文件名不合规范等），自己改好契约和工单接着做，一批最多两次，其余才找用户
   reviewed  评审：审一轮，只修阻断项，再跑整批 full 门禁（一批只在这里跑，跑之前先同步主分支）；没过就接着修
   merged    合入：变基到主分支、快进合入主目录，再跑画像里的合入后命令。双方都是新增、没有重样的冲突自动合（两边都留），
-            别的冲突让模型照两边的用意合，两边要求互相矛盾才找用户；变基后门禁没过，退回评审步骤修一次，仍不过才找用户
+            别的冲突让模型照两边的用意合，两边要求互相矛盾才找用户；变基后门禁没过，当场修、再跑 quick（最多两次），
+            修不过的退回评审步骤修一次，仍不过才找用户
 画像配了 gate_repair 的，停下是因为检查脚本时自己修，只限两种：落实用户已经选过的决定，或修正脚本误判；不许借机放宽。在临时副本里改，
 只许改名单里的文件，再由另一次对话审核，都过了才单独提交到脚本所在的仓库；有一关没过就照旧找用户。
 画像配了 daily_check 的，每天开新批次前在主分支上跑一次 daily 门禁（每批不跑的下游检查放这里），没过就在队列最前面加一批去修。
@@ -835,6 +836,27 @@ class Autopilot:
         self.log(f"{batch} 已变基到 {self.main_branch} {main_head.strip()[:8]}")
         return True
 
+    def fix_rebased(self, batch: str, out: str) -> tuple[int, str]:
+        """变基后的门禁没过，多半是合冲突留下的小问题：当场修、再跑 quick，最多两次，返回最后一次门禁的结果。
+        整批 full 变基前已经过了，不为这点改动退回去重排一次（2026-12-21 有一批通过后又多排了一个半小时）。
+        没改出东西、改到白名单以外的，撤掉改动、原样返回，由外面退回评审步骤。"""
+        union, session = self.union_paths(), ""
+        for n in (1, 2):
+            self.log(f"{batch} 变基到新的 {self.main_branch} 后门禁没过，当场修（第 {n} 次）")
+            prompt = REBASE_FIX_PROMPT.format(batch=batch, main=self.main_branch, base=self.rebased_from, union=" ".join(union), fail=out[-3000:])
+            rc, _ = self.claude("merge", batch, prompt, self.profile_tools(), resume=session)
+            session = self.session
+            dirty = set(self.dirty())
+            if rc != 0 or not dirty or any(not factory.within(p, union) for p in dirty):
+                factory.discard(self.wt, dirty)
+                return 1, out
+            self.sh(["git", "add", "-A"])
+            self.sh(["git", "commit", "-q", "-m", f"合入修正({batch}): 变基后门禁没过的（自动驾驶）"])
+            rc, out = runner.gate(self.wt, "quick", "", batch)
+            if rc in (0, 10):
+                break
+        return rc, out
+
     def rebasing(self) -> Path:
         """变基进行到一半时才有的目录。"""
         return Path(self.sh(["git", "rev-parse", "--path-format=absolute", "--git-path", "rebase-merge"], log=False)[1].strip())
@@ -1145,6 +1167,8 @@ class Autopilot:
                 rc, out = 0, ""
                 if moved:
                     self.log(f"{batch} {self.main_branch} 新进来的改动和本批不在同一片代码，不重跑 quick 门禁")
+            if moved and rc not in (0, 10):
+                rc, out = self.fix_rebased(batch, out)
             if moved:
                 if rc != 0:
                     (self.ap / f"fullfail-{batch}.log").write_text(out, encoding="utf-8")
@@ -1533,6 +1557,17 @@ MERGE_PROMPT = """你是 ai-factory 队列模式的合并步骤。批次 {batch}
 2. 两边的功能都保留，合成本来就该写成的样子，删掉全部冲突标记。清单、计数、版本号按合并后的实际内容写；同一件事两边各做了一份的，留主分支的，本批的调用改过去。不许删改、放宽任何一边的测试断言来迁就。
 3. 只改上面这些文件；一边删了、确实该删的用 `git rm`。不提交，不动变基，也不跑构建和测试：合完由引擎统一跑。
 4. 最后一行输出 `AUTOPILOT_MERGE: DONE`。只有两边的业务规则、接口或数据含义互相矛盾，留哪个要人来定时，才输出 `AUTOPILOT_MERGE: CONFLICT <矛盾在哪，一句话>`。
+"""
+
+REBASE_FIX_PROMPT = """变基后门禁没过，当场修。你是 ai-factory 队列模式的合并步骤：批次 {batch} 的整批 full 门禁已经通过，变基到新的 {main} 之后门禁没过，日志末尾如下。无人值守：不要反问。对用户可见的文字一律用简体中文。
+
+```
+{fail}
+```
+
+1. 多半是合冲突时留下的。主分支新进来了什么看 `git log -p {base}..{main}`，本批改了什么看 `git diff {main}...HEAD`；把日志列出的问题一次改完，同类的问题在本批改过的文件里一并查一遍。
+2. 两边的功能都保留。不许删改、放宽测试断言，不许绕开检查来过关。
+3. 只改这些路径：{union}。不提交，不跑构建、测试和门禁：改完由引擎再跑一次。
 """
 
 FIX_PROMPT = """整批 full 门禁没过，日志末尾如下。把列出的问题一次改完，规则和上次一样，评审报告补上这一轮改了什么，最后一行照旧输出结论。

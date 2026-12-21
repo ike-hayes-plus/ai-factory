@@ -73,7 +73,7 @@ if m := re.search(r"规划步骤，本次只处理批次 ([\w-]+)", prompt):
     if b == "Vague":
         end("AUTOPILOT_PLAN: SKIP 定稿还没写定")
     put(f".ai-factory/contracts/CONTRACT-{b}-x.md")
-    path = {"Key": "key/k.txt", "Add": "src/list.txt"}.get(b, "src" if b.startswith("DAILY") else f"src/{b}.txt")
+    path = {"Key": "key/k.txt", "Add": "src/list.txt", "Moved": "src/list.txt"}.get(b, "src" if b.startswith("DAILY") else f"src/{b}.txt")
     (state / "BACKLOG.yaml").write_text(f'batch_id: "{b}"\ntasks:\n  - id: "{b}-01"\n    title: "写文件: 一"\n    status: "pending"\n'
                                         f'    depends_on: []\n    allowed_paths: ["{path}"]\n    acceptance: ["有文件"]\n')
     end("AUTOPILOT_PLAN: READY")
@@ -129,6 +129,10 @@ if prompt.startswith("整批 full 门禁没过"):
     put("src/list.txt", Path("src/list.txt").read_text().replace("撞", "好"))
     end("AUTOPILOT_REVIEW: PASS")
 
+if prompt.startswith("变基后门禁没过"):
+    called("fix rebased")
+    put("src/list.txt", Path("src/list.txt").read_text().replace("撞", "好"))
+    end("改好了")
 if m := re.search(r"合并步骤。批次 (\w+)", prompt):
     called(f"merge {m[1]}")
     if m[1] == "Clash":
@@ -170,6 +174,9 @@ if b == "Add":       # 自己和主分支往同一份清单末尾各加一行
     main = Path("../repo/src/list.txt")
     put(str(main), main.read_text() + "撞\n")
     subprocess.run(["git", "-C", "../repo", "commit", "-qam", "别的线合入"], check=True)
+    put("src/list.txt", Path("src/list.txt").read_text() + "Add\n")
+    end("ok")
+if b == "Moved":
     put("src/list.txt", Path("src/list.txt").read_text() + "Add\n")
     end("ok")
 if b in ("Both", "Clash"):       # 自己和主分支各自新建同一个文件
