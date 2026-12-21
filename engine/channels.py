@@ -25,19 +25,52 @@ def _grab(path: Path):
         return None
 
 
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _ahead(queue: Path, me: Path) -> set[str]:
+    """排在我前面、还活着的等待者要的通道。进程没了的排队记录顺手清掉。"""
+    out: set[str] = set()
+    for f in sorted(queue.glob("*.json")):
+        if f.name >= me.name:
+            break
+        if not _alive(int(f.stem.rsplit("-", 1)[1])):
+            f.unlink(missing_ok=True)
+            continue
+        out |= set(store.read_json(f) or [])
+    return out
+
+
 @contextmanager
-def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True):
+def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, queue: str = ""):
+    """先来先跑：排在前面的人要的通道，后来的不抢；前面的人用不了的通道（整批的不用留给工单的那条），后来的照用。
+    只靠抢锁的话，工单一张接一张地来，整批的可能一直轮不上。"""
+    waiting = store.HOME / "channels" / "queue" / (queue or paths[0].stem)
+    waiting.mkdir(parents=True, exist_ok=True)
+    me = waiting / f"{time.time():017.6f}-{os.getpid()}.json"
+    store.write_json(me, [p.name for p in paths])
     held, since = None, 0.0
-    while held is None:
-        held = next(filter(None, map(_grab, paths)), None)
-        if held and not ready():        # 占到了但现在不该开始：放开接着等
-            held.close()
-            held = None
-        if held is None:
-            if not since and job:       # 开始排队：让出名额
-                since = time.time()
-                store.change(project, "jobs", job, {"holds_slot": False, "waiting_since": since, "waiter": os.getpid()})
-            time.sleep(POLL)
+    try:
+        while held is None:
+            taken = _ahead(waiting, me)
+            held = next(filter(None, map(_grab, (p for p in paths if p.name not in taken))), None)
+            if held and not ready():        # 占到了但现在不该开始：放开接着等
+                held.close()
+                held = None
+            if held is None:
+                if not since and job:       # 开始排队：让出名额
+                    since = time.time()
+                    store.change(project, "jobs", job, {"holds_slot": False, "waiting_since": since, "waiter": os.getpid()})
+                time.sleep(POLL)
+    finally:
+        me.unlink(missing_ok=True)
     if since:
         store.change(project, "jobs", job, lambda j: j.update(
             holds_slot=True, waiting_since=0, waited=j.get("waited", 0) + time.time() - since, deadline=time.time() + 300))
@@ -59,7 +92,7 @@ def build(project: Path, job: str = "", heavy: bool = False):
         for f in others:
             f.close()
         return len(others) == len(lanes) - 1
-    return _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, roomy)
+    return _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, roomy, "build")
 
 
 def merge(project: Path, job: str = ""):

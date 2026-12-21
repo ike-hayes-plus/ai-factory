@@ -6,7 +6,7 @@ from pathlib import Path
 
 import store
 
-BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60}      # 没有历史时的起步值，秒；没列的步骤是 40 分钟
+BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60, "lint": 5 * 60}      # 没有历史时的起步值，秒；没列的步骤是 40 分钟
 
 
 def add(project: Path, **row) -> None:
@@ -85,7 +85,7 @@ def report(project: Path) -> str:
         cost[r.get("step", "")] += r.get("cost", 0)
         if r.get("step") == "finding":
             found[r["violates"]] += 1
-        elif r.get("step") in ("build", "test", "quick"):
+        elif r.get("step") in ("build", "test", "quick", "lint"):
             s = runs.setdefault((r["module"], r["step"]), Counter())
             s.update(ran=int(not r["skipped"]), skipped=int(r["skipped"]), failed=int(not r["ok"]), seconds=r["seconds"], wait=r["wait_seconds"])
             s["longest"] = max(s["longest"], r["seconds"])

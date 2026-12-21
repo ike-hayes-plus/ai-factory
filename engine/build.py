@@ -1,4 +1,5 @@
 """构建索引：按内容指纹决定跳过还是重跑（规格 5.3）。测试结果各条线共用；构建产物只认本工作间的。"""
+import contextlib
 import hashlib
 import os
 import shutil
@@ -13,7 +14,7 @@ import records
 import store
 import watchdog
 
-LABEL = {"build": "构建", "test": "测试", "quick": "快测"}
+LABEL = {"build": "构建", "test": "测试", "quick": "快测", "lint": "静态检查"}
 BROKEN = 75     # 模块的命令用这个退出码表示环境坏了（容器没起、端口被占、连不上依赖的服务），不是代码的问题
 
 
@@ -51,7 +52,8 @@ def _passed(project: Path, wt: Path, cfg: dict, name: str, kind: str) -> bool:
 
 
 def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "", *, heavy: bool = False, changed=()) -> tuple[bool, str, bool]:
-    """跑一个模块的构建（build）、整套测试（test）或工单用的快测（quick）。返回 (通过, 输出, 是不是跳过的)。
+    """跑一个模块的构建（build）、整套测试（test）、工单用的快测（quick）或静态检查（lint）。返回 (通过, 输出, 是不是跳过的)。
+    FACTORY_FINGERPRINT 是这个模块连同上游内容和这条命令的指纹：别的工作间构建过同样内容的，构建命令可以按它取回产物，不用重编。
     heavy 是整批的：只用一部分构建通道、降低优先级，给工单的让路。changed 是这次要验的改动，命令从 FACTORY_CHANGED 指的文件里读得到；
     同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。"""
     fp = fingerprint(wt, cfg, name, kind)
@@ -62,8 +64,9 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
     listing, failed = log.with_suffix(".changed"), log.with_suffix(".failed")
     store.write_text(listing, "".join(f"{f}\n" for f in sorted(changed)))
-    env = {**os.environ, "FACTORY_CHANGED": str(listing), **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
-    with channels.build(project, job, heavy):
+    env = {**os.environ, "FACTORY_CHANGED": str(listing), "FACTORY_FINGERPRINT": fp,
+           **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
+    with channels.build(project, job, heavy) if kind != "lint" else contextlib.nullcontext():     # 静态检查不构建，不排队
         started = time.time()
         with open(log, "w") as out:
             p = subprocess.Popen(["bash", "-c", cfg["modules"][name][kind]], cwd=wt / cfg["modules"][name]["path"], env=env,

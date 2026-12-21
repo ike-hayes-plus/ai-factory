@@ -23,6 +23,7 @@ os.environ.update(SRC=str(SRC), PATH=f"{TMP / 'bin'}:{os.environ['PATH']}", PYTH
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(SRC / "engine"))
 import channels  # noqa: E402
+import build  # noqa: E402
 import cli  # noqa: E402
 import config  # noqa: E402
 import gate  # noqa: E402
@@ -737,6 +738,59 @@ class FactoryTest(unittest.TestCase):
         heavy.join(5)
         tight.join(5)
         self.assertEqual(sorted(entered), ["内存紧", "工单", "整批"])
+
+    def test_build_queue_first_come(self):
+        """构建通道先来先跑：整批的先排上，通道一空就归它，后来的工单不抢；整批用不了的那条通道工单照用。"""
+        lane = lambda i: store.HOME / "channels" / f"build-{i}.lock"
+        free, resources.free_percent = resources.free_percent, lambda: 50
+        self.addCleanup(lambda: setattr(resources, "free_percent", free))
+        lane(0).parent.mkdir(parents=True)
+        busy = [open(lane(i), "a") for i in range(2)]
+        for f in busy:
+            fcntl.flock(f, fcntl.LOCK_EX)                   # 两条通道都有构建在跑
+        entered, done = [], threading.Event()
+
+        def enter(tag: str, heavy: bool) -> threading.Thread:
+            def body() -> None:
+                with channels.build(self.repo, heavy=heavy):
+                    entered.append(tag)
+                    done.wait(10)
+            t = threading.Thread(target=body, daemon=True)
+            t.start()
+            return t
+
+        enter("整批", True)
+        time.sleep(0.3)
+        enter("工单", False)
+        time.sleep(0.3)
+        busy[0].close()                                     # 整批能用的那条空了：归先排上的整批
+        time.sleep(1.5)
+        self.assertEqual(entered, ["整批"])
+        busy[1].close()                                     # 另一条空了：工单用它，不用等整批做完
+        time.sleep(1.5)
+        self.assertEqual(entered, ["整批", "工单"])
+        done.set()
+
+    def test_lint_first_and_all_at_once(self):
+        """静态检查先跑、不排构建通道，要验的模块一次查完报全；没过就不构建也不测。"""
+        (self.repo / "lib").mkdir()
+        (self.repo / "lib/a.txt").write_text("有\n")
+        self.configure(TOML + 'lint = "echo app 行太长; exit 1"\nbuild = \'echo app >> "$BOX/builds"\'\n'
+                       '\n[modules.lib]\npath = "lib"\nlint = "echo lib 缩进不对; exit 1"\ntest = "true"\n')
+        ok, text = gate.check(self.repo, self.repo, {"app/src/list.txt", "lib/a.txt"}, allowed=["app/", "lib/"])
+        self.assertFalse(ok)
+        self.assertIn("app 行太长", text)
+        self.assertIn("lib 缩进不对", text)
+        self.assertEqual((self.lines("builds"), self.lines("runs")), ([], []))
+
+    def test_build_gets_fingerprint(self):
+        """构建命令拿得到模块内容的指纹：内容一样就一样，别的工作间构建过的可以按它取回产物。"""
+        self.configure(TOML + 'build = \'echo "$FACTORY_FINGERPRINT" >> "$BOX/builds"\'\n')
+        build.run(self.repo, self.repo, config.load(self.repo), "app", "build")
+        (self.repo / "app/src/list.txt").write_text("改了\n")
+        build.run(self.repo, self.repo, config.load(self.repo), "app", "build")
+        first, second = self.lines("builds")
+        self.assertEqual((len(first), first != second), (32, True))
 
     def test_daily_check(self):
         """每日检查：主分支变过，一天验一次全部模块；没过的替用户提一条需求去修，等用户确认。头一回只记下现在的样子。"""

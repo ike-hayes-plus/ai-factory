@@ -49,9 +49,10 @@ def allowed(batch: dict, ticket: str = "") -> list[str]:
     return sorted({p for t in batch["tickets"] if not ticket or t["id"] == ticket for p in t["allowed_paths"]})
 
 
-def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str]) -> tuple[bool, str, str]:
+def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
+            every: bool = False) -> tuple[bool, str, str]:
     """按顺序跑这些模块的这些步骤。返回 (通过, 说明, 第一个没过的模块)。
-    工单的（heavy 为假）遇到没过的就停，开发改一处验一处。整批的一轮把错报全：测试没过的接着跑别的模块，
+    工单的遇到没过的就停，开发改一处验一处。整批的（heavy）和静态检查（every，几分钟就跑完）一轮把错报全：测试没过的接着跑别的模块，
     构建没过的只跳过它自己的测试和依赖它的模块——一轮只报一个模块，修一轮暴露下一个，一批要排十几轮整批门禁。"""
     lines, failures, broken = [], [], set()
     for name, kind in plan:
@@ -67,7 +68,7 @@ def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job
             failures.append((name, kind, out))
             if kind == "build":
                 broken.add(name)
-            if not heavy:
+            if not (heavy or every):
                 break
     if not failures:
         return True, "\n".join(lines) or "没有改到需要构建或测试的模块", ""
@@ -76,16 +77,16 @@ def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job
 
 
 def everything(project: Path, wt: Path, job: str = "") -> tuple[bool, str, str]:
-    """每日检查：主分支上全部模块构建并跑整套测试，内容没变、上次通过的跳过。返回 (通过, 说明, 没过的模块)。"""
+    """每日检查：主分支上全部模块静态检查、构建并跑整套测试，内容没变、上次通过的跳过。返回 (通过, 说明, 没过的模块)。"""
     cfg = config.load(wt)
-    return _verify(project, wt, cfg, [(n, k) for n in config.ordered(cfg, set(cfg["modules"])) for k in ("build", "test")], job, True, set())
+    return _verify(project, wt, cfg, [(n, k) for n in config.ordered(cfg, set(cfg["modules"])) for k in ("lint", "build", "test")], job, True, set())
 
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, whole: bool = False, job: str = "") -> tuple[bool, str]:
     """files 是要验的改动。allowed 给了就查白名单（工单）；whole 是整批：依赖它们的模块里受这批改动影响的也一起验。
     受影响是指提到了本批改过或删掉的已有文件的名字；本批新加的文件别的模块还用不到，没提到的模块不构建也不测。
     要验的模块依赖的模块先构建出来，本工作间里已有同样内容的产物就跳过。
-    模块配了快测的，工单用快测，整批才跑整套测试。"""
+    模块配了快测的，工单用快测，整批才跑整套测试。配了静态检查的先跑它。"""
     cfg = config.load(wt)
     bad = violations(wt, files, allowed) if allowed is not None else []
     if bad:
@@ -94,6 +95,10 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     if whole:
         old = {Path(f).stem for f in git.sh(wt, "diff", "--name-only", "--no-renames", "--diff-filter=MD", f"{cfg['main']}...HEAD")[1].splitlines()}
         names |= {n for n in config.downstream(cfg, names) - names if _mentioned(wt, cfg, n, old)}
+    # 静态检查不用构建、不排队，几分钟就能报出格式和规范问题：先把要验的模块都查完、一次报全，没过就不进构建排队
+    ok, text, _ = _verify(project, wt, cfg, [(n, "lint") for n in config.ordered(cfg, names)], job, whole, files, every=True)
+    if not ok:
+        return False, text
     test = lambda n: "test" if whole or not cfg["modules"][n]["quick"] else "quick"
     plan = [(n, k) for n in config.ordered(cfg, names | config.upstream(cfg, names)) for k in (("build", test(n)) if n in names else ("build",))]
     return _verify(project, wt, cfg, plan, job, whole, files)[:2]
