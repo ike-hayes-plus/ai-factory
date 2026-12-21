@@ -7,6 +7,7 @@ import store
 from stages import design
 
 PUSHES = 3      # 推送被拒（远程比本地新）最多重来几次
+REBASE_FIXES = 2    # 变基后整批门禁没过，架构当场修几次
 
 
 def _verified(job, doing: str) -> bool:
@@ -27,15 +28,36 @@ def _verified(job, doing: str) -> bool:
     return False
 
 
+def _rebased(job, base: str) -> bool:
+    """变基后再验。整批门禁变基前已经过了，这时没过多半是合冲突留下的，或主分支新进来的改动和本批对不上：
+    占着合入通道当场修，最多 REBASE_FIXES 次，修不过才找用户；不退回评审重排整批门禁（旧工厂这样退回，一批多排了一个半小时）。
+    和合冲突一样，改动只许在本批白名单里，不另评审。"""
+    main = job.cfg["main"]
+    for _ in range(REBASE_FIXES + 1):
+        job.beat("变基后再验")
+        files = set(git.sh(job.wt, "diff", "--name-only", f"{main}...HEAD")[1].splitlines())
+        ok, text = gate.check(job.project, job.wt, files, whole=True, job=job.id)
+        if ok:
+            return True
+        tried = store.load(job.project, "batches", job.target).get("rebase_fixes", 0)
+        if tried >= REBASE_FIXES:
+            raise questions.Stuck(f"变基到 {main} 后整批门禁没过，当场修了 {tried} 次仍没过：\n{text[-3000:]}")
+        store.change(job.project, "batches", job.target, {"rebase_fixes": tried + 1})
+        design.rescue(job, f"本批整批门禁已经通过，变基到新的 {main} 后没过（第 {tried + 1} 次当场修）。多半是合冲突留下的，"
+                           f"或主分支新进来的改动和本批对不上：新进来的看 `git log -p {base}..{main}`，本批的看 `git diff {main}...HEAD`。"
+                           "两边的功能都保留，同类问题在本批改过的文件里一并查一遍。\n" + text, f"{job.target}: 变基后修整批门禁")
+    return False
+
+
 def run(job) -> tuple[bool, str]:
     """返回 (交付了没有, 要用户留意的事)。没交付是因为代码又改过，要重新评审；交付不了抛出 Stuck。"""
     if not _verified(job, "整批门禁"):
         return False, ""
-    return land(job, lambda: _verified(job, "变基后再验"))
+    return land(job, lambda base: _rebased(job, base))
 
 
-def land(job, verified=lambda: True) -> tuple[bool, str]:
-    """把作业的分支合进主分支并推送。verified 在变基之后调用，返回 False 就先不合。"""
+def land(job, verified=lambda base: True) -> tuple[bool, str]:
+    """把作业的分支合进主分支并推送。verified(变基前主分支的位置) 在变基之后调用，返回 False 就先不合。"""
     main, branch = job.cfg["main"], f"factory/{job.target}"
     job.beat("等合入")
     with channels.merge(job.project, job.id):
@@ -46,10 +68,11 @@ def land(job, verified=lambda: True) -> tuple[bool, str]:
             if git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", main)[0] == 0:
                 return True, ""         # 上次推送成功后、记账前断的：主分支上已经有了
             job.beat("变基")
+            base = git.sh(job.wt, "merge-base", "HEAD", main)[1].strip()
             why = git.rebase(job.wt, main, lambda files: design.resolve(job, files))
             if why:
                 raise questions.Stuck(f"变基到 {main} 没成：{why}")
-            if not verified():
+            if not verified(base):
                 return False, ""
             job.beat("推送")
             state, out = git.push(job.project, main, branch)

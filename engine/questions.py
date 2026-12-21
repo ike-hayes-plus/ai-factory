@@ -63,6 +63,7 @@ def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user
             # 升级的次数重新算。答案要改东西的，以前的评审意见是照旧内容提的，作废，落实后带着决定重新评
             b["review"] = {k: v for k, v in (b.get("review") or {}).items() if k in (("head",) if option.get("change") else ("blocking", "head"))}
             b.pop("gate_rescued", None)
+            b.pop("rebase_fixes", None)
             if option.get("change"):
                 b["pending_change"] = qid
             elif not b.get("pending_change"):       # 上一个决定还没落实的，落实了才放开

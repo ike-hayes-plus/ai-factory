@@ -50,16 +50,29 @@ def allowed(batch: dict, ticket: str = "") -> list[str]:
 
 
 def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str]) -> tuple[bool, str, str]:
-    """按顺序跑这些模块的这些步骤，遇到没过的停下。返回 (通过, 说明, 没过的模块)。"""
-    lines = []
+    """按顺序跑这些模块的这些步骤。返回 (通过, 说明, 第一个没过的模块)。
+    工单的（heavy 为假）遇到没过的就停，开发改一处验一处。整批的一轮把错报全：测试没过的接着跑别的模块，
+    构建没过的只跳过它自己的测试和依赖它的模块——一轮只报一个模块，修一轮暴露下一个，一批要排十几轮整批门禁。"""
+    lines, failures, broken = [], [], set()
     for name, kind in plan:
         if not cfg["modules"][name][kind]:
+            continue
+        stopped = broken & ({name} | config.upstream(cfg, {name}))
+        if stopped:
+            lines.append(f"[{name} {build.LABEL[kind]}] {'、'.join(sorted(stopped))} 没构建出来，没跑")
             continue
         ok, out, skipped = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed)
         lines.append(f"[{name} {build.LABEL[kind]}] " + ("内容没变，上次已通过，跳过" if skipped else "通过" if ok else "没过"))
         if not ok:
-            return False, "\n".join(lines) + f"\n\n{out[-6000:]}", name
-    return True, "\n".join(lines) or "没有改到需要构建或测试的模块", ""
+            failures.append((name, kind, out))
+            if kind == "build":
+                broken.add(name)
+            if not heavy:
+                break
+    if not failures:
+        return True, "\n".join(lines) or "没有改到需要构建或测试的模块", ""
+    share = 6000 // len(failures)       # 交给模型的总长不变，每个没过的模块分一份末尾
+    return False, "\n".join(lines) + "".join(f"\n\n[{n} {build.LABEL[k]}]\n{out[-share:]}" for n, k, out in failures), failures[0][0]
 
 
 def everything(project: Path, wt: Path, job: str = "") -> tuple[bool, str, str]:

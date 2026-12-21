@@ -621,6 +621,44 @@ class FactoryTest(unittest.TestCase):
         b = self.run_job(self.batch(ticket("T1", ["append app/src/list.txt 改了", "put app/src/new.txt 新加的", "selftest"])))
         self.assertEqual((b["state"], self.lines("builds"), self.lines("runs")), ("delivered", ["web"], ["run", "web"]))
 
+    def test_whole_reports_every_failure(self):
+        """整批门禁一轮把错报全：测试没过的接着验别的模块，构建没过的只跳过依赖它的；工单的遇到没过的就停。"""
+        for name in ("lib", "mid"):
+            (self.repo / name).mkdir()
+            (self.repo / name / "a.txt").write_text("有\n")
+        self.configure(TOML + '\n[modules.lib]\npath = "lib"\nbuild = "echo 库没编过; exit 1"\ntest = "true"\n'
+                       '\n[modules.mid]\npath = "mid"\ndeps = ["lib"]\nbuild = "true"\ntest = "true"\n')
+        (self.repo / "app/src/a.txt").write_text("坏\n")
+        files = {"app/src/a.txt", "lib/a.txt", "mid/a.txt"}
+        ok, text = gate.check(self.repo, self.repo, files, whole=True)
+        self.assertFalse(ok)
+        self.assertIn("[app 测试] 没过", text)
+        self.assertIn("库没编过", text)
+        self.assertIn("[mid 构建] lib 没构建出来，没跑", text)
+        ok, text = gate.check(self.repo, self.repo, files, allowed=["app/", "lib/", "mid/"])
+        self.assertNotIn("库没编过", text)
+
+    def test_fixed_after_rebase(self):
+        """整批门禁过了，变基后和主分支新进来的改动对不上：架构当场修好就交付，不退回评审、不重排整批。"""
+        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\n'
+                       'test = \'echo run >> "$BOX/runs"; ! { test -e src/mine.txt && test -e src/theirs.txt && ! test -e src/glue.txt; }\'\n')
+        git(self.other, "pull", "-q")
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/mine.txt 我的", "selftest", "remote app/src/theirs.txt 别人的"]),
+                                    architect_script=[["put app/src/glue.txt 接上"]]))
+        self.assertEqual((b["state"], b["rebase_fixes"]), ("delivered", 1))
+        self.assertEqual(self.lines("calls"), ["T1 new", "review new", "architect new"])
+        self.assertEqual(git(self.remote, "show", "main:app/src/glue.txt"), "接上\n")
+
+    def test_rebase_fix_limited(self):
+        """变基后架构当场修不好的，停下问用户，本批不合进主分支。"""
+        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\n'
+                       'test = \'! { test -e src/mine.txt && test -e src/theirs.txt; }\'\n')
+        git(self.other, "pull", "-q")
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/mine.txt 我的", "selftest", "remote app/src/theirs.txt 别人的"]),
+                                    architect_script=[["put app/src/other.txt 没用"]]))
+        self.assertEqual(b["state"], "held")
+        self.assertNotIn("mine.txt", git(self.remote, "ls-tree", "-r", "--name-only", "main"))
+
     def test_protected_needs_grant(self):
         """受保护的路径：需求确认时没授权的，工单白名单里不许有；设计时问了、用户同意的才放开，这类问题不自动按推荐定。"""
         self.configure(TOML.replace("push = true\n", 'push = true\nprotected = ["docs/api/"]\n'))
