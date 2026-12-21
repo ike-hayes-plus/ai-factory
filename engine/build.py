@@ -7,9 +7,13 @@ import time
 from pathlib import Path
 
 import channels
+import questions
 import records
 import store
 import watchdog
+
+BROKEN = 75     # 模块的命令用这个退出码表示环境坏了（容器没起、端口被占、连不上依赖的服务），不是代码的问题
+
 
 def _git(wt: Path, *args: str, text: str | None = None) -> str:
     return subprocess.run(["git", "-C", str(wt), *args], input=text, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -44,12 +48,13 @@ def _passed(project: Path, wt: Path, name: str, kind: str, fp: str) -> bool:
 
 
 def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "") -> tuple[bool, str, bool]:
-    """跑一个模块的构建（kind=build）或测试（kind=test）。返回 (通过, 输出, 是不是跳过的)。"""
+    """跑一个模块的构建（kind=build）或测试（kind=test）。返回 (通过, 输出, 是不是跳过的)。
+    命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。"""
     fp = fingerprint(wt, cfg, name, kind)
     if _passed(project, wt, name, kind, fp):
         records.add(project, step=kind, module=name, job=job, ok=True, skipped=True, seconds=0, wait_seconds=0)
         return True, "", True
-    queued, limit = time.time(), records.limit(project, kind)
+    queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
     with channels.build(project, job):
         started = time.time()
         log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
@@ -57,16 +62,18 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "")
         with open(log, "w") as out:
             p = subprocess.Popen(["bash", "-c", cfg["modules"][name][kind]], cwd=wt / cfg["modules"][name]["path"],
                                  stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
-            if job:     # 构建期间没有别的动静：告诉看门狗最晚什么时候该有
-                store.change(project, "jobs", job, lambda j: j.update(deadline=time.time() + limit + 60, children=watchdog.living(j.get("children", [])) + [p.pid]))
+            if job:     # 构建期间没有别的动静：告诉看门狗最晚什么时候该有；构建有自己的时限，这段时间不算进会话的时限
+                store.change(project, "jobs", job, lambda j: j.update(deadline=time.time() + limit + 60, building={"since": started, "pid": p.pid},
+                                                                      children=watchdog.living(j.get("children", [])) + [p.pid]))
             try:
-                ok = p.wait(limit) == 0
+                code = p.wait(limit)
             except subprocess.TimeoutExpired:
                 os.killpg(p.pid, signal.SIGKILL)
-                p.wait()
-                ok = False
+                code = p.wait()
                 out.write(f"\n超过时限 {limit} 秒，已停掉\n")
-        seconds = round(time.time() - started)
+        seconds, ok = round(time.time() - started), code == 0
+        if job:
+            store.change(project, "jobs", job, lambda j: j.update(building=None, waited=j.get("waited", 0) + seconds))
     text = log.read_text(encoding="utf-8", errors="replace")
     records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=round(started - queued))
     if ok and kind == "build":
@@ -74,4 +81,6 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "")
     elif ok:
         store.write_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json",
                          {"ok": True, "at": store.now(), "job": job, "seconds": seconds})
+    if code == BROKEN:
+        raise questions.Stuck(f"模块 {name} 的{'构建' if kind == 'build' else '测试'}命令报告环境坏了，不是代码的问题：\n{text[-1500:]}", scope="global")
     return ok, text, False

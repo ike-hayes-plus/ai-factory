@@ -9,7 +9,7 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 def load(root: Path) -> dict:
     raw = tomllib.loads((Path(root) / "factory.toml").read_text(encoding="utf-8"))
     modules = {name: {"path": m["path"].strip("/"), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
-                      "test": m.get("test", ""), "role": m.get("role", "backend")}
+                      "test": m.get("test", ""), "role": m.get("role", "backend"), "limit": int(m.get("limit", 0))}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]
@@ -32,6 +32,17 @@ def downstream(cfg: dict, names: set[str]) -> set[str]:
         if not more:
             return out
         out |= more
+
+
+def upstream(cfg: dict, names: set[str]) -> set[str]:
+    """这些模块直接或间接依赖的模块，不含它们自己。"""
+    out, todo = set(), list(names)
+    while todo:
+        for d in cfg["modules"][todo.pop()]["deps"]:
+            if d not in out:
+                out.add(d)
+                todo.append(d)
+    return out - set(names)
 
 
 def ordered(cfg: dict, names: set[str]) -> list[str]:

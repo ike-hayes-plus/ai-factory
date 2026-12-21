@@ -23,8 +23,8 @@ def _session(job, prompt: str, step: str, resume: str = "") -> tuple[int, str, d
     return rc, out, use
 
 
-def rescue(job, problem: str, message: str, patch: Path | None = None) -> None:
-    """架构接手一次：在本批允许的路径内改好就提交；改不好就抛出 Stuck，带上它起草的问题。
+def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: str = "") -> None:
+    """架构接手一次：改好就提交；改不好就抛出 Stuck，带上它起草的问题。拆工单时漏掉的路径它可以补进白名单，记在 ticket 上（没给就记在最后一张）。
     patch 是开发留下的半截改动，先打回来给它看，没解决再存回去。"""
     batch = store.load(job.project, "batches", job.target)
     paths = gate.allowed(batch)
@@ -34,9 +34,11 @@ def rescue(job, problem: str, message: str, patch: Path | None = None) -> None:
         f"批次 {batch['id']} 里开发解决不了下面的问题，交给你接手一次。",
         f"```\n{problem[-6000:]}\n```",
         f"契约：{batch['contract']}" if batch.get("contract") else "", questions.decided(batch),
-        f"只许改这些路径：{' '.join(paths)}",
+        f"本批允许改的路径：{' '.join(paths)}",
         f"改完运行 `python3 {session.GATE}` 自测。解决不了的按技能里的格式提一个要用户决定的问题。"]), "rescue")
-    draft = (session.reply_json(out) or {}).get("question")
+    reply = session.reply_json(out) or {}
+    more = [p for p in reply.get("allow") or [] if isinstance(p, str) and p.strip() and not p.startswith(gate.FROZEN)] if isinstance(reply.get("allow"), list) else []
+    draft, paths = reply.get("question"), paths + more
     if isinstance(draft, dict) and questions.flaws(draft) and use.get("session"):      # 问题不合格：退回补一次
         _, out, _ = _session(job, f"你提的问题不合格：{'；'.join(questions.flaws(draft))}。补全后按同样的格式重新给出。", "rescue", use["session"])
         draft = (session.reply_json(out) or {}).get("question")
@@ -48,6 +50,9 @@ def rescue(job, problem: str, message: str, patch: Path | None = None) -> None:
             if done:
                 if patch:
                     patch.unlink(missing_ok=True)
+                if more:
+                    store.change(job.project, "batches", job.target, lambda b: next(
+                        (t for t in b["tickets"] if t["id"] == ticket), b["tickets"][-1])["allowed_paths"].extend(more))
                 return
             text = f"提交失败：{why[-300:]}"
         problem = f"{problem}\n\n架构接手后门禁仍没过：\n{text[-1500:]}"

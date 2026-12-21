@@ -15,15 +15,16 @@ def rows(project: Path) -> list[dict]:
     return store.rows(store.state(project) / "records.jsonl")
 
 
-def expected(project: Path, step: str) -> int:
-    """这种步骤预计用多少秒：做成了的历史用时的中位数，没有历史用起步值。"""
-    took = [r["seconds"] for r in rows(project) if r.get("step") == step and r.get("ok") and not r.get("skipped")]
+def expected(project: Path, step: str, module: str = "") -> int:
+    """这种步骤预计用多少秒：做成了的历史用时的中位数，没有历史用起步值。构建和测试按模块分开算：模块之间快慢能差几十倍。"""
+    took = [r["seconds"] for r in rows(project) if r.get("step") == step and r.get("ok") and not r.get("skipped")
+            and (not module or r.get("module") == module)]
     return round(statistics.median(took)) if took else BASE.get(step, 40 * 60)
 
 
-def limit(project: Path, step: str) -> int:
+def limit(project: Path, step: str, module: str = "") -> int:
     """时限：预计用时的 2 倍和起步值里较大的。"""
-    return max(2 * expected(project, step), BASE.get(step, 40 * 60))
+    return max(2 * expected(project, step, module), BASE.get(step, 40 * 60))
 
 
 def progress(project: Path, lines: int) -> dict:

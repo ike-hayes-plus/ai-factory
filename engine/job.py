@@ -4,6 +4,8 @@
 用法：python3 engine/job.py <项目目录> <作业编号>
 """
 import os
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -40,9 +42,11 @@ class Job:
     paused = staticmethod(lambda: paused())
 
     def waited(self) -> float:
-        """排队等通道一共等了多少秒：不算进时限。"""
+        """排队等通道、跑构建一共用了多少秒：不算进会话的时限。"""
         row = store.load(self.project, "jobs", self.id) or {}
-        return row.get("waited", 0) + (time.time() - row["waiting_since"] if row.get("waiting_since") else 0)
+        building = row.get("building") or {}
+        return (row.get("waited", 0) + (time.time() - row["waiting_since"] if row.get("waiting_since") else 0)
+                + (time.time() - building["since"] if watchdog.alive(building.get("pid")) else 0))
 
 
 def paused() -> bool:
@@ -148,6 +152,8 @@ def main() -> int:
     job = Job(project, key)
     store.change(project, "jobs", key, {"state": "running", "pid": os.getpid(), "started": time.time(), "children": []})
     job.beat("开工")
+    if sys.platform == "darwin" and shutil.which("caffeinate"):     # 有作业在跑时不让电脑空闲休眠；作业结束它跟着退出
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     job.cfg = config.load(project)
     ok, why = KINDS[job.kind](job)
     store.change(project, "jobs", key, {"state": "done" if ok else "failed", "note": why, "ended": time.time(), "children": []})

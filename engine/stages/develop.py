@@ -62,6 +62,8 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
         if session.unusable(rc, use) and not resume:
             git.save_patch(job.wt, patch)
             raise questions.Stuck(f"Claude 命令行用不了：{out.strip()[-300:]}", scope="global")
+        if broken := (store.load(job.project, "jobs", job.id) or {}).get("environment"):      # 自测时环境坏了：改到一半的留在工作间，修好后接着做
+            raise questions.Stuck(broken, scope="global")
         files = set(git.changed(job.wt))
         stop = STOP.findall(out)
         if stop:
@@ -85,7 +87,7 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
             git.save_patch(job.wt, patch)
             why = (f"开发说做不了：{problem}" if stop else f"同一个错连续出现，不再原样重试：\n{problem[-1500:]}" if same
                    else f"修了 {FIXES} 次仍没过：\n{problem[-1500:]}")
-            design.rescue(job, f"工单 {tid}（{t['title']}）{why}", message, patch)
+            design.rescue(job, f"工单 {tid}（{t['title']}）{why}", message, patch, tid)
             return
         last, resume = _signature(problem), use.get("session", "") if rc == 0 else ""
 

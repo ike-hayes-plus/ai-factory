@@ -542,16 +542,70 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual([(b["state"], len(b["tickets"])) for b in rows], [("waiting", 1)])
 
     def test_offline_has_limit(self):
-        """额度用完：页面顶部显示；等到上限还不恢复，当成环境问题问用户。"""
+        """连不上：页面顶部显示；等到上限还不恢复，当成环境问题问用户。额度用完的一直等到恢复，不问。"""
         key, saved = self.batch(ticket("T1")), (session._once, session.OFFLINE_LIMIT, session.RETRY_SECONDS)
         self.addCleanup(lambda: [setattr(session, n, v) for n, v in zip(("_once", "OFFLINE_LIMIT", "RETRY_SECONDS"), saved)])
-        session._once = lambda *a: (1, "You've hit your weekly limit · resets Dec 22", {"tools": 0, "session": ""})
         session.OFFLINE_LIMIT, session.RETRY_SECONDS = 0.3, 0.1
         store.change(self.repo, "jobs", key, {"state": "running"})
+        run = lambda: session.run(self.repo, "x", skill="backend", models={}, tools=[], limit=1, log=self.box / "l", beat=job.Job(self.repo, key).beat)
+        session._once = lambda *a: (1, "API Error: Connection error.", {"tools": 0, "session": ""})
         with self.assertRaises(questions.Stuck) as stuck:
-            session.run(self.repo, "x", skill="backend", models={}, tools=[], limit=1, log=self.box / "l", beat=job.Job(self.repo, key).beat)
+            run()
         self.assertEqual(stuck.exception.scope, "global")
         self.assertIn(session.OFFLINE, scheduler.overview(self.repo)["why"])
+        replies = [(1, "You've hit your weekly limit · resets Dec 22", {"tools": 0, "session": ""})] * 5 + [(0, "好了", {"tools": 1, "session": "s"})]
+        session._once = lambda *a: replies.pop(0)
+        self.assertEqual(run()[0], 0)
+
+    def configure(self, toml: str) -> None:
+        (self.repo / "factory.toml").write_text(toml)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "配置")
+        git(self.repo, "push", "-q", "origin", "main")
+
+    def test_upstream_built_once(self):
+        """要验的模块依赖的模块先构建出来，不跑它的测试；内容没变的不再构建。"""
+        (self.repo / "lib").mkdir()
+        (self.repo / "lib/a.txt").write_text("库\n")
+        self.configure(TOML + 'deps = ["lib"]\n\n[modules.lib]\npath = "lib"\nbuild = \'echo lib >> "$BOX/builds"\'\ntest = \'echo lib >> "$BOX/runs"\'\n')
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"]), ticket("T2", ["put app/src/b.txt 好", "selftest"])))
+        self.assertEqual((b["state"], self.lines("builds"), self.lines("runs")), ("delivered", ["lib"], ["run", "run"]))
+
+    def test_broken_environment_stops_everything(self):
+        """测试命令报告环境坏了：不让开发改代码、不交给架构，全部停下等用户；修好后接着做，改到一半的还在。"""
+        self.configure('main = "main"\n\n[modules.app]\npath = "app"\ntest = \'test ! -e "$BOX/broken" || exit 75\'\n')
+        (self.box / "broken").touch()
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
+        q = store.load(self.repo, "questions", b["question"])
+        self.assertEqual((b["state"], q["scope"], self.lines("calls")), ("held", "global", ["T1 new"]))
+        (self.box / "broken").unlink()
+        questions.answer(self.repo, q["id"], 0)
+        b = self.run_job(job.new(self.repo, "batch", "B1"))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "T1 new leftover decided", "review new decided"]))
+
+    def test_architect_adds_missed_path(self):
+        """拆工单时漏了路径：开发改不了，架构接手时补进白名单，不用问用户。需求、契约、项目配置补不进去。"""
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "put registry/list.txt 登记"]),
+                                    architect_script=[["say " + json.dumps({"allow": ["registry/", "factory.toml"]})]]))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "T1 resume", "architect new", "review new"]))
+        self.assertEqual(b["tickets"][0]["allowed_paths"], ["app/", "registry/"])
+        self.assertTrue((self.repo / "registry/list.txt").is_file())
+
+    def test_limits_per_module(self):
+        """构建和测试的时限按模块各算各的：快的模块不会把慢模块的时限拉短。"""
+        for module, seconds in (("fast", 10), ("fast", 10), ("slow", 3000)):
+            records.add(self.repo, step="test", module=module, ok=True, skipped=False, seconds=seconds)
+        self.assertEqual([records.limit(self.repo, "test", m) for m in ("fast", "slow", "new")], [900, 6000, 1800])
+
+    def test_build_time_not_in_session_limit(self):
+        """会话里跑构建的时间不算进会话的时限；构建进程已经没了的不算。"""
+        key = self.dead_job("batch", "B1")
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        store.change(self.repo, "jobs", key, {"building": {"since": time.time() - 5, "pid": os.getpid()}})
+        self.assertGreaterEqual(job.Job(self.repo, key).waited(), 5)
+        store.change(self.repo, "jobs", key, {"building": {"since": time.time() - 5, "pid": gone.pid}})
+        self.assertLess(job.Job(self.repo, key).waited(), 1)
 
     def test_auto_skips_blind_retry(self):
         """“按推荐定”不替用户答“已处理好，重试”：没有新信息，只会原样再错一遍。"""

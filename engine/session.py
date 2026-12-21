@@ -21,10 +21,11 @@ EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责
 READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)"]
 RETRY_SECONDS = int(os.environ.get("FACTORY_RETRY_SECONDS") or 60)
 # 连不上或额度用完时命令行报的错：等恢复就行。登录失效、参数不对不在内，等也没用
-UNREACHABLE = re.compile(r"^(?:API Error: (?:.*\b(?:Can't reach|Unable to connect|Connection error|Connection closed|timed out|overloaded"
-                         r"|ENOTFOUND|ECONN\w+|ETIMEDOUT|EAI_AGAIN)\b|(?:429|5\d\d)\b)|You've hit your .*limit|Claude (?:AI )?usage limit reached)", re.I)
+UNREACHABLE = re.compile(r"^API Error: (?:.*\b(?:Can't reach|Unable to connect|Connection error|Connection closed|timed out|overloaded"
+                         r"|ENOTFOUND|ECONN\w+|ETIMEDOUT|EAI_AGAIN)\b|(?:429|5\d\d)\b)", re.I)
+USED_UP = re.compile(r"^(?:You've hit your .*limit|Claude (?:AI )?usage limit reached)", re.I)
 OFFLINE = "连不上 Claude 或额度用完，在等恢复"
-OFFLINE_LIMIT = 6 * 3600        # 最多等这么久，秒；还不恢复就当成环境问题交给用户
+OFFLINE_LIMIT = 6 * 3600        # 连不上最多等这么久，秒；还不恢复就当成环境问题交给用户。额度用完的一直等：到重置或换了账号自己接上，问用户也没用
 CONTINUE = "刚才连接断了，活没做完。先看一下已经改了什么，接着做完，要求和输出格式不变。"
 
 
@@ -150,15 +151,16 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
 def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], limit: int, log: Path, beat, waited=lambda: 0.0,
         env: dict | None = None, resume: str = "") -> tuple[int, str, dict]:
     """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做。超时是 124，没装命令行是 127。
-    连不上或额度用完时原地等恢复（页面顶部会显示），等到上限还不恢复抛出 Stuck。"""
+    连不上或额度用完时原地等恢复（页面顶部会显示）；连不上的等到上限还不恢复抛出 Stuck。"""
     model, offline, since = str(models.get(STRENGTH[skill]) or ""), False, 0.0
     while True:
         rc, out, use = _once(wt, prompt, skill, model, tools, limit, env or {}, resume, beat, waited)
-        if rc in (0, 124, 127) or not UNREACHABLE.search(out.strip()):
+        used_up = bool(USED_UP.search(out.strip()))
+        if rc in (0, 124, 127) or not (used_up or UNREACHABLE.search(out.strip())):
             break
         offline, since = True, since or time.time()
         resources.limited()
-        if time.time() - since > OFFLINE_LIMIT:
+        if not used_up and time.time() - since > OFFLINE_LIMIT:
             raise questions.Stuck(f"{OFFLINE}，已经等了 {OFFLINE_LIMIT // 3600} 小时：{out.strip()[-300:]}", scope="global")
         beat(OFFLINE, within=RETRY_SECONDS + 300)
         if use["tools"] and use["session"]:     # 已经动过手的接着那次对话，不从头来

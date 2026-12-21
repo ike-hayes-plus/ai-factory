@@ -11,6 +11,7 @@ from pathlib import Path
 import build
 import config
 import git
+import questions
 import store
 
 SECRET = re.compile(rb"(AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY"
@@ -37,15 +38,16 @@ def allowed(batch: dict, ticket: str = "") -> list[str]:
 
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, whole: bool = False, job: str = "") -> tuple[bool, str]:
-    """files 是要验的改动。allowed 给了就查白名单（工单）；whole 时连依赖它们的模块一起验（整批）。"""
+    """files 是要验的改动。allowed 给了就查白名单（工单）；whole 时连依赖它们的模块一起验（整批）。
+    要验的模块依赖的模块先构建出来（本工作间里已有同样内容的产物就跳过），不跑它们的测试。"""
     cfg = config.load(wt)
     bad = violations(wt, files, allowed) if allowed is not None else []
     if bad:
         return False, "改动不合规：\n" + "\n".join(f"- {b}" for b in bad)
     names = {n for n in (config.owner(cfg, f) for f in files) if n}
-    lines = []
-    for name in config.ordered(cfg, config.downstream(cfg, names) if whole else names):
-        for kind in ("build", "test"):
+    targets, lines = config.downstream(cfg, names) if whole else names, []
+    for name in config.ordered(cfg, targets | config.upstream(cfg, targets)):
+        for kind in ("build", "test") if name in targets else ("build",):
             if not cfg["modules"][name][kind]:
                 continue
             ok, out, skipped = build.run(project, wt, cfg, name, kind, job)
@@ -61,11 +63,15 @@ def main() -> int:
     if not (project and batch):
         print("只能在工厂派的活里运行")
         return 2
-    wt = Path.cwd()
-    ok, text = check(Path(project), wt, set(git.changed(wt)), allowed=allowed(store.load(Path(project), "batches", batch), ticket or ""),
-                     job=os.environ.get("FACTORY_JOB", ""))
+    wt, job, broken = Path.cwd(), os.environ.get("FACTORY_JOB", ""), ""
+    try:
+        ok, text = check(Path(project), wt, set(git.changed(wt)), allowed=allowed(store.load(Path(project), "batches", batch), ticket or ""), job=job)
+    except questions.Stuck as stuck:
+        ok, text, broken = False, f"{stuck.why}\n\n这不是代码的问题，不要为它改代码，现在就结束。", stuck.why
+    if job:     # 留给引擎：会话结束后由它停下来等用户处理
+        store.change(Path(project), "jobs", job, {"environment": broken})
     print(text)
-    return 0 if ok else 1
+    return build.BROKEN if broken else 0 if ok else 1
 
 
 if __name__ == "__main__":
