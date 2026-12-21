@@ -93,6 +93,10 @@ def run(job) -> None:
         rv = batch.get("review") or {}
         if rv.get("passed"):
             return
+        if rv.get("round") and not rv.get("blocking") and rv.get("head") == git.sh(job.wt, "rev-parse", "HEAD")[1]:
+            # 评审通过后结论被作废过（整批门禁没过、交给架构），但代码一行没动：上次的结论还算数，不再评一遍
+            store.change(job.project, "batches", job.target, {"review": {**rv, "passed": True}})
+            return
         if rv.get("blocking"):
             if rv.get("round", 0) < ROUNDS:
                 _fix(job, batch, rv["blocking"])
