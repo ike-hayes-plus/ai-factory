@@ -83,21 +83,22 @@ def _on_batch(job: Job, stage) -> tuple[bool, str]:
 
 def _batch(job: Job) -> tuple[bool, str]:
     def stage() -> str:
-        delivered, note = False, ""
+        delivered, pushing, notice = False, "", ""
         while not delivered:        # 交付时代码又改过的，回头重新评审
             did = develop.run(job)
             if did == "paused" or did == "done" and job.paused():       # 暂停：做完手上这一步就停，回到就绪等恢复
                 store.change(job.project, "batches", job.target, {"state": "ready"})
                 return "暂停了"
             if did == "dropped":
-                note = "被新需求取代，没有留下的工单"
+                notice = "被新需求取代，没有留下的工单"
                 break
             review.run(job)
-            delivered, note = deliver.run(job)
+            delivered, pushing, notice = deliver.run(job)
+        note = "；".join(n for n in (pushing, notice) if n)
         git.give(job.project, "batches", job.target)
         store.change(job.project, "batches", job.target, {"state": "delivered", "note": note, "delivered": store.now(), "strikes": 0})
-        if note and did != "dropped":        # 合入了但没推上去：不只是这一批的事
-            questions.hold(job.project, questions.Stuck(note, scope="global"))
+        if pushing:         # 合入了但没推上去：不只是这一批的事，补推前全部停下
+            questions.hold(job.project, questions.Stuck(pushing, scope="global"))
         return note
 
     store.change(job.project, "batches", job.target, {"state": "running", "note": ""})
@@ -140,7 +141,8 @@ def _design(job: Job) -> tuple[bool, str]:
         if not r.get("base"):
             store.change(job.project, "requirements", job.target, {"base": git.sh(job.project, "rev-parse", job.cfg["main"])[1]})
         if design.plan(job, requirement.document(r)):       # 否则是先问用户，答完再来
-            deliver.land(job)
+            if pushing := deliver.land(job)[1]:
+                questions.hold(job.project, questions.Stuck(pushing, scope="global"))
             git.give(job.project, "requirements", job.target)
             design.release(job)
     return _on_requirement(job, "designing", "confirmed", lambda: _in_worktree(job, stage))

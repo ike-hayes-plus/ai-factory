@@ -63,7 +63,7 @@ def _after_merge(job) -> str:
     """项目配了合入后命令的（比如把新构件装给依赖本项目的别的项目用），占着合入通道在主目录里跑，一批接一批按顺序。
     没成只告诉用户，不撤回合入：代码已经评审、验过了。返回要用户留意的事。"""
     command = job.cfg["after_merge"]
-    if not command:
+    if not command or job.kind != "batch":       # 设计作业合入的只是文档
         return ""
     job.beat("合入后命令")
     try:
@@ -76,15 +76,16 @@ def _after_merge(job) -> str:
     return "" if ok else f"合入后命令没成：{str(out)[-1000:]}"
 
 
-def run(job) -> tuple[bool, str]:
-    """返回 (交付了没有, 要用户留意的事)。没交付是因为代码又改过，要重新评审；交付不了抛出 Stuck。"""
+def run(job) -> tuple[bool, str, str]:
+    """返回 (交付了没有, 推送的问题, 别的要用户留意的事)。没交付是因为代码又改过，要重新评审；交付不了抛出 Stuck。"""
     if not _verified(job, "整批门禁"):
-        return False, ""
+        return False, "", ""
     return land(job, lambda base: _rebased(job, base))
 
 
-def land(job, verified=lambda base: True) -> tuple[bool, str]:
-    """把作业的分支合进主分支并推送。verified(变基前主分支的位置) 在变基之后调用，返回 False 就先不合。"""
+def land(job, verified=lambda base: True) -> tuple[bool, str, str]:
+    """把作业的分支推送并合进主分支。verified(变基前主分支的位置) 在变基之后调用，返回 False 就先不合。
+    返回 (合入了没有, 推送的问题, 合入后命令的问题)：推送没成算全局问题（结构 7.5），合入后命令没成只提醒。"""
     main, branch = job.cfg["main"], f"factory/{job.target}"
     job.beat("等合入")
     with channels.merge(job.project, job.id):
@@ -93,14 +94,14 @@ def land(job, verified=lambda base: True) -> tuple[bool, str]:
             if why:
                 raise questions.Stuck(why, scope="global")
             if git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", main)[0] == 0:
-                return True, _after_merge(job)      # 上次合入后、记账前断的：主分支上已经有了，合入后命令补跑一次
+                return True, "", _after_merge(job)      # 上次合入后、记账前断的：主分支上已经有了，合入后命令补跑一次
             job.beat("变基")
             base = git.sh(job.wt, "merge-base", "HEAD", main)[1].strip()
             why = git.rebase(job.wt, main, lambda files: design.resolve(job, files))
             if why:
                 raise questions.Stuck(f"变基到 {main} 没成：{why}")
             if not verified(base):
-                return False, ""
+                return False, "", ""
             job.beat("推送")
             state, out = git.push(job.project, main, branch)
             if state == "rejected":
@@ -108,6 +109,5 @@ def land(job, verified=lambda base: True) -> tuple[bool, str]:
             why = git.merge(job.project, main, branch)
             if why:
                 raise questions.Stuck(f"合入 {main} 没成：{why}", scope="global")
-            notes = [f"已合入本地 {main}，但推送远程失败：{out}" if state == "failed" else "", _after_merge(job)]
-            return True, "；".join(n for n in notes if n)
+            return True, f"已合入本地 {main}，但推送远程失败：{out}" if state == "failed" else "", _after_merge(job)
     raise questions.Stuck(f"推送被拒了 {PUSHES} 次：远程一直有新提交")
