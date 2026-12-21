@@ -4,27 +4,32 @@ import gate
 import git
 import questions
 import store
-from stages import design
+from stages import design, develop
 
 PUSHES = 3      # 推送被拒（远程比本地新）最多重来几次
+GATE_FIXES = 3      # 整批门禁没过，架构最多修几次（规格 6.4）
 REBASE_FIXES = 2    # 变基后整批门禁没过，架构当场修几次
 
 
 def _verified(job, doing: str) -> bool:
     """整批门禁：本批改到的模块和依赖它们的模块，指纹没变的都会跳过。
-    没过的交给架构接手一次，它改过代码就返回 False：要重新评审。"""
+    没过的交给架构修，它改过代码就返回 False：要重新评审。和开发修错一样（规格 6.4）最多 GATE_FIXES 次，
+    同一个错连续出现的不等次数用完就进待决策池；一次没过就找用户的话，整批门禁一批常要过好几轮，批次会一直搁着等人。"""
     job.beat(doing)
     git.discard(job.wt, set(git.changed(job.wt)))       # 工单都提交了，还有没提交的只能是上次接手到一半断了的：重来
     files = set(git.sh(job.wt, "diff", "--name-only", f"{job.cfg['main']}...HEAD")[1].splitlines())
     ok, text = gate.check(job.project, job.wt, files, whole=True, job=job.id)
     if ok:
         return True
-    if store.load(job.project, "batches", job.target).get("gate_rescued"):
-        raise questions.Stuck(f"{doing}没过，架构接手过一次仍没过：\n{text[-3000:]}")
+    tried = store.load(job.project, "batches", job.target).get("gate_fixes") or {}
+    count, sig = tried.get("count", 0), develop.signature(text.split("\n\n", 1)[-1])       # 去掉开头各模块通过没过的清单，只看报错
+    if count >= GATE_FIXES or sig == tried.get("last"):
+        why = "同一个错连续出现" if sig == tried.get("last") else f"架构修了 {count} 次"
+        raise questions.Stuck(f"{doing}没过，{why}：\n{text[-3000:]}")
     # 先作废评审结论再改：改完没来得及记账就断了，也不会把没评审过的代码合进去
     store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
+    store.change(job.project, "batches", job.target, {"gate_fixes": {"count": count + 1, "last": sig}})
     design.rescue(job, f"{doing}没过：\n{text[-3000:]}", f"{job.target}: 修整批门禁")
-    store.change(job.project, "batches", job.target, {"gate_rescued": True})
     return False
 
 

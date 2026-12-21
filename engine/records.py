@@ -77,7 +77,7 @@ def progress(project: Path, lines: int) -> dict:
 
 
 def report(project: Path) -> str:
-    """给用户看的三张表：哪个模块的构建和测试慢、排了多久；钱花在哪一步；评审最常指出违反哪一处。"""
+    """给用户看的报表：哪个模块的构建和测试慢、排了多久，哪些命令会让同样的代码白跑；钱花在哪一步；评审最常指出违反哪一处。"""
     runs: dict[tuple, dict] = {}
     cost: Counter = Counter()
     found: Counter = Counter()
@@ -89,10 +89,14 @@ def report(project: Path) -> str:
             s = runs.setdefault((r["module"], r["step"]), Counter())
             s.update(ran=int(not r["skipped"]), skipped=int(r["skipped"]), failed=int(not r["ok"]), seconds=r["seconds"], wait=r["wait_seconds"])
             s["longest"] = max(s["longest"], r["seconds"])
+            s["dirtied"] += int(r.get("dirtied", False))
     minutes = lambda seconds: f"{seconds / 60:.1f} 分"
     lines = ["构建和测试（按总用时排）：模块 步骤 跑了几次 跳过几次 没过几次 平均 最长 排队合计"]
     lines += [f"  {m} {k} {s['ran']} {s['skipped']} {s['failed']} {minutes(s['seconds'] / max(1, s['ran']))} {minutes(s['longest'])} {minutes(s['wait'])}"
               for (m, k), s in sorted(runs.items(), key=lambda x: -x[1]["seconds"])]
+    dirty = [f"  {m} {k} {s['dirtied']} 次" for (m, k), s in sorted(runs.items()) if s["dirtied"]]
+    if dirty:
+        lines += ["命令跑完模块内容变了（往模块里写了 git 不忽略的文件，同样的代码下次还得重跑；把生成物加进 .gitignore）："] + dirty
     lines += ["花费（折合美元）：步骤 金额"] + [f"  {k} {v:.2f}" for k, v in cost.most_common() if v]
     lines += ["评审指出最多的（值得写进项目规范的）：次数 违反了哪一处"] + [f"  {n} {v}" for v, n in found.most_common(10)]
     lines += ["评审的建议（没要求改，要做就提一条需求）："]

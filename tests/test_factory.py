@@ -638,6 +638,28 @@ class FactoryTest(unittest.TestCase):
         ok, text = gate.check(self.repo, self.repo, files, allowed=["app/", "lib/", "mid/"])
         self.assertNotIn("库没编过", text)
 
+    def test_whole_gate_fixed_in_rounds(self):
+        """整批门禁没过：架构修，每次的错不一样就接着修（最多 3 次），修好就交付，不一次没过就找用户。"""
+        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\nquick = "true"\ntest = \'cat src/a.txt; ! grep -rq 坏 src\'\n')
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 坏一", "selftest"]),
+                                    architect_script=[["put app/src/a.txt 坏二"], ["put app/src/a.txt 好"]]))
+        self.assertEqual((b["state"], b["gate_fixes"]["count"]), ("delivered", 2))
+        self.assertEqual(git(self.remote, "show", "main:app/src/a.txt"), "好\n")
+
+    def test_whole_gate_same_error_goes_up(self):
+        """整批门禁修完还是同一个错：不等次数用完，停下问用户。"""
+        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\nquick = "true"\ntest = \'cat src/a.txt; ! grep -rq 坏 src\'\n')
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 坏", "selftest"]), architect_script=[["put app/src/b.txt 别的"]]))
+        self.assertEqual((b["state"], b["gate_fixes"]["count"]), ("held", 1))
+        self.assertIn("同一个错连续出现", b["note"])
+
+    def test_command_that_dirties_module(self):
+        """测试命令往模块里写了 git 不忽略的文件：同样的代码下次还得重跑，报表里提示。"""
+        self.configure(TOML.replace("test = '", "test = 'date > out.txt; "))
+        gate.check(self.repo, self.repo, {"app/src/list.txt"})
+        self.assertIn("命令跑完模块内容变了", records.report(self.repo))
+        self.assertIn("  app test 1 次", records.report(self.repo))
+
     def test_fixed_after_rebase(self):
         """整批门禁过了，变基后和主分支新进来的改动对不上：架构当场修好就交付，不退回评审、不重排整批。"""
         self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\n'

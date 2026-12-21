@@ -82,7 +82,9 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
             store.change(project, "jobs", job, lambda j: j.update(building=None, waited=j.get("waited", 0) + seconds))
     text = log.read_text(encoding="utf-8", errors="replace")
     failed.unlink(missing_ok=True) if ok else shutil.copy(log, failed)
-    records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=round(started - queued))
+    # 命令自己往模块里写了 git 不忽略的文件：下次指纹对不上，同样的代码每次都白跑。记下来，报表里提示项目把生成物加进 .gitignore
+    dirtied = fingerprint(wt, cfg, name, kind) != fp
+    records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=round(started - queued), dirtied=dirtied)
     if ok and kind == "build":
         store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp})
     elif ok:

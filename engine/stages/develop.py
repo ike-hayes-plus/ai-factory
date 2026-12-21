@@ -31,7 +31,7 @@ def _prompt(batch: dict, t: dict, leftover: bool) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-def _signature(problem: str) -> str:
+def signature(problem: str) -> str:
     """一次失败的特征：出错的那几行，去掉数字（行号、耗时每次不一样）。"""
     lines = [l for l in problem.splitlines() if re.search(r"error|fail|错|没过|不合规|超出", l, re.I)] or problem.splitlines()[-5:]
     return re.sub(r"\d+", "#", "\n".join(lines[:8]))
@@ -82,14 +82,14 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
                 _set(job, tid, session=use["session"], attempts=attempt)
                 return
             problem, stop = f"提交失败：{why[-300:]}", [why]
-        same = _signature(problem) == last
+        same = signature(problem) == last
         if stop or same or attempt == FIXES + 1:
             git.save_patch(job.wt, patch)
             why = (f"开发说做不了：{problem}" if stop else f"同一个错连续出现，不再原样重试：\n{problem[-1500:]}" if same
                    else f"修了 {FIXES} 次仍没过：\n{problem[-1500:]}")
             design.rescue(job, f"工单 {tid}（{t['title']}）{why}", message, patch, tid)
             return
-        last, resume = _signature(problem), use.get("session", "") if rc == 0 else ""
+        last, resume = signature(problem), use.get("session", "") if rc == 0 else ""
 
 
 def run(job) -> str:
