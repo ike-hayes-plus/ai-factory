@@ -747,6 +747,17 @@ class FactoryTest(unittest.TestCase):
         self.assertTrue(gate.check(self.repo, self.repo, {"app/src/a.txt"})[0])
         self.assertEqual(self.lines("builds"), ["lib upstream", "lib verify"])
 
+    def test_project_env_and_setup(self):
+        """项目配的 env 和 setup 每条项目命令都带上（后台服务拿不到终端里激活的环境）；模块目录写错的报出来。"""
+        self.configure(TOML.replace('push = true', 'push = true\nsetup = "export FROM_SETUP=有"\nremote = "upstream"\n[env]\nFROM_ENV = "也有"')
+                       .replace('test = \'echo run', 'test = \'echo "$FROM_SETUP $FROM_ENV" >> "$BOX/env"; echo run'))
+        self.assertEqual(config.committed(self.repo)["remote"], "upstream")
+        self.assertTrue(build.run(self.repo, self.repo, config.load(self.repo), "app", "test")[0])
+        self.assertEqual(self.lines("env"), ["有 也有"])
+        (self.repo / "factory.toml").write_text(TOML + '\n[modules.web]\npath = "web"\ntest = "x"\n')
+        with self.assertRaisesRegex(ValueError, "web（web）"):
+            config.load(self.repo)
+
     def test_module_files(self):
         """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""
         cfg = config.parse('main = "main"\n[modules.p]\npath = "p"\ntest = "x"\n[modules.c]\npath = "p/c"\ntest = "x"\n')

@@ -164,10 +164,10 @@ def land(job, verified=lambda base: True) -> tuple[bool, str, str]:
     with channels.merge(job.project, job.id):
         for _ in range(PUSHES):
             why = git.sync_main(job.project, main)
-            if why and not why.startswith("拉取远程失败") and git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", f"origin/{main}")[0] == 0:
+            if why and not why.startswith("拉取远程失败") and git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", f"{job.cfg['remote']}/{main}")[0] == 0:
                 # 本批已经推上远程，推完的那几秒里有人往本地主分支提交了：只卡这一批，说清楚怎么理
                 raise questions.Stuck(f"本批已推到远程 {main}，但本地 {main} 上有推送前后新提交的内容，合不进来：{why}。"
-                                      f"把本地 {main} 上新提交的内容变基到 origin/{main} 上，然后重试")
+                                      f"把本地 {main} 上新提交的内容变基到 {job.cfg['remote']}/{main} 上，然后重试")
             if why:
                 raise questions.Stuck(why, scope="global")
             if git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", main)[0] == 0:

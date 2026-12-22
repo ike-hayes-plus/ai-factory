@@ -182,6 +182,11 @@ def execute(project: Path, job: str, command: str, cwd: Path, env: dict, limit: 
     started = time.time()
     readable = [env[k] for k in ("FACTORY_CHANGED", "FACTORY_LAST_FAILURE") if env.get(k)]
     prefix = jail(project, own, readable)
+    try:        # 项目配的环境（env）和每条命令前先跑的（setup，比如 eval "$(mise env)"）：后台服务拿不到终端里激活的环境
+        cfg = config.committed(project)
+        env, command = {**env, **cfg["env"]}, f"{cfg['setup']}\n{command}" if cfg["setup"] else command
+    except (OSError, ValueError):
+        pass
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "w") as out:
         p = subprocess.Popen([*prefix, "bash", "-c", command], cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
@@ -460,7 +465,8 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
            **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
     if kind == "build":     # 构建到一半没过，产物可能半新半旧：先作废记录，成功了再记
         store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k != name})
-    with channels.build(project, job, heavy) if kind != "lint" else channels.reading(project, job) as lane:     # 静态检查不构建，不排队
+    light = kind == "lint" and not cfg["modules"][name]["heavy_lint"]     # 静态检查不构建，不排队；要类型信息、和构建一样重的（tsc 这类）照样排
+    with channels.reading(project, job) if light else channels.build(project, job, heavy) as lane:
         env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)       # 同时跑的构建各自一个号，测试拿它错开端口和库名；不排队的静态检查另一个号
         started = time.time()
         code, seconds, timed_out = execute(project, job, cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env, limit, log,

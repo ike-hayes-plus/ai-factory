@@ -86,7 +86,9 @@ def install() -> str:
 
 
 # 后台服务拿不到终端里设的环境：项目的构建命令要用的 JDK、Maven、Node 都靠这些找到。安装时照抄当前终端的
-CARRIED = ("JAVA_HOME", "MAVEN_HOME", "M2_HOME", "MAVEN_OPTS", "GRADLE_HOME", "NVM_DIR", "SDKMAN_DIR", "PNPM_HOME", "LANG", "LC_ALL")
+CARRIED = ("JAVA_HOME", "MAVEN_HOME", "M2_HOME", "MAVEN_OPTS", "GRADLE_HOME", "NVM_DIR", "SDKMAN_DIR", "PNPM_HOME", "LANG", "LC_ALL",
+           "GOPATH", "GOROOT", "CARGO_HOME", "RUSTUP_HOME", "PYENV_ROOT", "UV_CACHE_DIR", "MISE_DATA_DIR", "ASDF_DIR", "ASDF_DATA_DIR")
+# 照抄不全的（按目录选版本的工具、要先激活的环境），项目在 factory.toml 里写 env 或 setup，每条项目命令都带上
 
 
 def _service_env() -> dict[str, str]:

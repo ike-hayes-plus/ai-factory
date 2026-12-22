@@ -212,7 +212,8 @@ def rebase(wt: Path, main: str, resolve=None) -> str:
 # ---------- 主分支和远程 ----------
 def _remote(project: Path) -> str:
     """推到哪个远程。项目没打开推送（默认不推）或没配远程的是空串：只合入本地。"""
-    return "origin" if config.committed(project)["push"] and "origin" in sh(project, "remote")[1].split() else ""
+    cfg = config.committed(project)
+    return cfg["remote"] if cfg["push"] and cfg["remote"] in sh(project, "remote")[1].split() else ""
 
 
 def _advance(project: Path, main: str, to: str) -> str:

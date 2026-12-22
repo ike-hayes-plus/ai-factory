@@ -9,10 +9,12 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
-       "ignore", "affected", "common_names", "together", "prebuild", "uses", "limits", "rules_files"}
+       "ignore", "affected", "common_names", "together", "prebuild", "uses", "limits", "rules_files",
+       "remote", "env", "setup"}
 USES = {"project", "version", "modules"}
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
-MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files"}
+MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
+          "heavy_lint"}
 
 
 def committed(project: Path) -> dict:
@@ -23,12 +25,20 @@ def committed(project: Path) -> dict:
     p = show(parse(p.stdout)["main"] if p.returncode == 0 else "main")      # 主目录停在没有配置的分支上：按默认的主分支名找
     if p.returncode != 0:
         raise ValueError(f"factory.toml 还没提交到主分支：{p.stderr.strip()[-200:]}")
-    return parse(p.stdout)
+    cfg = parse(p.stdout)
+    kind = lambda path: subprocess.run(["git", "cat-file", "-t", f"{cfg['main']}:{path}"], cwd=project, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL, text=True).stdout.strip()
+    if missing := [f"{n}（{m['path']}）" for n, m in cfg["modules"].items() if m["path"] and kind(m["path"]) != "tree"]:
+        raise ValueError("factory.toml：这些模块的目录在主分支上不存在：" + "、".join(missing))
+    return cfg
 
 
 def load(root: Path) -> dict:
-    """读工作间（或测试里给的目录）里的配置。"""
-    return parse((Path(root) / "factory.toml").read_text(encoding="utf-8"))
+    """读工作间（或测试里给的目录）里的配置。模块目录写错（不存在）的报出来：不然它的文件全变成不属于模块的，每批都问要不要验全部。"""
+    cfg = parse((Path(root) / "factory.toml").read_text(encoding="utf-8"))
+    if missing := [f"{n}（{m['path']}）" for n, m in cfg["modules"].items() if m["path"] and not (Path(root) / m["path"]).is_dir()]:
+        raise ValueError("factory.toml：这些模块的目录不存在：" + "、".join(missing))
+    return cfg
 
 
 def parse(text: str) -> dict:
@@ -59,7 +69,7 @@ def parse(text: str) -> dict:
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
                       "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
                       "inputs": [str(p) for p in m.get("inputs", [])], "sync": str(m.get("sync", "")),
-                      "sync_files": [str(p) for p in m.get("sync_files", [])]}
+                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False))}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]
@@ -79,6 +89,8 @@ def parse(text: str) -> dict:
                      for u in raw.get("uses", []) if isinstance(u, dict) and u.get("project")],
             "limits": {k: int(v) for k, v in raw.get("limits", {}).items()},
             "rules_files": [str(p) for p in raw.get("rules_files", [])],
+            "remote": str(raw.get("remote", "origin")), "env": {str(k): str(v) for k, v in raw.get("env", {}).items()},
+            "setup": str(raw.get("setup", "")),
             "not_secret": [str(p) for p in raw.get("not_secret", [])]}
 
 
