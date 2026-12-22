@@ -2,6 +2,7 @@
 接手开发解决不了的问题和合不了的变基冲突。"""
 from pathlib import Path
 
+import config
 import gate
 import git
 import questions
@@ -160,7 +161,7 @@ def plan(job, document: str) -> bool:
                                     for b in unfinished) if unfinished else ""] if p)
     fresh = "\n\n".join(p for p in [
         f"给需求 {rid} 做设计、拆任务、分批。需求文档（{doc}）的内容：\n{document}",
-        "项目的模块：\n" + "\n".join(f"- {n}：{m['path']}（{m['role']}）" for n, m in job.cfg["modules"].items()), news] if p)
+        config.overview(job.cfg, roles=True), news] if p)
     data = None
     # 用户答完问题、整体检查交回来的，接着原来的设计会话做；接不上（会话没了）就从头来
     for prompt, resume in ([(f"接着做 {rid} 的设计。\n\n{news}", r["design_session"])] if r.get("design_session") else []) + [(fresh, "")]:

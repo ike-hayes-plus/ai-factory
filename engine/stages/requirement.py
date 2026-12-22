@@ -1,6 +1,7 @@
 """需求（规格 5.2、5.4、5.7）：理解用户的原话，分两类，写验收场景，挑漏；用户确认后才放行，没开工的可以撤回重新确认。"""
 from pathlib import Path
 
+import config
 import questions
 import records
 import session
@@ -51,7 +52,7 @@ def run(job) -> None:
     others = [f"- {x['id']} {x.get('title', '')}" for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"]) and x["state"] != "delivered"]
     found = _ask(job, "requirement", "\n\n".join(p for p in [
         f"用户提的需求（{r['id']}）：\n{r['text']}",
-        "项目的模块：\n" + "\n".join(f"- {n}：{m['path']}" for n, m in modules.items()),
+        config.overview(job.cfg),
         "受保护的路径（要改到的必须列进 grants 并写明 paths，没列的后面不许改）：" + "、".join(job.cfg["protected"]) if job.cfg["protected"] else "",
         "比它早提、还没交付的需求：\n" + "\n".join(others) if others else "", questions.decided(r)] if p), flaws)
     unclear = [{**u, "by": "requirement"} for u in found["unclear"]]

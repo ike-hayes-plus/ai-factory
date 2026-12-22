@@ -7,8 +7,8 @@ from pathlib import Path
 MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构、评审、挑漏用强的，开发用省的（规格第 3 节）
 
 
-TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret"}
-MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports"}
+TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index"}
+MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc"}
 
 
 def committed(project: Path) -> dict:
@@ -43,7 +43,7 @@ def parse(text: str) -> dict:
     modules = {name: {"path": whole(m["path"]), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
                       "test": m.get("test", ""), "quick": m.get("quick", ""), "lint": m.get("lint", ""),
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
-                      "reports": str(m.get("reports", ""))}
+                      "reports": str(m.get("reports", "")), "desc": str(m.get("desc", ""))}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]
@@ -54,7 +54,7 @@ def parse(text: str) -> dict:
         raise ValueError(f"factory.toml：模块依赖成环：{' → '.join(loop)}")
     return {"main": raw.get("main", "main"), "modules": modules, "models": {**MODELS, **raw.get("models", {})},
             "run": raw.get("run", ""), "push": bool(raw.get("push", False)), "after_merge": raw.get("after_merge", ""),
-            "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", ""), "runtime": raw.get("runtime", ""),
+            "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", ""), "runtime": raw.get("runtime", ""), "docs_index": str(raw.get("docs_index", "")),
             "not_secret": [str(p) for p in raw.get("not_secret", [])]}
 
 
@@ -100,6 +100,14 @@ def _index(cfg: dict) -> dict[str, str]:
     if cached is None or len(cached) != len(cfg["modules"]):
         cached = cfg["_paths"] = {m["path"]: n for n, m in cfg["modules"].items()}
     return cached
+
+
+def overview(cfg: dict, roles: bool = False) -> str:
+    """交给会话的项目地图：模块、目录、一句话说明，文档索引在哪。会话照它按需去读，不用先把仓库扫一遍。"""
+    lines = [f"- {n}：{m['path'] or '.'}" + (f"（{m['role']}）" if roles else "") + (f" —— {m['desc']}" if m["desc"] else "")
+             for n, m in cfg["modules"].items()]
+    index = cfg.get("docs_index")
+    return "项目的模块：\n" + "\n".join(lines) + (f"\n\n文档索引在 {index}：先读它，只读和这次有关的章节，不通读文档" if index else "")
 
 
 def owner(cfg: dict, path: str) -> str | None:
