@@ -20,7 +20,7 @@
             修不过的退回评审步骤修一次，仍不过才找用户
 画像配了 gate_repair 的，停下是因为检查脚本时自己修，只限两种：落实用户已经选过的决定，或修正脚本误判；不许借机放宽。在临时副本里改，
 只许改名单里的文件，再由另一次对话审核，都过了才单独提交到脚本所在的仓库；有一关没过就照旧找用户。
-画像配了 daily_check 的，每天开新批次前在主分支上跑一次 daily 门禁（每批不跑的下游检查放这里），没过就在队列最前面加一批去修。
+画像配了 daily_check 的，每天开新批次前在主分支上跑一次 daily 门禁（每批不跑的下游检查放这里；配了 daily_at 的，过了本机时间这个钟点才跑），没过就在队列最前面加一批去修。
 主分支上换了引擎或画像的，做完手上这批自己换上，不用停线；新引擎起不来就用旧的接着跑。
 暂停：touch .ai-factory/state/PAUSE（或待办页点暂停），工厂做完当前工单、队列模式走完当前一步就停（不要直接杀进程）；再启动就接着往下跑。
 要用户定的事：批次置 needs-user，写成带选项的问题存进 questions/（格式见 engine/questions.py），详情在 needs/<批次>.md。
@@ -1339,6 +1339,16 @@ class Autopilot:
                 return True   # 先处理刚回答的，再从队列头排
         return progressed
 
+    @staticmethod
+    def daily_due(last: float, hour, now: float) -> bool:
+        """每日检查到点没有。画像配了 daily_at（本机时间的几点，0～23）的：最近一个这个钟点之后还没跑过才跑，免得白天占着一条线；没配的距上次满一天。"""
+        if hour is None or str(hour).strip() == "":
+            return now - last >= DAILY_SECONDS
+        mark = _dt.datetime.fromtimestamp(now).replace(hour=int(hour), minute=0, second=0, microsecond=0)
+        if mark.timestamp() > now:
+            mark -= _dt.timedelta(days=1)
+        return last < mark.timestamp()
+
     def daily_check(self) -> bool:
         """一天一次，在主分支上查上次通过以来的改动有没有弄坏下游；同一仓库的几条线只跑一次。没过返回 True：队列最前面加了一批去修。"""
         if not self.cfg.get("daily_check") or self.dirty():
@@ -1351,7 +1361,7 @@ class Autopilot:
                 return False         # 另一条线正在跑
             book = self.lock_dir / f"aif-daily-{self.repo_name}.json"
             last = qs.read_json(book) or {}
-            if time.time() - last.get("at", 0) < DAILY_SECONDS:
+            if not self.daily_due(last.get("at", 0), self.cfg.get("daily_at"), time.time()):
                 return False
             self.rebase_main(DAILY)
             head = self.sh(["git", "rev-parse", "HEAD"], log=False)[1].strip()

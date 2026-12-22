@@ -497,6 +497,21 @@ class EngineTest(unittest.TestCase):
         t.join(5)
         self.assertFalse(t.is_alive())
 
+    def test_daily_due(self):
+        """每日检查的钟点：配了 daily_at 的，最近一个这个钟点之后没跑过才跑；没配的满一天才跑。"""
+        import datetime as dt
+        at = lambda d, h, m=0: dt.datetime(2026, 12, d, h, m).timestamp()
+        due = autopilot.Autopilot.daily_due
+        self.assertFalse(due(at(22, 18), 5, at(22, 23)))        # 傍晚跑过，夜里不到点
+        self.assertFalse(due(at(22, 18), 5, at(23, 4, 59)))
+        self.assertTrue(due(at(22, 18), 5, at(23, 5)))          # 过了 5 点
+        self.assertTrue(due(at(22, 18), "5", at(23, 14)))       # 5 点时没有线空着，之后头一次开新批次补上
+        self.assertFalse(due(at(23, 5, 30), 5, at(23, 14)))     # 今天跑过了
+        self.assertFalse(due(at(23, 5, 30), 5, at(24, 4)))
+        self.assertTrue(due(0, 5, at(23, 1)))                   # 从没跑过
+        self.assertFalse(due(at(22, 18), None, at(23, 5)))      # 没配：满一天
+        self.assertTrue(due(at(22, 18), "", at(23, 18)))
+
     def test_daily_check(self):
         """每日检查：没过的排一批去修，起点留在上次通过的地方；修好后下次通过，没到时间不跑。"""
         repo, wt = self.project("One")
