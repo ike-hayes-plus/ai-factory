@@ -23,6 +23,7 @@ import watchdog
 from stages import deliver, design, develop, requirement, review
 
 
+LAPS = 8        # 一批最多来回几遍（评审、整批门禁、变基后再验）还交付不了就问用户
 ALIVE = 5 * 60      # 两次动静之间最多隔多久，秒。会话在做的事没变时每 30 秒报一次；git 操作可能慢一些
 
 
@@ -90,6 +91,9 @@ def _on_batch(job: Job, stage) -> tuple[bool, str]:
         job.cfg = config.load(job.wt)
         git.sh(job.wt, "rebase", "--abort")         # 上次变基到一半断的，退回去重来
         return True, stage() or ""
+    except develop.Inherited as old:        # 不是这一批的问题，不问用户：调度等主分支修好再派，接着做之前先跟上主分支
+        store.change(project, "batches", key, {"state": "ready", "note": str(old), "behind": True})
+        return True, str(old)
     except Exception as error:      # noqa: BLE001
         stuck = _unexpected(job, error)
         # 先搁置再提问：反过来的话，问题在搁置之前就被答掉，这一批会一直停在搁置
@@ -98,9 +102,37 @@ def _on_batch(job: Job, stage) -> tuple[bool, str]:
         return False, stuck.why
 
 
+def _catch_up(job: Job) -> None:
+    """停下等过别人的批次，接着做之前先跟上主分支。没提交的半截改动先收起来，跟上以后放回去（中途断了的，下次接着放）；
+    放不回去的留给做它的那张工单，照着重做。"""
+    batch, main, why = store.load(job.project, "batches", job.target), job.cfg["main"], ""
+    if not batch.get("behind"):
+        return
+    halfway = store.state(job.project) / "patches" / f"{batch['id']}-behind.patch"
+    if git.sh(job.wt, "merge-base", "--is-ancestor", main, "HEAD")[0] != 0:
+        git.save_patch(job.wt, halfway)
+        count = lambda span: int(git.sh(job.wt, "rev-list", "--count", span)[1])
+        rv = batch.get("review") or {}
+        before, since = count(f"{main}..HEAD"), count(f"{rv['head']}..HEAD") if rv.get("head") else 0
+        why = git.rebase(job.wt, main, lambda files: design.resolve(job, files))
+        if rv.get("head") and not why:      # 上一轮评审看到哪一笔，换成变基后的同一笔；变基时少掉的算评审之后的：宁可多修一遍，不当成修过了
+            since = max(0, since - (before - count(f"{main}..HEAD")))
+            store.change(job.project, "batches", job.target, lambda b: b["review"].update(head=git.sh(job.wt, "rev-parse", f"HEAD~{since}")[1]))
+    if lost := git.restore_patch(job.wt, halfway):
+        asked = {b.get("ticket") for b in (batch.get("review") or {}).get("blocking") or []}       # 都做完了的，是在改评审指出的问题
+        mine = [t for t in batch["tickets"] if any(p.rstrip("/") in lost for p in t["allowed_paths"])] or batch["tickets"][-1:]
+        t = next((t for t in batch["tickets"] if t["status"] == "doing"), None) or next((t for t in mine if t["id"] in asked), mine[0])
+        halfway.replace(halfway.with_name(f"{t['id']}.patch"))
+    if why:
+        raise questions.Stuck(f"变基到 {main} 没成：{why}")
+    job.cfg = config.load(job.wt)
+    store.change(job.project, "batches", job.target, {"behind": False})
+
+
 def _batch(job: Job) -> tuple[bool, str]:
     def stage() -> str:
-        delivered, pushing, notice = False, "", ""
+        delivered, pushing, notice, laps = False, "", "", 0
+        _catch_up(job)
         while not delivered:        # 交付时代码又改过的，回头重新评审
             did = develop.run(job)
             if did == "paused" or did == "done" and job.paused():       # 暂停：做完手上这一步就停，回到就绪等恢复
@@ -111,13 +143,17 @@ def _batch(job: Job) -> tuple[bool, str]:
                 break
             written = time.time()
             deliver.add_modules(job)
-            early = deliver.start(job, bool(store.load(job.project, "batches", job.target).get("final")))
-            # 不同时跑的（额度紧、最后一批要跑项目）：先门禁，没过的修好、再验过了才评审，省下评审没过的代码那一轮。
+            laps += 1
+            if laps > LAPS:
+                raise questions.Stuck(f"评审、整批门禁、合入来回了 {LAPS} 遍还没交付：看一下 .factory/logs/{job.id}.log 里每一遍为什么退回，处理好再重试")
+            fixing = review.pending(job)
+            early = None if fixing else deliver.start(job, bool(store.load(job.project, "batches", job.target).get("final")))
+            # 上次评出的问题还没修的先去修。不同时跑的（额度紧、最后一批要跑项目）：先门禁，没过的修好、再验过了才评审，省下评审没过的代码那一轮。
             # 修不过的由修复规则抛出；过了的，交付时再验内容没变，直接跳过
-            while not early and not deliver.verified(job, "整批门禁"):
+            while not early and not fixing and not deliver.verified(job, "整批门禁"):
                 pass
             try:
-                review.run(job, early.wait if early else lambda: None)
+                review.run(job, early.failed if early else lambda: "")
             except BaseException:
                 if early:       # 评审卡住了：等门禁那边跑完再走，不留下没人管的构建进程
                     early.quiet()
@@ -215,19 +251,16 @@ def _daily(job: Job) -> tuple[bool, str]:
             store.update(f, lambda d: d.update(date=""))
         questions.hold(project, stuck)
         return False, stuck.why
-    fixing = (store.load(project, "requirements", last.get("requirement", "")) or {}).get("state", "delivered") != "delivered"
-    rid = last.get("requirement", "")
-    if not ok and not fixing:
-        found = "".join(_traced(job, n, last.get("ok_at", "")) for n in bad[:10])
-        rid = requirement.submit(project, f"主分支的每日检查没过，把没过的全部修好：模块 {'、'.join(bad)}。{found}各模块的报错：\n\n{gate.clip(text)}")
-    notes = [_drift(job), _idle(job), _long_rules(job), records.late(project)]
+    if not ok:
+        requirement.mend(project, bad, "".join(_traced(job, n, last.get("ok_at", "")) for n in bad[:10]) + f"每日检查查出来的。各模块的报错：\n\n{gate.clip(text)}")
+    notes = [n for n in (_drift(job), _idle(job), _long_rules(job), records.late(project)) if n]
     used = {u["name"]: u["stamp"] for u in config.used(project, job.cfg)}
 
     def edit(d: dict) -> None:
         if d.get("whole") == asked:         # 检查期间用户又要求完整验一遍的，留着下回做
             d.pop("whole", None)
         d.pop("wide", None)                 # 用户的决定只管这一回
-        d.update({"head": head, "ok": ok, "bad": bad, "requirement": rid, "used": used, **({"whole_at": store.now()} if whole else {}),
+        d.update({"head": head, "ok": ok, "bad": bad, "used": used, "notes": notes, **({"whole_at": store.now()} if whole else {}),
                   **({"ok_at": store.now(), "ok_head": head, "ok_used": used} if ok else {})})
     store.update(f, edit)
     return True, "；".join(p for p in ["" if ok else f"模块 {'、'.join(bad)} 没过", *notes] if p)
@@ -278,8 +311,9 @@ def _traced(job: Job, name: str, since: str) -> str:
                 and any(git.within(a.rstrip("/"), paths) or config.shared(cfg, a.rstrip("/")) or any(git.within(p, [a]) for p in paths)
                         for t in b["tickets"] for a in t["allowed_paths"])]
     untested = [b for b in suspects if b not in tested]
-    records.add(project, step="backstop_miss", module=name, batches=suspects, untested=untested)
-    if not suspects:
+    if suspects:
+        records.add(project, step="backstop_miss", module=name, batches=suspects, untested=untested)
+    else:
         return "上次检查通过以后没有交付过改到它或它上游的批次，多半是环境或别的来源的改动。"
     return (f"上次检查通过以后改到它或它上游的批次：{'、'.join(suspects)}。"
             + (f"其中 {'、'.join(untested)} 的整批门禁没跑它的测试（当时判断它不受影响）：修的时候看看要不要补测试，或给项目配上范围命令（scope）。" if untested else "")

@@ -22,7 +22,7 @@ def view(project: Path) -> dict:
     """页面要的全部内容。"""
     reqs, lines = store.every(project, "requirements"), resources.capacity()
     return {
-        "project": str(project), "paused": bool(job.service().get("paused")), "lines": lines, "stopped": scheduler.overview(project),
+        "project": str(project), "paused": bool(job.service().get("paused")), "lines": lines, "stopped": scheduler.overview(project), "notes": scheduler.notes(project),
         "auto": bool((store.read_json(store.state(project) / "settings.json") or {}).get("auto_recommend")),
         "pending": [{k: r.get(k) for k in ("id", "title", "text", "clear", "unclear", "grants")} for r in reqs if r["state"] == "pending"],
         "scenarios": {r["id"]: (store.state(project) / "scenarios" / f"{r['id']}.md").read_text(encoding="utf-8") for r in reqs if r["state"] == "pending"},

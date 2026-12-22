@@ -115,6 +115,24 @@ lint = "go vet ./..."
 sync = "gofmt -w . && go mod tidy"            # go.mod、go.sum 在模块目录里，不用列 sync_files
 ```
 
+`tools/affected.sh`：模块里的包（含测试）依赖到改过的包的，输出模块名。
+
+```bash
+#!/bin/bash
+python3 - <<'EOF'
+import os, pathlib, subprocess, tomllib
+root = pathlib.Path.cwd().resolve()
+changed = {str((root / f).parent) for f in open(os.environ["FACTORY_CHANGED"]).read().splitlines()}
+for name, m in tomllib.load(open("factory.toml", "rb"))["modules"].items():
+    r = subprocess.run(["go", "list", "-deps", "-test", "-f", "{{.Dir}}", "./..."], cwd=root / m["path"], capture_output=True, text=True)
+    if r.returncode:        # 说不清的按全部下游算
+        print("all")
+        break
+    if changed & set(r.stdout.split("\n")):
+        print(name)
+EOF
+```
+
 ## Rust（Cargo 工作区）
 
 ```toml

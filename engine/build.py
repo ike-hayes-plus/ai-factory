@@ -55,8 +55,16 @@ def _token(wt: Path) -> tuple[tuple, list[str]]:
     """工作间现在的样子：提交位置、没提交的改动清单和它们的大小、修改时间。只用来判断上次算的还能不能接着用，不进指纹。"""
     head = subprocess.run([*config.GIT, "-C", str(wt), "rev-parse", "-q", "--verify", "HEAD"], stdout=subprocess.PIPE, text=True).stdout.strip()
     dirty = [e[3:] for e in _git(wt, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames").split("\0") if len(e) > 3]
-    stamp = lambda f: (lambda st: (st.st_size, st.st_mtime_ns))((wt / f).stat()) if (wt / f).is_file() else None
+    stamp = lambda f: (lambda st: (st.st_size, st.st_mtime_ns, st.st_mode))((wt / f).stat()) if (wt / f).is_file() else _submodule(wt / f)
     return (head, tuple((f, stamp(f)) for f in dirty)), dirty
+
+
+def _submodule(folder: Path) -> str:
+    """子模块现在停在哪个提交、里面有没有没提交的改动；不是子模块的是空串。"""
+    if not (folder / ".git").exists():
+        return ""
+    head, dirty = _git(folder, "rev-parse", "HEAD").strip(), _git(folder, "diff", "HEAD")
+    return head + (hashlib.sha256(dirty.encode()).hexdigest() if dirty else "")
 
 
 def _snapshot(wt: Path) -> dict:
@@ -73,23 +81,25 @@ def _snapshot(wt: Path) -> dict:
         if entry:
             meta, path = entry.split("\t", 1)
             mode, blob = meta.split()[:2]
-            if mode != "160000":        # 子模块不算
-                hashes[path] = blob
+            hashes[path] = blob + ("x" if mode == "100755" else "")        # 能不能执行也算内容；子模块是它停在的提交
     dirty = []
     for path in dirty_paths:
         hashes.pop(path, None)
         if (wt / path).is_file():
             dirty.append(path)
+        elif at := _submodule(wt / path):
+            hashes[path] = at
     if dirty:
-        hashes.update(zip(dirty, _git(wt, "hash-object", "--stdin-paths", text="\n".join(dirty) + "\n").split()))
+        blobs = _git(wt, "hash-object", "--stdin-paths", text="\n".join(dirty) + "\n").split()
+        hashes.update({f: b + ("x" if os.access(wt / f, os.X_OK) else "") for f, b in zip(dirty, blobs)})
     _SNAPSHOTS[key] = snap = {"token": token, "files": hashes, "content": {}}
     return snap
 
 
 def _groups(files, cfg: dict) -> tuple[dict[str, list[str]], set[str]]:
     """一次把全部文件分到模块里：每个模块的文件、不属于模块的非文档文件（config.shared）。
-    归这个模块的文件：嵌套的子模块的不算（子模块改了父模块不用重来）；工厂写的需求和设计文档（factory/）不算；
-    整个仓库是一个模块（path 为空）时，根目录的说明文档、许可证也不算。模块里的 .txt、图片这类可能是测试资源，照算。"""
+    归这个模块的文件：嵌套的子模块的不算（子模块改了父模块不用重来）；工厂写的需求和设计文档（config.PAPERS）不算；
+    整个仓库是一个模块（path 为空）时，根目录的说明文档、许可证也不算。模块里的图片这类可能是测试资源，照算。"""
     mine: dict[str, list[str]] = {n: [] for n in cfg["modules"]}
     shared = set()
     for f in files:
@@ -99,8 +109,8 @@ def _groups(files, cfg: dict) -> tuple[dict[str, list[str]], set[str]]:
                 mine[m].append(f)
             if config.shared(cfg, f, owned=False):
                 shared.add(f)
-        elif not f.startswith("factory/") and (cfg["modules"][n]["path"] or "/" in f
-                                               or not (f.lower().endswith(config.DOCS) or f.upper().startswith("LICENSE"))):
+        elif not config.paper(f) and (cfg["modules"][n]["path"] or "/" in f
+                                               or not config.note(f)):
             mine[n].append(f)
     return mine, shared
 
@@ -119,7 +129,7 @@ def _content(snap: dict, cfg: dict, name: str) -> str:
         mine = sorted(set(snap["groups"][0][name]) | snap["groups"][1])
         h = hashlib.sha256("".join(f"{f}\0{files[f]}\n" for f in mine).encode())
         for dep in sorted(m["deps"]):
-            h.update(_content(snap, cfg, dep).encode())
+            h.update(f"{_content(snap, cfg, dep)}{cfg['modules'][dep]['build']}".encode())
         snap["content"][name] = h.hexdigest()
     return snap["content"][name]
 
@@ -440,7 +450,7 @@ def _settle(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, 
     # 命令自己往模块里写了 git 不忽略的文件：下次指纹对不上，同样的代码每次都白跑。记下来，报表里提示项目把生成物加进 .gitignore
     dirtied = fingerprint(wt, cfg, name, kind, changed) != fp
     records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=wait,
-                dirtied=dirtied, timed_out=timed_out, fingerprint=fp, retry=retry, whole=whole,
+                dirtied=dirtied, timed_out=timed_out, fingerprint=fp, retry=retry, whole=whole, worktree=wt.name, **({"upstream": True} if upstream else {}),
                 **({} if ok or timed_out else {"why": records.reasons(text)}), **({"together": True} if together else {}))
     if ok and kind == "build":
         store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp + (UPSTREAM if upstream else "")})

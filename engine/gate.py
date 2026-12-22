@@ -3,7 +3,9 @@
 
 开发会话自测时在工作间里直接运行本文件；引擎在工单做完、整批做完、变基之后调用 check()。
 """
+import contextlib
 import hashlib
+import json
 import os
 import re
 import signal
@@ -22,39 +24,81 @@ import store
 
 SECRET = re.compile(rb"(AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY"
                     rb"|(^|[^a-zA-Z0-9])sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{30,}|xox[baprs]-[a-zA-Z0-9-]{10,})")
-FROZEN = ("factory/requirements/", "factory/design/", "factory/skills/", "factory.toml")     # 已确认的需求、契约、各职责的要求和项目配置，开发不许改
-TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|(Test|Tests|IT|_test|\.test|\.spec)\.[^/.]+$")
-ASSERTION = re.compile(r"\b(assert\w*|expect|verify|should\w*|check(That)?)\b|\bt\.(Error|Fatal|Fail)\w*\(")
+FROZEN = (*config.PAPERS, "factory.toml")     # 已确认的需求、契约、各职责的要求和项目配置，开发不许改
+TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)(test_[^/]*|conftest\.py)$|(Test|Tests|IT|_test|_unittest|_spec|\.test|\.spec|\.cy|\.e2e)\.[^/.]+$")
+ASSERTION = re.compile(r"\b([Aa]ssert\w*|ASSERT\w*|EXPECT\w*|REQUIRE\w*|CHECK\w*|XCT(?:Assert\w*|Fail|Unwrap|Expect\w*)|expect|verify|should\w*|check(That)?)\b|\bt\.(Error|Fatal|Fail)\w*\(")
+CASE = re.compile(r"""@\w*Test\b|\bdef test_\w+|\bfunc [Tt]est\w+|\b(?:it|test)(?:\.each)?\s*[(\0]|^\s*it\s+\0|#\[(?:\w+::)?test\b|\[(?:Fact|Theory|Test|TestCase|TestMethod)\b|\bTEST\w*\(|\bfunction test\w+""", re.M)      # 一个用例的开头
+SNAPSHOT = re.compile(r"(^|/)(__snapshots__|snapshots?|goldens?|expected)/|\.snap$")       # 测试拿来比的标准结果
+DATA = re.compile(r"(?<!/requirements)(?<!/package)(?<!/tsconfig)\.(csv|tsv|jsonl?|txt|html|out)$", re.I)        # 测试目录里的这些：用例的输入和期望值；依赖清单、编译配置不是
 
 
-SKIP = re.compile(r"@Disabled\b|@Ignore\b|\b(it|describe|test)\.(skip|todo)\(|\bx(it|describe|test)\(|@pytest\.mark\.skip|@unittest\.skip|\bpytest\.skip\(|\bt\.Skip\(|#\[ignore")
+SKIP = re.compile(r"@Disabled\w*|@Enabled(If|On|For)\w*|@Ignore\b|\bAssum(e|ptions)\.|\b(it|describe|test)\.(skip|todo|only|fails|runIf)\w*\(|(?<![.\w])(x|f)(it|describe|test)\b\s*[(\"']|\bthis\.skip\("
+                  r"|\bpytest\.mark\.(skip|xfail)|@(unittest\.)?(skip|expectedFailure)|\bpytest\.(skip|xfail|importorskip)\(|\bskipTest\(|\bSkipTest\b|\bcollect_ignore|\b__test__\s*=\s*False"
+                  r"|\bt\.Skip\w*\(|^//go:build|#\[ignore|#\[cfg_attr\(.*\bignore\b|\bSkip\s*=|\[Ignore|\bGTEST_SKIP\b|\bDISABLED_|\bXCTSkip|\.disabled\(")
 INLINE_TESTS = re.compile(r"^\s*#\[(cfg\(test\)|test)\]", re.M)       # 测试写在源文件里的（Rust）：从这里往后算测试
-BUILD_CONFIG = re.compile(r"(^|/)(pom\.xml|build\.gradle(\.kts)?|package\.json|(jest|vitest|karma|playwright)\.config\.[^/]+|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini)$")
+BUILD_CONFIG = re.compile(r"(^|/)(pom\.xml|build\.gradle(\.kts)?|gradle\.properties|\.mvn/maven\.config|package\.json|(jest|vite|vitest|karma|playwright)\.config\.[^/]+|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|Cargo\.toml|CMakeLists\.txt)$")
+NOT_TESTS = re.compile(r"exclude\s*\(?\s*['\"]?(group|module)\b\s*[:=]|coverage", re.I)      # 去掉依赖里的包、统计覆盖率时排除，不是少跑测试
+LOOSER = re.compile(r"(test|spec).*(skip|exclude|ignore)|(skip|exclude|ignore).*(test|spec)|testFailureIgnore|ignoreFailures|--deselect|\btest\s*=\s*false|\btest\w*\.enabled\s*=\s*false|-k\s+\W*not\b", re.I)
+OFF = re.compile(r"\btest\w*\b[^{}]*\{[^{}]*\benabled\s*=\s*false", re.I)        # Gradle：把测试任务关掉
 
 
 TOKEN = re.compile(r"""(?P<text>\"{3}.*?\"{3}|'{3}.*?'{3}|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)|(?P<note>/\*.*?\*/|//[^\n]*|\#(?!\[)[^\n]*)""", re.S)
 HASH_NOTES = (".py", ".rb", ".sh", ".exs", ".pl", ".r")      # # 打头是注释的语言；别的是 // 和 /* */
 
 
-def _assertions(text: str, f: str) -> Counter:
-    """测试文件里每条完整的断言语句，去掉排版上的差别（空白、折行、引号样式、末尾的逗号分号、注释）：格式化过的还是同一条，改了一个字就是另一条。
-    一条从断言所在行的行首算起，到括号配平的那一行为止，下一行接着点号调用的也算。测试写在源文件里的只看测试那一段。"""
-    if not TEST_FILE.search(f) and (at := INLINE_TESTS.search(text)):
-        text = text[at.start():]
-    elif not TEST_FILE.search(f):
-        return Counter()
-    hashes, spans = f.endswith(HASH_NOTES), []
-    at = 0
+def _tested(text: str, f: str) -> str:
+    """文件里算测试的那一段：测试文件是全部，测试写在源文件里的从那里往后，别的是空串。"""
+    at = None if TEST_FILE.search(f) else INLINE_TESTS.search(text)
+    return text if TEST_FILE.search(f) else text[at.start():] if at else ""
+
+
+def _split(text: str, f: str) -> tuple[str, list[tuple[int, int, bool]]]:
+    """(把字符串和注释涂掉的代码, 每段字符串和注释的起止和是不是注释)。长度不变，位置对得上。"""
+    hashes, spans, at = f.endswith(HASH_NOTES), [], 0
     while m := TOKEN.search(text, at):
         at = m.end()
         if m["note"] and m["note"].startswith("#") != hashes:      # 这门语言里不是注释（整除、私有字段）
             at = m.start() + 1
             continue
         spans.append((m.start(), m.end(), bool(m["note"])))
-    bare = list(text)       # 字符串和注释涂掉，只看代码；长度不变，位置对得上
+    bare = list(text)
     for a, b, _ in spans:
         bare[a:b] = ["\n" if c == "\n" else "\0" for c in text[a:b]]
-    code, out, done = "".join(bare), Counter(), 0
+    return "".join(bare), spans
+
+
+ROWS = re.compile(r"\bparametrize\(|@\w+Source\(|\bInlineData\(|\bTestCase\(|\.each\s*[(\0]|\b[Aa]rguments(\.of)?\s*[(:]|#\[case\(|\bValues\(|\[\]struct\s*\{|\b\w*(cases|expected|want)\w*\b\s*(:=|=(?!=)|:(?!:))", re.I)
+VALUE = re.compile(r"(?<![\w.])\d[\w.]*|\b(?:[Tt]rue|[Ff]alse|null|nil|None|undefined)\b|\b[A-Z]\w*\.[A-Z]\w*\b|\b[A-Z][A-Z0-9_]{2,}\b")
+
+
+def _rows(text: str, f: str) -> Counter:
+    """参数化的数据和写死的期望值（ROWS 打头的那一段）里的每个值：字符串、数字、真假、枚举。别处的字符串和数字多半只是准备数据，由评审看。"""
+    text = _tested(text, f)
+    (code, spans), out, done = _split(text, f), Counter(), 0
+    for m in ROWS.finditer(code):
+        if m.start() < done:
+            continue
+        last = m[0][-1]
+        depth, end = (1 if last in "({" else 0), m.end() - (last == "\0")
+        while end < len(code):
+            c = code[end]
+            depth += (c in "([{") - (c in ")]}")
+            if depth < 0 or depth == 0 and (c in ",;\n" and code[m.end():end].strip() or last in "({" and c in ")]}" and not re.match(r"\s*\{", code[end + 1:])):
+                break
+            end += 1
+        done = end
+        for a, b, note in spans:
+            if m.start() <= a < end and not note and not ("parametrize" in m[0] and a == m.end()):       # 参数的名字不是数据
+                out.update(" ".join(line.split()) for line in text[a:b].strip("\"'`").splitlines() if line.strip())
+        out.update(VALUE.findall(code[m.end():end + 1]))
+    return out
+
+
+def _assertions(text: str, f: str) -> Counter:
+    """测试文件里每条完整的断言语句，去掉排版上的差别（空白、折行、引号样式、末尾的逗号分号、注释）：格式化过的还是同一条，改了一个字就是另一条。
+    一条从断言所在行的行首算起，到括号配平的那一行为止，下一行接着点号调用的也算。测试写在源文件里的只看测试那一段。"""
+    text = _tested(text, f)
+    (code, spans), out, done = _split(text, f), Counter(), 0
     for m in ASSERTION.finditer(code):
         start = code.rfind("\n", 0, m.start()) + 1
         if start < done or re.match(r"\s*(import|from|use|using|package)\b", code[start:]):
@@ -77,11 +121,43 @@ def _assertions(text: str, f: str) -> Counter:
     return out
 
 
+def _kept(old, new) -> bool:
+    """标准结果里原来的都还在，只是多了新的。"""
+    if old in ({}, []):         # 期望是空的，多出一项就是另一个期望
+        return old == new
+    if isinstance(old, dict) and isinstance(new, dict):
+        return all(k in new and _kept(v, new[k]) for k, v in old.items())
+    if isinstance(old, list) and isinstance(new, list):
+        rest = iter(new)
+        return all(any(_kept(v, w) for w in rest) for v in old)
+    return type(old) is type(new) and old == new
+
+
+def _only_more(f: str, before: str, now: str) -> bool:
+    """数据、标准结果文件是不是只新增：JSON 按内容比（加一项会给上一行补逗号），别的按行比。"""
+    if f.lower().endswith(".json"):
+        with contextlib.suppress(ValueError):
+            return _kept(json.loads(before), json.loads(now))
+    return "\0" not in before + now and not Counter(l for l in before.splitlines() if l.strip()) - Counter(now.splitlines())
+
+
+def _renamed(line: str, before: str, now: str, fresh: Counter) -> bool:
+    """这条断言只是跟着变量改了名：新的断言里有一条只差名字，而旧名字在新文件里、新名字在旧文件里都没有。"""
+    word = re.compile(r"\"[^\"]*\"|(?<![.\w])[a-z_]\w*\b(?!\()")
+    names, has = word.findall(line), lambda t, w: re.search(rf"\b{re.escape(w)}\b", t)
+    for other in fresh:
+        theirs = word.findall(other)
+        if len(theirs) == len(names) and word.sub("\0", other) == word.sub("\0", line) and all(
+                a == b or a[0] != '"' and b[0] != '"' and not {a, b} & {"true", "false", "null", "nil"} and not has(now, a) and not has(before, b) for a, b in zip(names, theirs)):
+            return True
+    return False
+
+
 def _weakened(wt: Path, main: str, f: str) -> str:
-    """这张工单（没提交的改动）有没有为了过门禁削弱已有的测试：删改拉出工作间时主分支上已有的断言行、给已有测试加跳过标记、
-    在构建配置里跳过或排除测试。返回原因，没有是空串。
+    """这张工单（没提交的改动）有没有为了过门禁削弱已有的测试：删改拉出工作间时主分支上已有的断言、参数化的数据、标准结果，少了用例，加跳过标记，
+    在构建配置里跳过或排除测试。返回原因，没有是空串。只拦看得准的，别的改动由评审逐个看（stages/review.py 的 _tests）。
     已有的按分叉点算：别的批次后来往主分支加的、本批前面的工单新加或合法改过的，都不算这张工单删的。"""
-    if not (TEST_FILE.search(f) or BUILD_CONFIG.search(f) or f.endswith(".rs")):
+    if not (TEST_FILE.search(f) or BUILD_CONFIG.search(f) or SNAPSHOT.search(f) or f.endswith(".rs")):
         return ""
     code, base = git.sh(wt, "merge-base", main, "HEAD")
     base = base if code == 0 else main
@@ -89,23 +165,42 @@ def _weakened(wt: Path, main: str, f: str) -> str:
     if code != 0:
         return ""
     code, head = git.sh(wt, "show", f"HEAD:{f}")
+    head = head if code == 0 else before
     now = (wt / f).read_text(encoding="utf-8", errors="replace") if (wt / f).is_file() else ""
-    added = [line[1:] for line in git.sh(wt, "diff", "--no-renames", "-U0", "HEAD", "--", f)[1].splitlines() if line.startswith("+") and not line.startswith("+++")]
+    diff = git.sh(wt, "diff", "--no-renames", "-U0", "HEAD", "--", f)[1].splitlines()
+    added = [line[1:] for line in diff if line.startswith("+") and not line.startswith("+++")]
+    gone = [line[1:] for line in diff if line.startswith("-") and not line.startswith("---") or line.startswith("Binary files ")]
+    if SNAPSHOT.search(f) or TEST_FILE.search(f) and DATA.search(f):
+        return "改了测试用的数据或拿来比的标准结果" if gone and not _only_more(f, head, now) else ""
     if TEST_FILE.search(f) or INLINE_TESTS.search(before):
-        old, was, left = (_assertions(t, f) for t in (before, head if code == 0 else before, now))
-        if any(s in old for s in was - left):
+        old, was, new = (_assertions(t, f) for t in (before, head, now))
+        if any(s in old and not _renamed(s, head, now, new - was) for s in was - new):
             return "删掉或改了已有的测试断言"
+        old, was, new = (_rows(t, f) for t in (before, head, now))
+        if any(s in old for s in was - new):
+            return "改了已有测试里写死的值（参数化的数据、期望值）"
+        old, was, new = (len(CASE.findall(_split(_tested(t, f), f)[0])) for t in (before, head, now))
+        if new < min(old, was):
+            return "删掉了已有的测试用例"
         if any(SKIP.search(line) for line in added):
             return "给已有的测试加了跳过标记"
         return ""
-    if BUILD_CONFIG.search(f) and any(re.search(r"test|spec", line, re.I) and re.search(r"skip|exclude|ignore", line, re.I) for line in added):
-        return "在构建配置里跳过或排除了测试"
+    if BUILD_CONFIG.search(f):
+        commands = lambda lines: {line.strip().rstrip(",") for line in lines if re.match(r'\s*"test[\w:.-]*"\s*:\s*"(?![~^]?\d|workspace:)', line)}
+        if commands(gone) - commands(added) or any(re.search(r"\b(add_test|enable_testing)\b", line) for line in gone):
+            return "改了或删了测试命令"
+        # 打包、检查工具的配置也写在这些文件里，那里的 exclude 说的不是跑哪些测试
+        mixed = f.endswith((".toml", ".cfg", ".ini"))
+        if any(LOOSER.search(line) and not NOT_TESTS.search(line) and not (mixed and re.search(r"^\s*exclude", line)) for line in added) or OFF.search(now) and not OFF.search(head):
+            return "在构建配置里跳过或排除了测试"
     return ""
 
 
-def violations(wt: Path, files: set[str], allowed: list[str], main: str = "main", assertions: list[str] = (), claimed: list[str] = ()) -> list[str]:
+def violations(wt: Path, files: set[str], allowed: list[str], main: str = "main", assertions: list[str] = (), claimed: list[str] = (),
+               cfg: dict | None = None) -> list[str]:
     """assertions 是工单写明要改断言的旧测试（行为本来就要变的）；别的已有断言为了过门禁改掉，程序拦下。
-    claimed 是开发补登记的文件：只放开那一个文件，不放开同名目录下面的。"""
+    claimed 是开发补登记的文件：只放开那一个文件，不放开同名目录下面的。
+    给会话立规矩的文件（cfg 里看得出是哪些），工单逐个写明了的才许改，写了所在的目录不算。"""
     out = []
     for f in sorted(files):
         p = wt / f
@@ -115,6 +210,8 @@ def violations(wt: Path, files: set[str], allowed: list[str], main: str = "main"
             out.append(f"{f} 是已确认的文档或项目配置，不许改")
         elif not git.within(f, allowed):
             out.append(f"{f} 超出本工单允许修改的范围：{' '.join(allowed)}")
+        elif cfg and governs(cfg, f) and f not in allowed:
+            out.append(f"{f} 是给会话立规矩的，工单没写明要改它")
         elif any(f.startswith(c + "/") for c in claimed):
             out.append(f"{f} 超出范围：补登记只放开写明的那一个文件，不是目录")
         elif not git.within(f, list(assertions)) and (why := _weakened(wt, main, f)):
@@ -134,11 +231,39 @@ COMMON = {"package", "index", "pom", "build", "settings", "application", "main",
           "module", "mod", "lib", "utils", "util", "types", "constants", "common", "test", "tests", "gradle", "tsconfig", "vite"}
 
 
-def _mentioned(wt: Path, cfg: dict, name: str, words: set[str]) -> bool:
-    """模块里有没有提到这些名字（整词）。项目可以在 common_names 里补自己的常见名。"""
+ROUNDS = 8      # 用到改动的文件最多往外找几层，还没找完的当成受影响
+
+
+def _reached(wt: Path, cfg: dict, below: set[str], files: set[str]) -> set[str]:
+    """这些下游里，哪些用到了改动（files）：提到了改过的文件的名字（整词），或提到了这样的文件，从改动所在的模块起一层层找下去。
+    别人不提它自己名字的，换成提得到的：实现类换成它的接口、父类，入口文件（index、__init__）换成所在的目录。
+    项目可以在 common_names 里补自己的常见名。"""
     common = COMMON | {w.lower() for w in cfg.get("common_names", [])}
-    words = {w for w in words if w.lower() not in common}
-    return bool(words) and git.sh(wt, "grep", "-q", "-w", "-F", *(x for w in sorted(words) for x in ("-e", w)), "--", cfg["modules"][name]["path"])[0] == 0
+    near = below | {n for f in files for n in config.users(cfg, f)}
+    where = sorted({cfg["modules"][n]["path"] or "." for n in near})
+    ours = {Path(f).stem for f in [*git.sh(wt, "ls-files", "--", *where)[1].splitlines(), *files]}
+
+    def names(f: str) -> set[str]:
+        stem, out = Path(f).stem, set()
+        if stem.lower() in ("index", "__init__", "mod", "lib"):
+            stem = next((p for p in reversed(Path(f).parts[:-1]) if p.lower() not in common | {"src", "source"}), "")
+        text = (wt / f).read_text(encoding="utf-8", errors="replace") if (wt / f).is_file() else ""
+        for head in re.findall(r"^[^\n\"'#/*]*\b(?:class|struct|enum|object|impl|record|actor)\b[^{;\n]*(?:\n\s+(?:implements|extends)[^{;\n]*)*", text, re.M)[:5]:
+            out |= set(re.findall(r"\b[A-Z]\w+", head)) & ours
+        return {stem} | out
+
+    known, seen, out = set(), set(files), set()
+    words = {w for f in files for w in names(f)}
+    for _ in range(ROUNDS):
+        words = {w for w in words if w and w.lower() not in common} - known
+        if not words or out == below:
+            return out
+        known |= words
+        found = set(git.sh(wt, "grep", "-I", "-l", "-w", "-F", *(x for w in sorted(words) for x in ("-e", w)), "--", *where)[1].splitlines()) - seen
+        seen |= found
+        out |= {n for f in found for n in config.users(cfg, f)} & below
+        words = {w for f in found if not TEST_FILE.search(f) and not f.lower().endswith(config.DOCS) for w in names(f)}
+    return below
 
 
 def followers(wt: Path, cfg: dict, tickets: list[dict]) -> dict[str, list[str]]:
@@ -276,7 +401,7 @@ def _plan(cfg: dict, names: set[str], compiled: set[str], steps) -> tuple[list[t
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, assertions: list[str] = (),
           whole: bool = False, full: bool = False, wide: bool | None = None, job: str = "") -> tuple[bool, str]:
     """files 是要验的改动。allowed 给了就查白名单和已有断言（工单）；whole 是整批：依赖它们的模块也一起验。
-    依赖它们的模块一律构建（接口、签名改坏了编译就拦住）；测试只跑提到了本批改过或删掉的已有文件名字的，常见的文件名不算。
+    依赖它们的模块一律构建（接口、签名改坏了编译就拦住）；测试只跑用到了改动的（_reached）。
     改到不属于任何模块的非文档文件（根构建配置这类，config.shared）的，影响到哪些模块程序判断不了：
     项目配了范围命令（scope）的按它说的加进来；没配或它说不清的，按用户的决定（wide），没决定过就停下问。
     要验的模块依赖的模块先构建出来，本工作间里已有同样内容的产物就跳过。
@@ -284,11 +409,13 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     full 是合入前那一次（整批门禁）：本批改到的模块配了完整检查（full：整套测试、覆盖率、变异测试这类，漏了代价大的）的，用它代替快测。"""
     build.forget(wt)        # 会话、合冲突都可能改过文件
     cfg = _config(project, wt, job)
-    claimed = [c["file"] for t in _batch(project, job).get("tickets") or [] for c in t.get("claimed") or []]
-    bad = violations(wt, files, allowed, cfg["main"], assertions, claimed) if allowed is not None else []
+    claimed = [c["file"] for t in _batch(project, job).get("tickets") or [] for c in t.get("claimed") or [] if not c.get("folder")]
+    bad = violations(wt, files, allowed, cfg["main"], assertions, claimed, cfg) if allowed is not None else []
     bad += _repeated(wt, cfg)
     if bad:
-        return False, "改动不合规：\n" + "\n".join(f"- {b}" for b in bad)
+        text = "\n".join(f"- {b}" for b in bad)
+        records.add(project, step="rules", job=job, ok=False, why=records.reasons(text))
+        return False, "改动不合规：\n" + text
     names = {n for f in files for n in config.users(cfg, f)}
     common = sorted(f for f in files if config.shared(cfg, f))
     if whole and common:
@@ -304,8 +431,7 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
             said = _ask(project, wt, cfg, cfg["affected"], sorted(files), job, "affected")
             tested = below if said is None else said & below
         else:
-            old = {Path(f).stem for f in git.sh(wt, "diff", "--name-only", "--no-renames", "--diff-filter=MD", f"{cfg['main']}...HEAD")[1].splitlines()}
-            tested = {n for n in below if _mentioned(wt, cfg, n, old)}
+            tested = _reached(wt, cfg, below, {f for f in git.batch_files(wt, cfg["main"]) if not TEST_FILE.search(f)})
         names |= tested
         compiled = below - names
     # 静态检查不用构建、不排队，几分钟就能报出格式和规范问题：先把要验的模块都查完、一次报全，没过就不进构建排队
@@ -354,6 +480,7 @@ def sync(project: Path, wt: Path, files: set[str], job: str = "") -> tuple[bool,
     store.write_json(record, {f: digest(f) for f in mine})
     if failed:
         build.broken(m["sync"], wt, wt / m["path"], code, text, f"模块 {name} 的整理命令")
+        records.add(project, step="rules", job=job, ok=False, why=records.reasons(failed))
         return False, after, [], failed
     return True, after, mine, ""
 
@@ -405,6 +532,17 @@ def _scope(project: Path, wt: Path, cfg: dict, common: list[str], wide: bool | N
     return set(cfg["modules"]) if wide else set()
 
 
+def governs(cfg: dict, path: str) -> bool:
+    """这个文件是给会话立规矩的（CLAUDE.md、规则文件）：开发和架构接手都不许顺手改，改了会放宽以后所有会话。工单写明要改的不在此列。"""
+    return Path(path).name in ("CLAUDE.md", "AGENTS.md") or path in cfg["rules_files"] or any(path == r["file"] for r in cfg["rules"])
+
+
+def contested(project: Path, batch: str, path: str) -> list[str]:
+    """正在改这个路径（或它里面的文件）的别的批次。"""
+    return [b["id"] for b in store.every(project, "batches") if b["id"] != batch and b["state"] in ("running", "held")
+            and any(git.within(path, [a.rstrip("/")]) or git.within(a.rstrip("/"), [path]) for a in allowed(b))]
+
+
 CLAIMS = 5      # 一张工单最多补登记几个文件：再多说明工单拆得不对，交给架构
 
 
@@ -418,10 +556,12 @@ def _claim(project: Path, wt: Path, batch: dict, ticket: str, args: list[str]) -
     real = (wt / path).parent.resolve() / Path(path).name
     rel = real.relative_to(base).as_posix() if real.is_relative_to(base) else ""
     grants = store.load(project, "requirements", batch.get("requirement", ""))
-    others = [b["id"] for b in store.every(project, "batches") if b["id"] != batch["id"] and b["state"] in ("running", "held") and git.within(rel, allowed(b))]
+    others = contested(project, batch["id"], rel)
     mine = next(t for t in batch["tickets"] if t["id"] == ticket)
     why = ("不在工作间里" if not rel or ".git" in rel.split("/") else "是目录，写明具体文件" if real.is_dir()
            else "是已确认的文档或项目配置，不许改" if rel.startswith(FROZEN)
+           else "是给会话立规矩的，不许改" if governs(cfg, rel)
+           else "理由太短，写清哪一处非改它不可" if len(" ".join(args[1:]).strip()) < 6
            else "是受保护的路径，用户没有授权" if unauthorized([rel], cfg, grants)
            else f"批次 {'、'.join(others)} 也在改" if others
            else f"超过一张工单最多补登记的 {CLAIMS} 个" if len(mine.get("claimed") or []) >= CLAIMS else "")
@@ -511,6 +651,21 @@ def _repeated(wt: Path, cfg: dict) -> list[str]:
     return out
 
 
+def original(project: Path, wt: Path, cfg: dict, files: set[str], failed: dict[str, set[str]], job: str) -> str:
+    """在拉出工作间时的主分支上，跑同样这些模块的这些步骤（failed：模块 → 步骤的叫法），返回那边的报错，都过是空串。
+    主分支上的内容验过、过了的直接跳过，不重跑。"""
+    kinds = {v: k for k, v in build.LABEL.items()}
+    with store.locked(store.state(project) / "worktrees/.baseline"):
+        old = git.pinned(project, "baseline", git.sh(wt, "merge-base", cfg["main"], "HEAD")[1])
+        was = config.load(old)
+        names = {n for n in failed if n in was["modules"]}
+        if not names:
+            return ""
+        plan, feeding = _plan(was, names, set(), lambda n: [k for k in PHASE if k == "build" or k in {kinds[label] for label in failed[n]}])
+        ok, said, _ = _verify(project, old, was, plan, job, True, files, upstream=feeding)
+    return "" if ok else said
+
+
 RUN_SECONDS = 540       # 评审把项目运行起来核对，最长跑多久：要在会话 Bash 工具的上限（10 分钟）里跑完
 
 
@@ -565,7 +720,14 @@ def main() -> int:
         with channels.reading(Path(project), job), channels.number() as lane:
             code = build.execute(Path(project), job, cfg["run"], wt, {**os.environ, "FACTORY_LANE": str(lane)},
                                  min(cfg["limits"].get("run", RUN_SECONDS), RUN_SECONDS), log, own=wt)[0]
-        print(log.read_text(encoding="utf-8", errors="replace")[-6000:])
+        text = log.read_text(encoding="utf-8", errors="replace")
+        try:
+            build.broken(cfg["run"], wt, wt, code, text, "运行项目的命令")
+        except questions.Stuck as stuck:
+            broken, passing = stuck.why, stuck.passing
+        if job:     # 留给引擎：评审说运行过，由它核对（stages/review.py）
+            store.change(Path(project), "jobs", job, {"ran": code, "environment": broken, "passing": passing})
+        print(text[-6000:] + f"\n退出码 {code}")
         return code
     b = store.load(Path(project), "batches", batch)
     if sys.argv[1:2] in (["delete"], ["move"]):
@@ -575,7 +737,7 @@ def main() -> int:
     if sys.argv[1:2] == ["claim"] and ticket:
         return _claim(Path(project), wt, b, ticket, sys.argv[2:])
     if sys.argv[1:]:
-        print("不认识的参数：不带参数是自测，另有 delete、move、claim、number、lookup")
+        print("不认识的参数：不带参数是自测，另有 delete、move、claim、number、lookup，评审最终核对时有 run")
         return 2
     notes = ""
     try:
@@ -588,7 +750,7 @@ def main() -> int:
                 had = next(t for t in b["tickets"] if t["id"] == ticket)["allowed_paths"]
                 rules = session.rules(Path(project), cfg, "code", sorted(files), wt, had=had)
                 notes = f"\n\n改到的文件还要守下面的规则，开工时没给过，对照改一遍：\n\n{rules}" if rules else ""
-            elif over := violations(wt, files, mine, cfg["main"], tests):
+            elif over := violations(wt, files, mine, cfg["main"], tests, cfg=cfg):
                 notes = "\n\n下面这些要在回复的 allow、assertions 里补上才算数，补不了的改回去：\n" + "\n".join(f"- {v}" for v in over)
             ok, text = check(Path(project), wt, files, allowed=mine if ticket else None, assertions=tests, job=job)
     except questions.Stuck as stuck:

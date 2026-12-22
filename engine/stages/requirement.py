@@ -55,6 +55,7 @@ def run(job) -> None:
             (bool(_new_modules(job, d.get("new_modules") or "")), _new_modules(job, d.get("new_modules") or "")),
             (not strings(d.get("depends", [])) or not set(d.get("depends", [])) <= earlier | set(elsewhere),
              f"depends 只能从比它早提的需求、用的别的项目还没交付的需求里选：{'、'.join(sorted(earlier) + sorted(elsewhere)) or '现在没有'}"),
+            (bool(d.get("depends")) and (r.get("repair") or d.get("repair")), "这是修主分支的需求，别的批次在等它，depends 只能是空列表"),
         ) if bad]
 
     others = [f"- {x['id']} {x.get('title', '')}" for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"]) and x["state"] != "delivered"]
@@ -84,7 +85,8 @@ def run(job) -> None:
     clear = found["clear"] + ([f"新加模块 {'、'.join(names)}（确认这个需求就是同意工厂把它们写进 factory.toml）：\n{added}"] if names else [])
     store.change(job.project, "requirements", r["id"], {
         "state": "pending", "title": found["title"], "clear": clear, "unclear": unclear, "grants": found["grants"],
-        "modules": found["modules"] + names, "depends": found.get("depends", []), "new_modules": added})
+        "modules": found["modules"] + names, "depends": found.get("depends", []), "new_modules": added,
+        "repair": bool(r.get("repair") or found.get("repair")), "mends": r.get("mends") or (found["modules"] if found.get("repair") else [])})
 
 
 def _new_modules(job, text: str) -> str:
@@ -105,6 +107,20 @@ def _new_modules(job, text: str) -> str:
     except ValueError as e:
         return f"new_modules 接在 factory.toml 后面读不通：{e}"
     return ""
+
+
+def mending(project: Path, closed: bool = False) -> dict[str, str]:
+    """主分支上哪些模块有还没修完的修复需求（closed：最近一条被用户撤回了的）：模块 → 需求。"""
+    latest = {m: r for r in store.every(project, "requirements") if r.get("repair") for m in r.get("mends") or []}
+    live = {m: r for r in store.every(project, "requirements") if r.get("repair") and r["state"] not in ("delivered", "withdrawn") for m in r.get("mends") or []}
+    return {m: r["id"] for m, r in latest.items() if r["state"] == "withdrawn" and m not in live} if closed else {m: r["id"] for m, r in live.items()}
+
+
+def mend(project: Path, modules, text: str) -> None:
+    """替用户提一条需求，把主分支上这些没过的模块修好；已经有人在修的不重复提。"""
+    if left := sorted(set(modules) - set(mending(project))):
+        rid = submit(project, f"主分支上的检查没过，把没过的全部修好：模块 {'、'.join(left)}。{text}")
+        store.change(project, "requirements", rid, {"repair": True, "mends": left})
 
 
 ANSWERED = "\n用户确认时的回答，和上面的场景对不上的以它为准：\n"
@@ -129,8 +145,10 @@ def _untouched(project: Path, r: dict) -> tuple[list[dict], str]:
     """这个需求出的、还在的批次，和它不能撤回的原因（能撤回是空串）。"""
     batches = [b for b in store.every(project, "batches") if b["state"] != "withdrawn"]
     mine = [b for b in batches if b.get("requirement") == r["id"]]
-    if r["state"] not in ("confirmed", "running"):
-        return mine, "只有已确认、还没开工的需求能撤回"
+    if r["state"] not in ("pending", "confirmed", "running"):
+        return mine, "只有待确认的，和已确认、还没开工的需求能撤回"
+    if r["state"] == "pending" and any(r["id"] in x.get("depends", []) and x["state"] != "withdrawn" for x in store.every(project, "requirements")):
+        return mine, "别的需求依赖它，撤不了"
     if any(j["state"] in ("queued", "running") and j["target"] in {r["id"], *(b["id"] for b in mine)} for j in store.every(project, "jobs")):
         return mine, "工厂正在给它派活，过一会儿再试"
     if any(b["state"] not in ("waiting", "ready") or any(t["status"] != "todo" for t in b["tickets"]) for b in mine):
@@ -146,22 +164,31 @@ def can_withdraw(project: Path, r: dict) -> bool:
 
 
 def withdraw(project: Path, rid: str) -> None:
-    """撤回一个还没开工的需求：回到待确认池，它的批次撤掉。改了回答再确认会重新设计。"""
+    """撤回一个还没开工的需求：回到待确认池，它的批次撤掉，改了回答再确认会重新设计。本来就在待确认池里的就是不做了。"""
     r = store.load(project, "requirements", rid)
     mine, why = _untouched(project, r)
     if why:
         raise ValueError(why)
+    if r["state"] == "pending":
+        store.change(project, "requirements", rid, {"state": "withdrawn"})
+        return
     for b in mine:
         store.change(project, "batches", b["id"], {"state": "withdrawn", "note": "需求撤回了"})
     design.unreserve(project, rid)      # 它的设计占着、要改的别的需求的批次放开
     store.change(project, "requirements", rid, {"state": "pending", "plan": None, "design_session": "", "note": ""})
 
 
+def points(r: dict) -> dict[str, str]:
+    """用户确认过的每一条：编号 → 内容。设计的工单按编号写明做的是哪几条。"""
+    return {f"C{n}": c for n, c in enumerate(r["clear"], 1)} | {f"D{n}": f"{u['point']}：{u['question']} → {u['answer']}" for n, u in enumerate(r["unclear"], 1)}
+
+
 def document(r: dict) -> str:
     """需求文档：确认过的内容。验收场景不在里面。"""
-    parts = [f"# {r['id']} {r['title']}", "## 用户原话", r["text"], "## 确认的需求", "\n".join(f"- {c}" for c in r["clear"])]
+    listed = lambda kind: "\n".join(f"- 〔{k}〕{v}" for k, v in points(r).items() if k.startswith(kind))
+    parts = [f"# {r['id']} {r['title']}", "## 用户原话", r["text"], "## 确认的需求", listed("C")]
     if r["unclear"]:
-        parts += ["## 用户的决定", "\n".join(f"- {u['point']}：{u['question']} → {u['answer']}" for u in r["unclear"])]
+        parts += ["## 用户的决定", listed("D")]
     if r["grants"]:
         parts += ["## 用户已授权", "\n".join(f"- {g['what']}（{g['why']}）" + (f"：{'、'.join(g['paths'])}" if g.get("paths") else "") for g in r["grants"])]
     return "\n\n".join(parts) + "\n"

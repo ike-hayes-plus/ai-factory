@@ -29,8 +29,9 @@ def changed(wt: Path) -> dict[str, bool]:
 def only_adds(wt: Path, files: set[str]) -> bool:
     """没提交的改动是不是只新增：没删、没改已有的一行。二进制文件看不出，不算。"""
     old = [f for f, new in changed(wt).items() if f in files and not new]
-    rows = sh(wt, "diff", "--numstat", "--no-renames", "HEAD", "--", *old)[1].splitlines() if old else []
-    return all(row.split("\t")[1] == "0" for row in rows)
+    look = lambda how: sh(wt, "diff", how, "--no-renames", "HEAD", "--", *old)[1].splitlines() if old else []
+    # 只改了可执行位的没有增删行，要另看
+    return all(row.split("\t")[1] == "0" for row in look("--numstat")) and all(row[1:].split()[0] == row.split()[1] for row in look("--raw"))
 
 
 def batch_files(wt: Path, main: str) -> set[str]:
@@ -121,7 +122,7 @@ def hide_state(project: Path) -> None:
 
 
 def pinned(project: Path, name: str, main: str) -> Path:
-    """专用的工作间（每日检查的 daily、合入后命令的 after_merge），停在主分支最新的提交上，干干净净：
+    """专用的工作间（每日检查、合入后命令、查信息、读模块、和主分支对照），停在给定的提交上，干干净净：
     验的、装出去的就是主分支上的内容，不是项目主目录里用户正在改的。里面的构建产物留着，下次只构建变过的。"""
     wt = store.state(project) / "worktrees" / name
     if not wt.is_dir():

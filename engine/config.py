@@ -29,7 +29,7 @@ READERS = {"code", "review", "design"}         # 规则给谁看：写代码的�
 RULES_LONG = 6000       # 一份规则超过这么多字符就提醒精简：又长又全的，写代码的抓不住重点，每张工单都多花额度
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
 MODULE = {"path", "deps", "build", "test", "quick", "full", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
-          "heavy_lint"}
+          "heavy_lint", "business"}
 
 
 def committed(project: Path) -> dict:
@@ -106,7 +106,7 @@ def parse(text: str) -> dict:
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
                       "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
                       "inputs": [str(p) for p in m.get("inputs", [])], "sync": str(m.get("sync", "")),
-                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False))}
+                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False)), "business": bool(m.get("business", False))}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]
@@ -159,8 +159,9 @@ def _cycle(modules: dict) -> list[str]:
     return []
 
 
-DOCS = (".md", ".txt", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg")
-OWN = ("factory.toml", ".gitignore")       # 工厂自己的配置（命令变了指纹本来就变）、忽略规则（只影响哪些文件算进来）
+DOCS = (".md", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg")
+PAPERS = ("factory/requirements/", "factory/design/", "factory/skills/")       # 工厂写的需求、设计和项目自带的职责说明
+OWN = ("factory.toml", ".gitignore")       # 工厂自己的配置（命令算在指纹里）、忽略规则（只影响哪些文件算进来）
 
 
 def matches(path: str, patterns) -> bool:
@@ -218,13 +219,25 @@ def _inputs(m: dict) -> list[str]:
     return m["inputs"] + m.get("sync_files", [])
 
 
+LICENSE = re.compile(r"(^|/)(license|licence|copying|notice)([-_.](mit|apache|bsd|gpl|lgpl|mpl)[-.\d]*)?(\.txt)?$", re.I)
+
+
+def paper(path: str) -> bool:
+    """工厂写的需求、设计文档；这些目录里的代码和数据照算。"""
+    return path.startswith(PAPERS) and path.lower().endswith(DOCS)
+
+
+def note(path: str) -> bool:
+    """说明文档、图片、许可证：改了不影响任何模块。"""
+    return path.lower().endswith(DOCS) or bool(LICENSE.search(path))
+
+
 def shared(cfg: dict, path: str, owned: bool = True) -> bool:
     """不属于任何模块、又不是文档的文件（根构建配置、共用的质量规则这类）：可能影响全部模块，影响到哪些程序判断不了。
-    默认从严：没声明成模块的都算，免得改坏了没人验。工厂写的需求和设计文档（factory/）不算；
+    默认从严：没声明成模块的都算，免得改坏了没人验。工厂写的需求和设计文档（PAPERS）不算；
     项目声明了不影响任何模块的（ignore，比如 .github/、只给人用的脚本）、只影响某几个模块的（模块的 inputs）不算。"""
-    name = path.rsplit("/", 1)[-1]
-    return ((not owned or owner(cfg, path) is None) and not path.lower().endswith(DOCS) and not path.startswith("factory/")
-            and path not in OWN and not name.upper().startswith("LICENSE") and not matches(path, cfg.get("ignore", []))
+    return ((not owned or owner(cfg, path) is None) and not note(path) and not paper(path)
+            and path not in OWN and not matches(path, cfg.get("ignore", []))
             and not any(_inputs(m) and matches(path, _inputs(m)) for m in cfg["modules"].values()))
 
 

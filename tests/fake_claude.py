@@ -70,10 +70,22 @@ for step in script[min(n, len(script)) - 1]:
         put(str(other / path), text, mode="a")
         for args in (["add", "-A"], ["commit", "-qm", "别人的提交"], ["push", "-q", "origin", "main"]):
             subprocess.run(["git", "-C", str(other), *args], check=True)
+if role == "review" and "把项目运行起来" in prompt and "norun" not in script[min(n, len(script)) - 1]:       # 照提示运行一次，剧本写了不运行的除外
+    subprocess.run([sys.executable, str(Path(os.environ["SRC"]) / "engine/gate.py"), "run"], stdout=subprocess.DEVNULL)
 if role == "review" and final.startswith("{") and "checked" not in final:        # 剧本没写证据的，逐条引一段真有的
     said = json.loads(final)
-    ids = re.findall(r"[\w-]+\.S?\d+", re.search(r"这次要逐条给证据的（checked）：(.*)", prompt)[1]) if "（checked）" in prompt else []
-    said["checked"] = [{"id": i, "file": "factory.toml:1", "quote": "[modules.app]"} for i in ids]
+    asked = re.search(r"这次要逐条给证据的（checked）：(.*)", prompt)
+    if asked:
+        (box / "asked").write_text(asked[1])
+    ids = re.findall(r"[\w-]+\.[SA]?\d+", (box / "asked").read_text())       # 退回重给的，还是原来那几条
+    git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True).stdout.splitlines()
+    mine = set(git("diff", "--name-only", "main...HEAD"))
+    spots = []      # 先引改到的，不够再引没改过的；各条引各的
+    for f in sorted(git("ls-files"), key=lambda f: (f not in mine, f)):
+        text = Path(f).read_text(errors="replace") if Path(f).is_file() and not f.startswith(("factory/", "factory.toml")) else ""
+        lines = [x for x in dict.fromkeys(text.splitlines()) if len("".join(x.split())) > 2]
+        spots += [{"file": f, "quote": q, **({} if f in mine else {"unchanged": "本来就有，不用改"})} for q in lines or [text]] if text.strip() else []
+    said["checked"] = [{"id": i, **spots[n % len(spots)]} for n, i in enumerate(ids)] if spots else []
     final = json.dumps(said, ensure_ascii=False)
 # 和真的命令行一样：接着同一个对话做时，报的是整个对话的累计用量
 sid = sys.argv[sys.argv.index("--resume") + 1] if resumed else f"s{os.getpid()}"

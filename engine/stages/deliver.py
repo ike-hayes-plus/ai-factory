@@ -10,7 +10,7 @@ import git
 import questions
 import records
 import store
-from stages import design, develop
+from stages import design, develop, review
 
 PUSHES = 3      # 推送被拒（远程比本地新）最多重来几次
 AFTER_MERGE_SECONDS = 1800      # 合入后命令最长跑多久
@@ -43,6 +43,14 @@ class Early:
         if self.error:
             error, self.error = self.error, None
             raise error
+
+    def failed(self) -> str:
+        """等它跑完，没过的返回报的错。"""
+        self.wait()
+        if not self.result or self.result[0]:
+            return ""
+        text = self.result[1]
+        return text + develop.blame(self.job, git.batch_files(self.job.wt, self.job.cfg["main"]), text)
 
     def quiet(self) -> None:
         """等它跑完，出的错不管：调用方自己已经在出错退出了。"""
@@ -82,6 +90,7 @@ def verified(job, doing: str, early: Early | None = None) -> bool:
     ok, text = done
     if ok:
         return True
+    text += develop.blame(job, git.batch_files(job.wt, job.cfg["main"]), text)
     tried = store.load(job.project, "batches", job.target).get("gate_fixes") or {}
     count, sig = tried.get("count", 0), develop.signature(text)
     if count >= develop.FIXES or sig == tried.get("last"):
@@ -106,11 +115,11 @@ def _rebased(job, base: str) -> bool:
         ok, text = gate.check(job.project, job.wt, git.batch_files(job.wt, main), whole=True, wide=wide(job), job=job.id,
                        assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
         if ok:
-            rv = store.load(job.project, "batches", job.target).get("review") or {}
-            if rv.get("patches") == git.patches(job.wt, main):
+            if review.unchanged(job):
                 return True
             store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
             return False
+        text += develop.blame(job, git.batch_files(job.wt, main), text)
         fixes = store.load(job.project, "batches", job.target).get("rebase_fixes") or {}
         tried, sig = fixes.get("count", 0), develop.signature(text)
         if tried >= develop.FIXES or sig == fixes.get("last"):

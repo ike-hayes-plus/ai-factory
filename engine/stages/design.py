@@ -1,5 +1,6 @@
 """架构职责的活（规格 5.4、5.5、5.7，结构 7.5、7.10）：设计、拆任务、分批并由程序校验；落实用户的决定；
 接手开发解决不了的问题和合不了的变基冲突。"""
+import re
 import time
 from pathlib import Path
 
@@ -26,6 +27,25 @@ def _session(job, prompt: str, step: str, resume: str = "", near=()) -> tuple[in
     return rc, out, use
 
 
+def _allow(job, batch: dict, asked) -> tuple[list[dict], list[str]]:
+    """架构接手时要补进白名单的路径（每条写 path 和 why）：返回能补的，和没补成的原因。"""
+    grant = store.load(job.project, "requirements", batch.get("requirement", ""))
+    ok, bad = [], []
+    for a in asked if isinstance(asked, list) else []:
+        path, why = (str(a.get(k) or "").strip() for k in ("path", "why")) if isinstance(a, dict) else (str(a), "")
+        no = ("要写成 {path, why}，why 写清为什么本来就该由这一批改" if len(why) < 6 else "不许改" if path.startswith(gate.FROZEN) or gate.governs(job.cfg, path)
+              else "里面有给会话立规矩的文件，写到具体的文件" if any(gate.governs(job.cfg, f) for f in git.sh(job.wt, "ls-files", "--", path)[1].splitlines())
+              else "太宽，写到具体的文件或子目录" if not path.strip("./") or any(git.within(m["path"], [path.rstrip("/")]) for m in job.cfg["modules"].values())
+              else f"批次 {'、'.join(others)} 也在改" if (others := gate.contested(job.project, batch["id"], path.rstrip("/")))
+              else "是受保护的路径，用户没有授权" if gate.unauthorized([path], job.cfg, grant)
+              else f"一次最多补 {gate.CLAIMS} 个" if len(ok) >= gate.CLAIMS else "")
+        if no:
+            bad.append(f"{path or a} 没补进白名单：{no}")
+        else:
+            ok.append({"file": path, "why": why})
+    return ok, bad
+
+
 def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: str = "") -> None:
     """架构接手一次：改好就提交；改不好就抛出 Stuck，带上它起草的问题。拆工单时漏掉的路径它可以补进白名单，记在 ticket 上（没给就记在最后一张）。
     patch 是开发留下的半截改动，先打回来给它看，没解决再存回去。"""
@@ -40,12 +60,12 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
         f"契约：{batch['contract']}" if batch.get("contract") else "", questions.decided(batch),
         f"写代码的规则，照着写：\n\n{rules}" if rules else "",
         f"本批允许改的路径：{' '.join(paths)}",
-        f"要删除或改名文件用 `python3 {session.GATE} delete <路径>…`、`move <原路径> <新路径>`。改完运行 `python3 {session.GATE}` 自测。解决不了的按技能里的格式提一个要用户决定的问题。"]), "rescue", near=paths)
+        f"要删除或改名文件用 `python3 {session.GATE} delete <路径>…`、`move <原路径> <新路径>`。改完运行 `python3 {session.GATE}` 自测（{session.PATIENCE}）。解决不了的按技能里的格式提一个要用户决定的问题。"]), "rescue", near=paths)
     reply = session.reply_json(out) or {}
-    more = [p for p in reply.get("allow") or [] if isinstance(p, str) and p.strip() and not p.startswith(gate.FROZEN)] if isinstance(reply.get("allow"), list) else []
-    more = [p for p in more if p not in gate.unauthorized(more, job.cfg, store.load(job.project, "requirements", batch.get("requirement", "")))]
+    allow, refused = _allow(job, batch, reply.get("allow"))
+    more = [a["file"] for a in allow]
     # 拆工单时没写明会跟着变的旧测试，也由它补：写明是哪个测试文件、旧断言为什么不成立了，评审逐个核对
-    tests = [a for a in reply.get("assertions") or [] if isinstance(a, dict) and str(a.get("why") or "").strip() and gate.TEST_FILE.search(str(a.get("file") or ""))
+    tests = [a for a in reply.get("assertions") or [] if isinstance(a, dict) and str(a.get("why") or "").strip() and any(kind.search(str(a.get("file") or "")) for kind in (gate.TEST_FILE, gate.SNAPSHOT, gate.BUILD_CONFIG))
              and git.within(a["file"], paths + more)] if isinstance(reply.get("assertions"), list) else []
     asserted = gate.allowed(batch, key="assertions") + [a["file"] for a in tests]
     draft, paths = reply.get("question"), paths + more
@@ -60,6 +80,7 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
         if ok:
             ok, text = gate.check(job.project, job.wt, files, allowed=paths + made, assertions=asserted, job=job.id)
         if ok:
+            touched(job, files)
             done, why = git.commit(job.wt, message, files)
             if done:
                 if patch:
@@ -67,16 +88,23 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
                 def edit(b: dict) -> None:
                     t = next((t for t in b["tickets"] if t["id"] == ticket), b["tickets"][-1])
                     t["allowed_paths"].extend(more)
+                    t["claimed"] = [*(t.get("claimed") or []), *({**a, "folder": True} for a in allow)]
                     t["assertions"] = [*(t.get("assertions") or []), *(a["file"] for a in tests)]
                     b["changed_tests"] = [*(b.get("changed_tests") or []), *({"file": a["file"], "why": a["why"]} for a in tests)]
                 if more or tests:
                     store.change(job.project, "batches", job.target, edit)
                 return
             text = f"提交失败：{why[-300:]}"
-        problem = f"{problem}\n\n架构接手后门禁仍没过：\n{gate.clip(text, 4000)}"
+        problem = f"{problem}\n\n架构接手后门禁仍没过：\n{gate.clip(chr(10).join([*refused, text]), 4000)}"
     git.save_patch(job.wt, patch or store.state(job.project) / "patches" / f"{batch['id']}-rescue.patch")
     # 修不过时提的问题不自动按推荐定：没有新信息，答完多半接着撞同类错
     raise questions.Stuck(problem, {**draft, "repair": True} if isinstance(draft, dict) else None)
+
+
+def touched(job, files) -> None:
+    """记下改过、合过冲突的文件：评审通过以后还记着的，都要复审。光比改动的内容看不出只挪了位置的。"""
+    if store.load(job.project, "batches", job.target):
+        store.change(job.project, "batches", job.target, lambda b: b.update(touched=sorted({*(b.get("touched") or []), *files})))
 
 
 def resolve(job, files: list[str]) -> str:
@@ -100,6 +128,7 @@ def resolve(job, files: list[str]) -> str:
     if left:
         return f"和主分支的改动合不到一起：{'、'.join(left)}"
     rc, out = git.sh(job.wt, "add", "--", *files)
+    touched(job, files)
     return "" if rc == 0 else f"暂存合好的文件失败：{out[-300:]}"      # 成功时的警告（换行符之类）不算没合好
 
 
@@ -134,12 +163,15 @@ def _assumed(plan: dict, a: dict) -> dict | None:
 
 def _missed(job, tickets: list[dict]) -> str:
     """给架构的提醒：提到了要改的文件、却没列进工单的已有测试。多半要跟着改，是拆工单时最容易漏的。"""
+    # 连所在的目录都没有的：要么是新建的，要么写错了，开发会照错的路径另写一份
+    odd = sorted({p for t in tickets for p in t["allowed_paths"] if not (job.wt / p).exists() and not (job.wt / p.rstrip("/")).parent.is_dir()})
+    strange = f"这些 allowed_paths 连所在的目录都还没有，核对是要新建的，还是路径写错了：{'、'.join(odd[:MISSED])}\n\n" if odd else ""
     missed = gate.followers(job.wt, job.cfg, tickets)
     if not missed:
-        return ""
+        return strange + "没写错就原样重新给出完整的结论。" if strange else ""
     own = lambda test: any(f.rsplit("/", 1)[-1].split(".")[0].lower() in test.lower() for f in missed[test])      # X 的测试 XTest 最可能要改，排前面
     rows = sorted(missed, key=lambda test: (not own(test), test))
-    return ("下面这些已有测试提到了要改的文件，却没列进任何工单。会跟着变的补进那张工单的 allowed_paths（断言要改的同时写进 assertions），"
+    return (strange + "下面这些已有测试提到了要改的文件，却没列进任何工单。会跟着变的补进那张工单的 allowed_paths（断言要改的同时写进 assertions），"
             "不受影响的不用补，然后按同样的格式重新给出完整的结论：\n" + "\n".join(f"- {test}（{'、'.join(missed[test])}）" for test in rows[:MISSED])
             + (f"\n另有 {len(rows) - MISSED} 个没列出，用文件名搜得到" if len(rows) > MISSED else ""))
 
@@ -148,6 +180,25 @@ def _room(project: Path) -> tuple[int, int]:
     """(一张工单预计几秒, 一批最多放几张)：写代码和整批（写完到合入的也算）都不超过上限。"""
     ticket = max(1, records.expected(project, "ticket"))
     return ticket, max(1, min(CODING, WHOLE - records.expected(project, "finish")) // ticket)
+
+
+THIN = 80       # 设计文档去掉空白后至少几个字：再短的等于没写
+
+
+def _uncovered(job, plan: dict, batches: list) -> list[str]:
+    """用户确认过的每一条，都要有工单做，或写明为什么不用做；每张工单都要说清做的是哪几条。没人做的条目、和需求无关的工单，写代码之前就拦住。"""
+    r = store.load(job.project, "requirements", job.target)
+    if r.get("findings"):       # 整体检查交回来的：做的是查出的问题
+        return []
+    from stages import requirement
+    known = requirement.points(r)
+    tickets = [(f"第 {i} 批第 {n} 张工单", t) for i, b in enumerate(batches) if isinstance(b, dict) for n, t in enumerate(b.get("tickets") or []) if isinstance(t, dict)]
+    revised = [t for rv in plan.get("revise") or [] if isinstance(rv, dict) for t in rv.get("tickets") or [] if isinstance(t, dict)]      # 可能是别的需求的批次：编号对不上不算错
+    said = lambda t: {str(c) for c in t["covers"]} if isinstance(t.get("covers"), list) else set()
+    skipped = plan.get("uncovered") if isinstance(plan.get("uncovered"), dict) else {}
+    out = [f"{where} 的 covers 写它做的是哪几条确认的需求（{'、'.join(known)}）" for where, t in tickets if not said(t) or said(t) - set(known)]
+    left = [k for k in known if not any(k in said(t) for t in [*(t for _, t in tickets), *revised]) and not str(skipped.get(k) or "").strip()]
+    return out + ([f"没有工单做这几条：{'、'.join(left)}。补上工单；确实不用写代码的，写进 uncovered 并说明为什么"] if left else [])
 
 
 def _plan_flaws(job, plan: dict) -> list[str]:
@@ -172,6 +223,10 @@ def _plan_flaws(job, plan: dict) -> list[str]:
                 out.append(f"第 {i} 批第 {n} 张工单的 depends_on 只能是本批前面工单的序号")
         if len(tickets) > most:
             out.append(f"第 {i} 批有 {len(tickets)} 张工单，按以往每张 {ticket // 60} 分钟，一批最多 {most} 张：拆成有先后依赖的几批")
+    if store.load(job.project, "requirements", job.target).get("repair"):      # 别的批次在等它修好：再反过来等它们、改它们的工单，谁都动不了
+        behind = any(isinstance(d, str) and d in known and known[d]["state"] != "delivered" for b in batches if isinstance(b, dict) for d in b.get("depends") or [])
+        if behind or plan.get("revise") or plan.get("stop"):
+            out.append("这是修主分支的需求，别的批次在等它：depends 不能写没交付的批次，revise、stop 都要空着")
     for a in plan.get("assumptions") if isinstance(plan.get("assumptions"), list) else [None]:
         if not (isinstance(a, dict) and str(a.get("what") or "").strip() and _assumed(plan, a)):
             out.append("assumptions 是列表，每项写 what（没验证过的假设）和 batch、ticket（本次第几批，或 revise 里的批次号；第几张工单先验证它）；没有就给空列表")
@@ -185,6 +240,9 @@ def _plan_flaws(job, plan: dict) -> list[str]:
     doc = str(plan.get("design_doc") or "")
     if not doc.startswith("factory/design/") or not (job.wt / doc).is_file():
         out.append("design_doc 要是 factory/design/ 下已经写好的文件")
+    elif len(re.sub(r"\s+", "", (job.wt / doc).read_text(encoding="utf-8", errors="replace"))) < THIN:
+        out.append(f"{doc} 几乎是空的：改哪些模块、数据怎么流、接口契约写进去，开发和评审都照它")
+    out += _uncovered(job, plan, batches)
     out += [f"只许改 factory/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("factory/design/")]
     return out
 
@@ -214,6 +272,7 @@ def plan(job, document: str) -> bool:
         f"给需求 {rid} 做设计、拆任务、分批。需求文档（{doc}）的内容：\n{document}",
         config.overview(job.cfg, roles=True, focus=[m for m in r.get("modules", []) if m in job.cfg["modules"]]),
         f"设计要守的规则：\n\n{rules}" if rules else "",
+        "这是修主分支上没过的检查：同一个模块没过的地方放进一张工单，工单过门禁时整个模块都要过。" if r.get("repair") else "",
         "以前分析这些模块留下的笔记，先读它，和代码对不上的以代码为准：" + "、".join(notes) if notes else "",
         f"这个需求新加的模块（用户已同意；目录由工单建出来，建全后引擎写进 factory.toml，工单不用改它）：\n{r['new_modules']}" if r.get("new_modules") else "",
         f"按以往用时，一张工单约 {ticket // 60} 分钟，一批最多 {most} 张。",
@@ -253,7 +312,7 @@ def plan(job, document: str) -> bool:
             raise questions.Stuck(f"{rid} 的设计要改的批次 {bid} 刚刚开工了：重试会重新设计")
     if git.changed(job.wt):
         git.commit(job.wt, f"{rid}: 设计", set(git.changed(job.wt)))
-    store.change(project, "requirements", rid, {"design_session": sid, "plan": {**data, "stamp": store.now()}, "findings": []})
+    store.change(project, "requirements", rid, {"design_session": sid, "plan": {**data, "stamp": store.now()}, "findings": [], "uncovered": data.get("uncovered") or {}})
     return True
 
 
@@ -293,6 +352,7 @@ def release(job) -> None:
 def _tickets(bid: str, drafts: list[dict], start: int) -> list[dict]:
     return [{"id": f"{bid}-T{start + n + 1}", "title": t["title"], "role": t["role"], "status": "todo", "acceptance": t["acceptance"],
              "out_of_scope": t.get("out_of_scope") or [], "allowed_paths": t["allowed_paths"],
+             "covers": t.get("covers") or [],
              "assertions": [a for a in t.get("assertions") or [] if isinstance(a, str) and git.within(a, t["allowed_paths"])],
              "depends_on": [f"{bid}-T{start + d + 1}" for d in t.get("depends_on") or []]} for n, t in enumerate(drafts)]
 

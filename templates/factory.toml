@@ -87,4 +87,5 @@ test = "make test"                 # 整套测试：每日检查跑；没配 qui
 # inputs = ["tools/gen/**"]        # 模块目录外、只影响它的文件
 # reports = "build/reports/*.xml"  # 测试报告（JUnit XML）：原来通过的用例少了就拦下
 # checks = true                    # 它是检查别的模块的（架构规则、接口兼容），deps 里的改了它就跟着跑。自测会先构建那些模块
+# business = true                  # 管钱、权限这类业务规则的模块：它的问题都由你定，“按推荐定”不自动处理
 # limit = 3600                     # 每条命令最长几秒，默认按以往用时算

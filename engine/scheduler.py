@@ -20,6 +20,7 @@ import resources
 import session
 import store
 import watchdog
+from stages import requirement
 
 EVERY = 3       # 隔几秒过一遍
 LOCK = threading.Lock()     # 调度和页面上的操作一个一个来：不会一边撤回一边把它派出去
@@ -58,9 +59,30 @@ def _wanted(project: Path) -> list[tuple[str, str]]:
         if b.get("pending_change"):
             if b["id"] not in asked:        # 落实没成、又问了用户的，等答完再试
                 out.append(("apply", b["id"]))
-        elif b["state"] == "ready" and not b.get("revising"):        # 新设计要改它的工单，放出来之前不派
+        elif b["state"] == "ready" and not b.get("revising") and not _after_repair(project, b):        # 新设计要改它的工单，放出来之前不派
             out.append(("batch", b["id"]))
     return out
+
+
+BROKEN = "主分支上的模块"
+
+
+def _after_repair(project: Path, b: dict) -> bool:
+    """要不要等主分支修好再派：没过的模块和这一批有关系（按路径看得出的，或做的时候碰到过的，develop.blame），又有修它的需求没做完，就等。
+    去修主分支的批次自己照派；用户把那条需求撤回了，就是不等。"""
+    last = store.read_json(store.state(project) / "daily.json") or {}
+    bad = set() if last.get("ok", True) else set(last.get("bad") or [])
+    fixing = {m: rid for m, rid in requirement.mending(project).items() if m in bad}
+    note = ""
+    if fixing and not (store.load(project, "requirements", b.get("requirement") or "") or {}).get("repair"):
+        cfg = config.committed(project)
+        mine = {n for t in b["tickets"] for p in t["allowed_paths"] for n in config.users(cfg, p.rstrip("/"))}
+        mine |= config.upstream(cfg, mine) | config.downstream(cfg, mine) | set((b.get("waited") or [[]])[-1])
+        if hit := sorted(set(fixing) & mine):
+            note = f"{BROKEN} {'、'.join(hit)} 本来就没过，等 {'、'.join(sorted({fixing[m] for m in hit}))} 修好再做"
+    if b.get("note") != note and (note or str(b.get("note", "")).startswith(BROKEN)):
+        store.change(project, "batches", b["id"], {"note": note})
+    return bool(note)
 
 
 def _push_again(project: Path) -> None:
@@ -197,6 +219,18 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     return started
 
 
+def notes(project: Path) -> list[str]:
+    """要告诉用户、不用马上决定的：每日检查的提醒，哪些批次在等主分支修好、现在要他先做什么。"""
+    batches, asked = store.every(project, "batches"), questions.waiting(project)
+    out = list((store.read_json(store.state(project) / "daily.json") or {}).get("notes") or [])
+    for rid in sorted(set(requirement.mending(project).values())):
+        waits = [b["id"] for b in batches if b["state"] == "ready" and str(b.get("note", "")).startswith(BROKEN) and rid in b["note"]]
+        mine = {b["id"] for b in batches if b.get("requirement") == rid}
+        todo = "先确认它" if store.load(project, "requirements", rid)["state"] == "pending" else next((f"先答 {q['id']}" for q in asked if q["requirement"] == rid or q["batch"] in mine), "工厂在修")
+        out += [f"{'、'.join(waits)} 在等 {rid} 修好主分支：{todo}"] if waits else []
+    return out
+
+
 def overview(project: Path) -> dict:
     """是不是整体停下了；停下了的话，答哪个问题能放开最多批次。"""
     batches = [b for b in store.every(project, "batches") if b["state"] not in ("delivered", "withdrawn")]
@@ -239,9 +273,12 @@ def _one_round() -> None:
     for project in order:
         try:
             why = ready(project)
+            for q in questions.waiting(project):        # 配置已经改好提交了：自己接着开工，不用再点一次；换了别的原因的，旧的收掉
+                if q.get("unready") and not (why and q["detail"].startswith(why[:200])):
+                    questions.answer(project, q["id"], 0, by="factory")
             if why:
                 watchdog.sweep(project)     # 不派新活，在跑的作业照样要查超时、失联（能派活时 tick 里查）
-                _problem(project, why)
+                _problem(project, why, unready=True)
                 continue
             with LOCK:     # 每轮每个项目最多补一个名额：同时空出几个时，不让排在第一的项目一次拿光
                 started = tick(project, min(left, 1) + busy(project), daily)
@@ -255,10 +292,12 @@ _turn = 0
 _CHILDREN: list[subprocess.Popen] = []      # 这个调度起的作业进程和通知命令
 
 
-def _problem(project: Path, why: str) -> None:
-    """同样的原因只记一次。"""
+def _problem(project: Path, why: str, unready: bool = False) -> None:
+    """同样的原因只记一次。unready 是项目现在派不了活（配置没提交这类），好了会自己放开。"""
     if not any(q["scope"] == "global" and q["detail"].startswith(why[:200]) for q in questions.waiting(project)):
-        questions.hold(project, questions.Stuck(why, scope="global"))
+        qid = questions.hold(project, questions.Stuck(why, scope="global"))
+        if unready:
+            store.change(project, "questions", qid, {"unready": True})
 
 
 def _single() -> None:

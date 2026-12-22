@@ -12,14 +12,14 @@
     factory unsandboxed on|off 没有沙箱的机器上，同意（或撤回同意）不隔离跑项目命令
     factory notify <命令> | off   有新的事等你时运行这条命令（要说的话在环境变量 FACTORY_MESSAGE 里）；不配就不通知
     factory open               在浏览器里打开页面（地址里带着口令，直接输网址读不到内容）
-    factory verify             把主分支的全部模块完整验一遍（全量，慢）：接手已有项目、换了基础环境时先跑一次，没过的替你提修复需求
+    factory verify             把主分支的全部模块验一遍（全量，慢），没过的替你提修复需求
     factory modules            按项目的 discover 命令写出 factory.toml 里还没有的模块段，照抄进去
     factory status
     factory submit <需求> [--redo <已交付的需求编号>]   提一条需求；--redo 表示它是回头改那个已交付的需求
     factory todo               等你处理的：待确认的需求、待决定的问题
     factory confirm <需求编号> [回答 ...]   确认需求。有歧义的按顺序一条一个回答，不写或写 - 的按推荐
     factory answer <问题编号> <第几个选项，从 0 数> [补充说明]
-    factory withdraw <需求编号>   撤回还没开工的需求，改了回答再确认
+    factory withdraw <需求编号>   撤回还没开工的需求，改了回答再确认；待确认的撤回就是不做了
     factory auto on|off        我不在，按推荐定：撤不回的、花钱的、业务规则仍然等你
     factory report             哪个模块的构建和测试慢、钱花在哪一步、评审最常指出什么
 
@@ -64,12 +64,14 @@ def _projects(change) -> None:
 def add(folder: str) -> str:
     project = Path(folder).resolve()
     if not (project / ".git").exists():
-        return f"{project} 不是 git 仓库"
+        raise ValueError(f"{project} 不是 git 仓库")
+    git.hide_state(project)
     fresh = not (project / "factory.toml").is_file()
     if fresh:
-        shutil.copy(ENGINE.parent / "templates/factory.toml", project / "factory.toml")
+        branch = git.sh(project, "symbolic-ref", "--short", "HEAD")[1] or "main"
+        store.write_text(project / "factory.toml", (ENGINE.parent / "templates/factory.toml").read_text(encoding="utf-8").replace('main = "main"', f"main = {json.dumps(branch)}", 1))
     _projects(lambda known: known | {str(project)})
-    return f"已登记 {project}" + ("。放了一份 factory.toml 模板，照项目的实际情况改好并提交后工厂才会开工" if fresh else "")
+    return f"已登记 {project}" + ("。放了一份 factory.toml 模板，照项目的实际情况改好并提交，工厂自己接着开工。\n工作间是从主分支拉的干净副本，没有 node_modules、.venv 这类忽略掉的依赖目录：在 setup 或 build 里装" if fresh else "")
 
 
 KEEP = 7 * 86400     # 换下来的旧副本留多久：在跑的作业用开工时的那一份做完
@@ -297,7 +299,7 @@ def _verified(project: Path) -> str:
     if last.get("whole"):
         return "主分支等着完整验一遍"
     if not last.get("whole_at"):
-        return "主分支还没完整验过，以前就有的问题会算到新批次头上：factory verify"
+        return "主分支还没完整验过，以前就有的问题要等批次碰到才发现：factory verify"
     return f"主分支 {last['whole_at']} 完整验过" + ("" if last.get("ok") else "，最近一次检查没过")
 
 
@@ -305,19 +307,18 @@ def status() -> str:
     lines = ["打开页面：factory open", records.over_budget() or ("已暂停" if job.paused() else "运行中（服务没装或没启动时什么都不会做）")]
     for p in scheduler.projects():
         working = [j for j in store.every(p, "jobs") if j["state"] == "running"]
-        lines.append(f"{p}：{len(working)} 个作业在跑。{_verified(p)}" + "".join(f"\n  {j['id']} {records.KINDS[j['kind']]} {j['target']}：{j.get('doing', '')}" for j in working))
+        lines.append(f"{p}：{len(working)} 个作业在跑。{_verified(p)}" + "".join(f"\n  提醒：{n}" for n in scheduler.notes(p))
+                     + "".join(f"\n  {j['id']} {records.KINDS[j['kind']]} {j['target']}：{j.get('doing', '')}" for j in working))
     return "\n".join(lines)
 
 
 def main(argv: list[str]) -> int:
     cmd, args = (argv[0], argv[1:]) if argv else ("", [])
-    if cmd == "add" and args:
-        print(add(args[0]))
-    elif cmd == "remove" and args:
+    if cmd == "remove" and args:
         _projects(lambda known: known - {str(Path(args[0]).resolve())})
-    elif cmd in ("install", "modules"):
+    elif cmd == "add" and args or cmd in ("install", "modules"):
         try:
-            print(install() if cmd == "install" else modules())
+            print(add(args[0]) if cmd == "add" else install() if cmd == "install" else modules())
         except ValueError as e:
             print(e)
             return 1

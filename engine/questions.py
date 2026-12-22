@@ -4,7 +4,9 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import config
 import evidence
+import git
 import store
 
 BASES = ("项目已有文档", "业内通行做法", "模型自己的判断", "没有依据")
@@ -13,13 +15,19 @@ RETRY_WINDOW = 2 * 3600       # 这么多秒里的重试算同一回事
 AUTO_SAME, AUTO_ALL = 2, 6      # 开关打开时，同一批（设计阶段的问题按同一个需求算）里同一个问题最多自动按推荐定几次；不同的问题加起来最多几次
 
 
+# 说到这些的都要用户亲自定，不管模型自己标没标影响业务、花不花钱、能不能撤回：标错了没人发现
+SERIOUS = re.compile(r"金额|价格|优惠|折扣|积分|汇率|利率|舍入|保留多久|过期|手续费|费率|付费|付款|支付|退款|扣款|余额|结算|计费|税|权限|鉴权|密钥|隐私|个人信息|对外|删除.{0,6}(数据|记录|表|库)|清空|不可逆|撤不回|发布上线"
+                     r"|\b(prices?|pricing|payments?|refunds?|billing|discounts?|coupons?|rounding|permissions?|retention|expir\w*|drop (table|column)|irreversible)\b", re.I)
+
+
 class Stuck(Exception):
     """这一批自己解决不了，要用户决定。draft 是对应职责起草的问题；scope 是 global 时表示环境或额度的问题，不只卡这一批。
-    passing 是可能自己会好的环境问题（容器没起来、连不上依赖的服务）：先隔一会儿自动重试，几次都不行才要用户处理。"""
+    passing 是可能自己会好的环境问题（容器没起来、连不上依赖的服务）：先隔一会儿自动重试，几次都不行才要用户处理。
+    items 是评审说写错了的验收场景：用户的答案只管这几条。"""
 
-    def __init__(self, why: str, draft: dict | None = None, scope: str = "batch", passing: bool = False) -> None:
+    def __init__(self, why: str, draft: dict | None = None, scope: str = "batch", passing: bool = False, items=()) -> None:
         super().__init__(why)
-        self.why, self.draft, self.scope, self.passing = why, draft, scope, passing
+        self.why, self.draft, self.scope, self.passing, self.items = why, draft, scope, passing, list(items)
 
 
 def flaws(q: dict, project: Path | None = None) -> list[str]:
@@ -60,7 +68,7 @@ def hold(project: Path, stuck: Stuck, *, batch: str = "", requirement: str = "")
             again = {"round": tried + 1, "retry_at": time.time() + RETRY_AFTER[tried]}
     return ask(project, {
         "title": f"{batch or requirement or '工厂'} 卡住了" + (f"：环境有问题，约 {RETRY_AFTER[again['round'] - 1] // 60} 分钟后自动重试（第 {again['round']} 次）" if again else ""),
-        "detail": stuck.why, **again,
+        "detail": stuck.why, "items": stuck.items, **again,
         "options": [{"label": "已处理好，重试", "effect": "从卡住的地方接着做", "change": False}], "recommend": 0,
         "basis": "没有依据", "reason": "工厂没能给出解决办法，只能在你处理好之后重试。要告诉它怎么做，写在补充说明里。",
         "cost": "重试会再花一次额度", "reversible": True, "costs_money": False, "business": False}, batch=batch, requirement=requirement, scope=stuck.scope)
@@ -83,6 +91,7 @@ def _apply(project: Path, q: dict) -> dict:
     qid, choice, note, by = q["id"], q["choice"], q["note"], q["by"]
     option = q["options"][choice]
     decision = {"question": q["title"], "decision": option["label"], "note": note, "id": qid,
+                **({"items": q["items"]} if q.get("items") and note.strip() else {}),
                 **({"wide": option["wide"]} if "wide" in option else {})}       # 要不要验全部模块：门禁按它定范围
     if option.get("grant"):     # 用户同意改受保护的路径：记到需求的授权里
         rid = q["requirement"] or (store.load(project, "batches", q["batch"]) or {}).get("requirement", "")
@@ -107,6 +116,7 @@ def _apply(project: Path, q: dict) -> dict:
                            else {k: v for k, v in rv.items() if k in ("blocking", "head")} if rv.get("blocking") else rv)
             b.pop("gate_fixes", None)
             b.pop("rebase_fixes", None)
+            b["behind"] = True          # 等用户的这段时间主分支可能修好了、变了：接着做之前先跟上
             if option.get("change"):
                 b["pending_change"] = qid
             elif not b.get("pending_change"):       # 上一个决定还没落实的，落实了才放开
@@ -154,13 +164,26 @@ def stopping(project: Path) -> list[dict]:
     return [] if len(found) == 1 and found[0].get("retry_at") and found[0]["batch"] else found
 
 
-def _automatic(q: dict) -> bool:
+def _core(project: Path, q: dict) -> bool:
+    """问题出在项目标了 business 的模块上：模型说不影响业务也不算数，都由用户定。"""
+    try:
+        cfg = config.committed(project)
+    except (OSError, ValueError):
+        return True
+    core = {n for n, m in cfg["modules"].items() if m["business"]}
+    b = store.load(project, "batches", q["batch"]) or {} if q["batch"] else {}
+    r = store.load(project, "requirements", q["requirement"] or b.get("requirement") or "") or {}
+    paths = [p.rstrip("/") for t in b.get("tickets") or [] for p in t.get("allowed_paths") or []]
+    return bool(core & set(r.get("modules") or [])) or any(git.within(p, [cfg["modules"][n]["path"]]) or git.within(cfg["modules"][n]["path"], [p]) for p in paths for n in core)
+
+
+def _automatic(project: Path, q: dict) -> bool:
     """这个问题能不能不等用户、按推荐定。"""
-    return (q["scope"] != "global" and q["reversible"] and not q["costs_money"]
+    return (not _core(project, q) and q["scope"] != "global" and q["reversible"] and not q["costs_money"]
             and not q["options"][q["recommend"]].get("grant")               # 授权改受保护的路径
             and not any("wide" in o for o in q["options"])                  # 全量只在用户同意时跑（规格 1.3 第 3 条）
             and not q.get("repair") and q["basis"] != "没有依据"            # 没有新信息的重试只是原样再错一遍
-            and not (q.get("business") and q["basis"] != "项目已有文档"))   # 业务规则不替用户猜（规格 1.2）
+            and not q["business"] and not SERIOUS.search(" ".join([q["title"], q["detail"], *(o["label"] + o["effect"] for o in q["options"])])))
 
 
 def auto(project: Path) -> list[str]:
@@ -172,7 +195,7 @@ def auto(project: Path) -> list[str]:
     same = lambda q: (owner(q), re.sub(r"[\W\d_]+", "", q["title"]))
     used_by = Counter(k for x in every if x.get("by") == "auto" for k in (owner(x), same(x)))
     for q in every:
-        if q["state"] == "open" and owner(q) and _automatic(q) and used_by[same(q)] < AUTO_SAME and used_by[owner(q)] < AUTO_ALL:
+        if q["state"] == "open" and owner(q) and _automatic(project, q) and used_by[same(q)] < AUTO_SAME and used_by[owner(q)] < AUTO_ALL:
             answer(project, q["id"], q["recommend"], by="auto")
             used_by.update((owner(q), same(q)))
             done.append(q["id"])

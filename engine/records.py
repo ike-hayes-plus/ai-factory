@@ -12,7 +12,7 @@ import store
 BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60, "lint": 5 * 60}      # 没有历史时的起步值，秒；没列的步骤是 40 分钟；finish 是一批写完到合入（评审、门禁、合入）
 
 
-STEPS = {"requirement": "需求", "critic": "挑漏", "design": "设计", "ticket": "写代码", "review": "评审", "rescue": "架构接手", "resolve": "合冲突",
+STEPS = {"requirement": "需求", "critic": "挑漏", "design": "设计", "ticket": "写代码", "inherited": "写代码时碰到主分支的旧问题", "review": "评审", "rescue": "架构接手", "resolve": "合冲突",
          "apply": "落实决定", "check": "整体检查", "build": "构建", "test": "整套测试", "quick": "快测", "full": "完整检查", "lint": "静态检查"}     # 给用户看的叫法
 KINDS = {"requirement": "需求", "design": "设计", "batch": "批次", "apply": "落实决定", "check": "整体检查", "daily": "每日检查"}       # 作业的叫法
 BUILDS = ("build", "test", "quick", "full", "lint")
@@ -162,14 +162,15 @@ def _waste(records: list[dict]) -> dict[tuple, tuple[int, int]]:
         if r.get("step") not in BUILDS or r.get("skipped") or not r.get("fingerprint"):
             continue
         key = (r["module"], r["step"], r["fingerprint"])
-        # 构建产物只认本工作间：别的工作间再构建同样的内容不算白跑
-        if key in last and not r.get("retry") and not (last[key] and r["step"] == "build"):
+        if r["step"] == "build":        # 换个工作间要用它的产物、原来只为下游构建的要验它自己，都得再构建一次，不算白跑
+            key += (r.get("worktree", ""), bool(r.get("upstream")))
+        if key in last and not r.get("retry"):
             out.setdefault(key[:2], [0, 0])[0 if last[key] else 1] += 1
         last[key] = r["ok"]
     return {k: tuple(v) for k, v in out.items()}
 
 
-PROBLEM = re.compile(r"error|warn|fail|violat|错|违|没过|不得|必须", re.I)
+PROBLEM = re.compile(r"error|warn|fail|violat|错|违|没过|不得|必须|不许|超出|不能", re.I)
 SUMMARY = re.compile(r"tests? run|time elapsed|exit code|退出码|日志|compilation error|failed to execute|build fail|^\W*\w*fail\w*\W*$", re.I)      # 汇总行：说不出是哪一种错
 
 
@@ -208,7 +209,7 @@ LATELY = 30     # 只看最近这么多张工单：不再犯的自己就从提�
 
 def habits(project: Path, modules: set[str]) -> list[str]:
     """这些模块最近的工单在检查里反复犯的错（原文），写新工单时提醒避开。"""
-    mine = [r for r in rows(project) if r.get("step") in BUILDS and r.get("module") in modules and not r.get("skipped")]
+    mine = [r for r in rows(project) if r.get("step") == "rules" or r.get("step") in BUILDS and r.get("module") in modules and not r.get("skipped")]
     lately = list(dict.fromkeys(r["ticket"] for r in reversed(mine) if r.get("ticket")))[:LATELY]
     since = next((n for n, r in enumerate(mine) if r.get("ticket") in lately), 0)       # 同一段时间里整批检查才报的（自测拦不住的）也算
     return [why for why, _ in _common([r for r in mine[since:] if not r.get("ticket") or r["ticket"] in lately])]
@@ -247,6 +248,13 @@ def efficiency(project: Path, after: str = "", until: str = "9") -> dict[str, fl
     first: dict[str, bool] = {}
     for r in tried:
         first.setdefault(r["ticket"], r["ok"])
+    stumbled, begun = set(), set()        # 第一次交活之前，自测就没过的
+    for r in all_rows:
+        if r.get("ticket") and r["ticket"] not in begun:
+            if r["step"] == "ticket":
+                begun.add(r["ticket"])
+            elif r["step"] in (*BUILDS, "rules") and not r.get("ok") and not r.get("timed_out"):
+                stumbled.add(r["ticket"])
     # 架构接手做成的也是做成了；接手花的也算在这张工单上
     done = {r["ticket"] for r in tried if r["ok"]} | {t["id"] for b in batches for t in b["tickets"] if t["status"] == "done" and t["id"] in first}
     worked = [r for r in all_rows if r.get("ticket") and r.get("step") in ("ticket", "rescue")]
@@ -269,15 +277,17 @@ def efficiency(project: Path, after: str = "", until: str = "9") -> dict[str, fl
     spent = Counter()
     for r in all_rows:
         spent[r.get("batch") or r.get("target") or ""] += r.get("cost", 0)
-    return {"每个需求花费": share(sum(v["cost"] for v in reqs), len(reqs)),
+    return {"交付了几批（样本）": float(len(delivered)),
+            "每个需求花费": share(sum(v["cost"] for v in reqs), len(reqs)),
             "每个需求确认到交付（小时）": share(sum(v["lead"] for v in reqs) / 3600, len(reqs)),
             "返工占花费": share(redone, total),
             "需求和设计占花费": share(sum(planning), total),
             "工单一次通过": share(sum(first.values()), len(first)),
+            "写完第一次自测就过": share(sum(ok and t not in stumbled for t, ok in first.items()), len(first)),
             "每张工单几轮对话": share(sum(r.get("turns", 0) for r in worked), len(done)),
             "每张工单花费": share(sum(r.get("cost", 0) for r in worked), len(done)),
             "每改一个文件花费": share(sum(r.get("cost", 0) for r in worked if r["ticket"] in files), sum(files.values())),
-            "交给架构接手的工单": share(len({t["id"] for b in batches for t in b["tickets"] if t.get("rescued")}), len(done)),
+            "交给架构接手的工单": share(len({r.get("ticket") or r.get("batch") for r in all_rows if r.get("step") == "rescue"}), len(done)),        # 整批的接手算一张
             "没过的检查占检查用时": share(sum(r["seconds"] for r in checks if not r["ok"]), ran),
             "排队占检查用时": share(waited, ran + waited),
             "评审一轮就过": share(sum(once), len(once)),
@@ -286,7 +296,7 @@ def efficiency(project: Path, after: str = "", until: str = "9") -> dict[str, fl
 
 
 GOALS = {"每个需求花费": "比起点低", "每个需求确认到交付（小时）": "比起点低", "每改一个文件花费": "比起点低", "需求和设计占花费": "≤0.2", "返工占花费": "≤0.1",
-         "工单一次通过": "≥0.8", "交给架构接手的工单": "≤0.05", "评审一轮就过": "≥0.6", "没过的检查占检查用时": "≤0.2", "排队占检查用时": "≤0.15"}
+         "工单一次通过": "≥0.8", "写完第一次自测就过": "≥0.6", "交给架构接手的工单": "≤0.05", "评审一轮就过": "≥0.6", "没过的检查占检查用时": "≤0.2", "排队占检查用时": "≤0.15"}
 
 
 def _sized(records: list[dict]) -> dict[str, tuple[int, bool]]:

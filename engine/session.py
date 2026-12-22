@@ -27,6 +27,7 @@ STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", 
 EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责：只能通过工厂的入口跑测试
 READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)",
              f"Bash(python3 {GATE} lookup:*)"]
+PATIENCE = "调用时把 Bash 的超时设成 600000 毫秒"       # 默认 2 分钟，构建和测试常不够
 BEAT_SECONDS = 30       # 在做的事没变时，隔多久报一次还活着
 GUARDED = ("Bash", "Read", "Grep", "Glob", "Edit", "MultiEdit", "Write", "NotebookEdit")    # 过护栏的工具：读的查路径，写的只许写自己的工作间
 RETRY_SECONDS = int(os.environ.get("FACTORY_RETRY_SECONDS") or 60)
