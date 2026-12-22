@@ -93,6 +93,8 @@ def _groups(files, cfg: dict) -> tuple[dict[str, list[str]], set[str]]:
     for f in files:
         n = config.owner(cfg, f)
         if n is None:
+            for m in config.users(cfg, f):
+                mine[m].append(f)
             if config.shared(cfg, f, owned=False):
                 shared.add(f)
         elif not f.startswith("factory/") and (cfg["modules"][n]["path"] or "/" in f
@@ -232,23 +234,32 @@ def _missing(command: str, cwd: Path, env: dict) -> bool:
 BUILTINS = {"cd", "exec", "eval", "source", ".", "test", "[", "true", "false", "exit", "export", "set", "command"}
 
 
-def runtime(cfg: dict) -> str:
-    """项目配的运行环境命令（runtime，比如 java -version; node -v）的输出。换了 JDK、Node 的，以前的通过记录不能再沿用。"""
+def runtime(cfg: dict, wt: Path) -> str:
+    """项目配的运行环境命令（runtime，比如 java -version; node -v）的输出。换了 JDK、Node 的，以前的通过记录不能再沿用。
+    在工作间里跑：mise、asdf、.nvmrc、rust-toolchain.toml 这类按目录选版本的，读的是工作间里的配置。
+    那些配置开发改得到（有的能带钩子执行命令），所以一样套沙箱。同一个工作间、同一个提交只问一次。"""
     command = cfg.get("runtime") or ""
-    if command and command not in _RUNTIMES:
+    if not command:
+        return ""
+    head = subprocess.run(["git", "-C", str(wt), "rev-parse", "-q", "--verify", "HEAD"], stdout=subprocess.PIPE, text=True).stdout.strip()
+    key = f"{command}\0{wt}\0{head}"
+    if key not in _RUNTIMES:
+        common = subprocess.run(["git", "-C", str(wt), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                stdout=subprocess.PIPE, text=True).stdout.strip()
+        project = Path(common).parent if common else wt
         try:
-            done = subprocess.run(["bash", "-c", command], cwd=FACTORY, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  timeout=RUNTIME_SECONDS, errors="replace")
-            _RUNTIMES[command] = f"{done.returncode}\n{done.stdout}"
+            done = subprocess.run([*jail(project, wt), "bash", "-c", command], cwd=wt, text=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, timeout=RUNTIME_SECONDS, errors="replace")
+            _RUNTIMES[key] = f"{done.returncode}\n{done.stdout}"
         except subprocess.TimeoutExpired:
-            _RUNTIMES[command] = "超时"
-    return _RUNTIMES.get(command, "")
+            _RUNTIMES[key] = "超时"
+    return _RUNTIMES[key]
 
 
 def fingerprint(wt: Path, cfg: dict, name: str, kind: str, changed=()) -> str:
     """模块内容、这条命令和运行环境；快测按改动挑着跑，要验的改动也算进去：同样的内容换了一批改动要验，不能拿上一批的结果跳过。"""
     picked = "".join(f"{f}\n" for f in sorted(changed)) if kind == "quick" else ""
-    return hashlib.sha256(f"{content(wt, cfg, name)}\n{cfg['modules'][name][kind]}\n{picked}\n{runtime(cfg)}".encode()).hexdigest()[:32]
+    return hashlib.sha256(f"{content(wt, cfg, name)}\n{cfg['modules'][name][kind]}\n{picked}\n{runtime(cfg, wt)}".encode()).hexdigest()[:32]
 
 
 def _products(wt: Path) -> Path:
@@ -309,7 +320,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     baseline 是每日检查在主分支上跑的，整套测试的用例记成以后比的依据。"""
     if kind == "quick":     # 只留这个模块看得到的改动（它自己的、上游的、不属于模块的）：别的模块的改动不该让它重跑
         seen = {name} | config.upstream(cfg, {name})
-        changed = {f for f in changed if config.owner(cfg, f) in seen or config.shared(cfg, f)}
+        changed = {f for f in changed if config.users(cfg, f) & seen or config.shared(cfg, f)}
     fp = fingerprint(wt, cfg, name, kind, changed)
     if _passed(project, wt, cfg, name, kind, changed):
         stored = (store.read_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json") or {}).get("cases") or {}
@@ -323,7 +334,8 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     listing, failed = log.with_suffix(".changed"), log.with_suffix(".failed")
     store.write_text(listing, "".join(f"{f}\n" for f in sorted(changed)))
     # 只有快测拿改动清单：整套测试（test）要跑全，它的通过记录是每日兜底跳过的依据，按改动挑着跑的话兜底就失效了
-    env = {**os.environ, "FACTORY_FINGERPRINT": fp, "FACTORY_WORKTREE": wt.name,
+    env = {**os.environ, "FACTORY_FINGERPRINT": fp, "FACTORY_WORKTREE": wt.name, "FACTORY_MODULE": name, "FACTORY_ROOT": str(wt),
+           "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES)),
            **({"FACTORY_CHANGED": str(listing)} if kind == "quick" else {}),
            **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
     if kind == "build":     # 构建到一半没过，产物可能半新半旧：先作废记录，成功了再记

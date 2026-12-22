@@ -1,4 +1,5 @@
 """读项目的 factory.toml：有哪些模块、模块间的依赖、各自的命令（规格 5.3）。"""
+import fnmatch
 import subprocess
 import tomllib
 from pathlib import Path
@@ -7,8 +8,9 @@ from pathlib import Path
 MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构、评审、挑漏用强的，开发用省的（规格第 3 节）
 
 
-TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index"}
-MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc"}
+TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
+       "ignore", "affected", "common_names"}
+MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs"}
 
 
 def committed(project: Path) -> dict:
@@ -43,7 +45,8 @@ def parse(text: str) -> dict:
     modules = {name: {"path": whole(m["path"]), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
                       "test": m.get("test", ""), "quick": m.get("quick", ""), "lint": m.get("lint", ""),
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
-                      "reports": str(m.get("reports", "")), "desc": str(m.get("desc", ""))}
+                      "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
+                      "inputs": [str(p) for p in m.get("inputs", [])]}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]
@@ -55,6 +58,8 @@ def parse(text: str) -> dict:
     return {"main": raw.get("main", "main"), "modules": modules, "models": {**MODELS, **raw.get("models", {})},
             "run": raw.get("run", ""), "push": bool(raw.get("push", False)), "after_merge": raw.get("after_merge", ""),
             "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", ""), "runtime": raw.get("runtime", ""), "docs_index": str(raw.get("docs_index", "")),
+            "ignore": [str(p) for p in raw.get("ignore", [])], "affected": str(raw.get("affected", "")),
+            "common_names": [str(w) for w in raw.get("common_names", [])],
             "not_secret": [str(p) for p in raw.get("not_secret", [])]}
 
 
@@ -86,12 +91,33 @@ DOCS = (".md", ".txt", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg")
 OWN = ("factory.toml", ".gitignore")       # 工厂自己的配置（命令变了指纹本来就变）、忽略规则（只影响哪些文件算进来）
 
 
+def matches(path: str, patterns) -> bool:
+    """路径落在这些目录里，或合这些通配符（* 不跨目录，** 跨任意层）。"""
+    return any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") or _glob(path.split("/"), p.split("/")) for p in patterns)
+
+
+def _glob(parts: list[str], pattern: list[str]) -> bool:
+    if not pattern:
+        return not parts
+    if pattern[0] == "**":
+        return any(_glob(parts[i:], pattern[1:]) for i in range(len(parts) + 1))
+    return bool(parts) and fnmatch.fnmatchcase(parts[0], pattern[0]) and _glob(parts[1:], pattern[1:])
+
+
+def users(cfg: dict, path: str) -> set[str]:
+    """改了这个文件要验的模块：它所在的模块；不在模块里的，声明了把它当输入（inputs）的模块。"""
+    n = owner(cfg, path)
+    return {n} if n else {m for m, v in cfg["modules"].items() if v["inputs"] and matches(path, v["inputs"])}
+
+
 def shared(cfg: dict, path: str, owned: bool = True) -> bool:
     """不属于任何模块、又不是文档的文件（根构建配置、共用的质量规则这类）：可能影响全部模块，影响到哪些程序判断不了。
-    默认从严：没声明成模块的都算，免得改坏了没人验。工厂写的需求和设计文档（factory/）不算。"""
+    默认从严：没声明成模块的都算，免得改坏了没人验。工厂写的需求和设计文档（factory/）不算；
+    项目声明了不影响任何模块的（ignore，比如 .github/、只给人用的脚本）、只影响某几个模块的（模块的 inputs）不算。"""
     name = path.rsplit("/", 1)[-1]
     return ((not owned or owner(cfg, path) is None) and not path.lower().endswith(DOCS) and not path.startswith("factory/")
-            and path not in OWN and not name.upper().startswith("LICENSE"))
+            and path not in OWN and not name.upper().startswith("LICENSE") and not matches(path, cfg.get("ignore", []))
+            and not any(m["inputs"] and matches(path, m["inputs"]) for m in cfg["modules"].values()))
 
 
 def _index(cfg: dict) -> dict[str, str]:

@@ -674,6 +674,25 @@ class FactoryTest(unittest.TestCase):
         (store.state(self.repo) / "jobs" / ".next-J").unlink()
         self.assertEqual(job.new(self.repo, "batch", "B3"), "J-003")
 
+    def test_declared_inputs(self):
+        """不属于模块的文件：声明了 ignore 的不影响任何模块，声明成某模块 inputs 的只影响它（进它的指纹、改了验它），都不算影响全部。"""
+        cfg = config.parse('main = "main"\nignore = [".github/", "scripts/*.sh"]\n[modules.app]\npath = "app"\ntest = "x"\ninputs = ["tools/gen/**/*.py"]\n'
+                           '[modules.web]\npath = "web"\ntest = "x"\n')
+        self.assertEqual([(config.users(cfg, f), config.shared(cfg, f)) for f in
+                          (".github/ci.yml", "scripts/a.sh", "scripts/x/a.sh", "tools/gen/a/b.py", "pom.xml")],
+                         [(set(), False), (set(), False), (set(), True), ({"app"}, False), (set(), True)])
+        self.assertEqual(build._groups({"tools/gen/a/b.py": 1, "pom.xml": 1, ".github/ci.yml": 1}, cfg), ({"app": ["tools/gen/a/b.py"], "web": []}, {"pom.xml"}))
+
+    def test_affected_command(self):
+        """配了下游命令（affected）的，整批门禁照它说的测下游，不按文件名搜；它说 all 或没跑成，下游全测。"""
+        for name in ("web", "mail"):
+            (self.repo / name).mkdir()
+            (self.repo / name / "a.txt").write_text("和它没关系\n")
+        module = lambda n: f'\n[modules.{n}]\npath = "{n}"\ndeps = ["app"]\nbuild = "true"\ntest = \'echo {n} >> "$BOX/runs"\'\n'
+        self.configure(TOML.replace('push = true', 'push = true\naffected = \'grep -q app/ "$FACTORY_CHANGED" && echo mail\'') + module("web") + module("mail"))
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
+        self.assertEqual((b["state"], self.lines("runs")), ("delivered", ["run", "mail"]))
+
     def test_module_files(self):
         """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""
         cfg = config.parse('main = "main"\n[modules.p]\npath = "p"\ntest = "x"\n[modules.c]\npath = "p/c"\ntest = "x"\n')
@@ -720,9 +739,9 @@ class FactoryTest(unittest.TestCase):
 
     def test_after_merge(self):
         """合入后命令在主目录里跑，拿得到批次号；没成只告诉用户，不撤回合入。"""
-        self.configure(TOML.replace("main = \"main\"\n", 'main = "main"\nafter_merge = \'git log -1 --format=%s >> "$BOX/merged"; echo "$FACTORY_BATCH" >> "$BOX/merged"\'\n'))
+        self.configure(TOML.replace("main = \"main\"\n", 'main = "main"\nafter_merge = \'git log -1 --format=%s >> "$BOX/merged"; echo "$FACTORY_BATCH $FACTORY_MODULES" >> "$BOX/merged"; cat "$FACTORY_CHANGED" >> "$BOX/merged"\'\n'))
         b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
-        self.assertEqual((b["state"], b["note"], self.lines("merged")), ("delivered", "", ["T1: 工单 T1", "B1"]))
+        self.assertEqual((b["state"], b["note"], self.lines("merged")), ("delivered", "", ["T1: 工单 T1", "B1 app", "app/src/a.txt"]))
         self.configure(TOML.replace("main = \"main\"\n", 'main = "main"\nafter_merge = "echo 装不上; exit 1"\n'))
         b = self.run_job(self.batch(ticket("T2", ["put app/src/b.txt 好", "selftest"])))
         self.assertEqual(b["state"], "delivered")

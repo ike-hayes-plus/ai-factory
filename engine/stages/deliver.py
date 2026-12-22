@@ -4,6 +4,7 @@ import threading
 
 import build
 import channels
+import config
 import gate
 import git
 import questions
@@ -126,10 +127,18 @@ def _after_merge(job) -> str:
         return ""
     log = store.state(job.project) / "logs" / f"after_merge-{job.id}.log"
     wt = git.pinned(job.project, "after_merge", job.cfg["main"])      # 刚合入的内容，不是主目录里用户正在改的
+    # 这批改了哪些文件、哪些模块：命令可以只装改到的构件，不用每批全量装一遍。
+    # 记账前断过、不知道改了什么的（旧作业没记下），两个变量都不给，命令照全量处理
+    files = (store.load(job.project, "jobs", job.id) or {}).get("merged_files")
+    env = {**os.environ, "FACTORY_BATCH": job.target}
+    if files is not None:
+        listing = log.with_suffix(".changed")
+        store.write_text(listing, "".join(f"{f}\n" for f in files))
+        cfg = config.load(wt)
+        env |= {"FACTORY_CHANGED": str(listing), "FACTORY_MODULES": " ".join(config.ordered(cfg, {n for f in files for n in config.users(cfg, f)}))}
     with channels.exclusive(job.project, job.id, lambda: job.beat("合入后命令等在跑的构建结束")):
         job.beat("合入后命令")
-        code, seconds, timed_out = build.execute(job.project, job.id, command, wt, {**os.environ, "FACTORY_BATCH": job.target},
-                                                 AFTER_MERGE_SECONDS, log, own=wt)
+        code, seconds, timed_out = build.execute(job.project, job.id, command, wt, env, AFTER_MERGE_SECONDS, log, own=wt)
     ok, out = code == 0, log.read_text(encoding="utf-8", errors="replace")
     records.add(job.project, step="after_merge", batch=job.target, ok=ok, seconds=seconds, timed_out=timed_out)
     return "" if ok else f"合入后命令没成：{str(out)[-1000:]}"
@@ -175,6 +184,7 @@ def land(job, verified=lambda base: True) -> tuple[bool, str, str]:
             if git.sh(job.project, "rev-parse", main)[1] != onto:       # 再验的这几分钟里主分支动过：推上去本地会合不进来，重来
                 problem = f"再验期间 {main} 一直有新提交"
                 continue
+            store.change(job.project, "jobs", job.id, {"merged_files": sorted(mine)})       # 合入后命令要知道改了什么
             job.beat("推送")
             state, out = git.push(job.project, main, branch)
             if state == "rejected":

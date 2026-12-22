@@ -83,8 +83,9 @@ COMMON = {"package", "index", "pom", "build", "settings", "application", "main",
 
 
 def _mentioned(wt: Path, cfg: dict, name: str, words: set[str]) -> bool:
-    """模块里有没有提到这些名字（整词）。"""
-    words = {w for w in words if w.lower() not in COMMON}
+    """模块里有没有提到这些名字（整词）。项目可以在 common_names 里补自己的常见名。"""
+    common = COMMON | {w.lower() for w in cfg.get("common_names", [])}
+    words = {w for w in words if w.lower() not in common}
     return bool(words) and git.sh(wt, "grep", "-q", "-w", "-F", *(x for w in sorted(words) for x in ("-e", w)), "--", cfg["modules"][name]["path"])[0] == 0
 
 
@@ -171,7 +172,7 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     bad = violations(wt, files, allowed, cfg["main"], assertions) if allowed is not None else []
     if bad:
         return False, "改动不合规：\n" + "\n".join(f"- {b}" for b in bad)
-    names = {n for n in (config.owner(cfg, f) for f in files) if n}
+    names = {n for f in files for n in config.users(cfg, f)}
     common = sorted(f for f in files if config.shared(cfg, f))
     if whole and common:
         names |= _scope(project, wt, cfg, common, wide, job)
@@ -180,9 +181,13 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     # 只构建、不跑测试的下游。工单门禁编译直接依赖改动模块的：接口、签名改坏了当场拦住，不等整批
     compiled = {n for n, m in cfg["modules"].items() if set(m["deps"]) & names} - names
     if whole:
-        old = {Path(f).stem for f in git.sh(wt, "diff", "--name-only", "--no-renames", "--diff-filter=MD", f"{cfg['main']}...HEAD")[1].splitlines()}
         below = config.downstream(cfg, names) - names
-        tested = {n for n in below if _mentioned(wt, cfg, n, old)}
+        if cfg["affected"]:         # 项目自己说哪些下游要测（按包、按模块路径引用的语言，搜文件名会漏）
+            said = _ask(project, wt, cfg, cfg["affected"], sorted(files), job, "affected")
+            tested = below if said is None else said & below
+        else:
+            old = {Path(f).stem for f in git.sh(wt, "diff", "--name-only", "--no-renames", "--diff-filter=MD", f"{cfg['main']}...HEAD")[1].splitlines()}
+            tested = {n for n in below if _mentioned(wt, cfg, n, old)}
         names |= tested
         compiled = below - names
     # 静态检查不用构建、不排队，几分钟就能报出格式和规范问题：先把要验的模块都查完、一次报全，没过就不进构建排队
@@ -195,22 +200,30 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     return _verify(project, wt, cfg, plan, job, whole, files, allow=assertions)[:2]
 
 
-SCOPE_SECONDS = 300     # 范围命令最长跑多久
+SCOPE_SECONDS = 300     # 范围命令、下游命令最长跑多久
+
+
+def _ask(project: Path, wt: Path, cfg: dict, command: str, files: list[str], job: str, kind: str) -> set[str] | None:
+    """问项目的命令（范围命令 scope、下游命令 affected）这些改动影响到哪些模块。它从 FACTORY_CHANGED 读改动，输出模块名，
+    说不清就输出 all。没跑成、超时、输出 all 的返回 None。"""
+    log = store.state(project) / "logs" / f"{kind}-{job or wt.name}.log"
+    listing = log.with_suffix(".changed")
+    store.write_text(listing, "".join(f"{f}\n" for f in files))
+    with channels.reading(project, job):
+        code, _, timed_out = build.execute(project, job, command, wt, {**os.environ, "FACTORY_CHANGED": str(listing)}, SCOPE_SECONDS, log, own=wt)
+    said = set(log.read_text(encoding="utf-8", errors="replace").split()) if code == 0 and not timed_out else {"all"}
+    if "all" in said:
+        return None
+    if unknown := said - set(cfg["modules"]):
+        raise questions.Stuck(f"{'范围' if kind == 'scope' else '下游'}命令说的模块 {sorted(unknown)} 在 factory.toml 里没有声明：先修好这条命令", scope="global")
+    return said
 
 
 def _scope(project: Path, wt: Path, cfg: dict, common: list[str], wide: bool | None, job: str = "", daily: bool = False) -> set[str]:
     """改到的非模块文件影响到哪些模块。真正的全量要用户同意（规格 1.3 第 3 条），所以说不清时不自己铺开。"""
     if cfg["scope"]:
-        log = store.state(project) / "logs" / f"scope-{job or wt.name}.log"
-        listing = log.with_suffix(".changed")
-        store.write_text(listing, "".join(f"{f}\n" for f in common))
-        with channels.reading(project, job):
-            code, _, timed_out = build.execute(project, job, cfg["scope"], wt, {**os.environ, "FACTORY_CHANGED": str(listing)}, SCOPE_SECONDS, log, own=wt)
-        said = set(log.read_text(encoding="utf-8", errors="replace").split()) if code == 0 and not timed_out else {"all"}
-        if "all" not in said:
-            unknown = said - set(cfg["modules"])
-            if unknown:
-                raise questions.Stuck(f"范围命令说的模块 {sorted(unknown)} 在 factory.toml 里没有声明：先修好范围命令", scope="global")
+        said = _ask(project, wt, cfg, cfg["scope"], common, job, "scope")
+        if said is not None:
             return said
     if wide is None:
         n = len(cfg["modules"])
