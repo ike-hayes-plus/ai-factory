@@ -794,9 +794,9 @@ class FactoryTest(unittest.TestCase):
     def test_module_files(self):
         """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""
         cfg = config.parse('main = "main"\n[modules.p]\npath = "p"\ntest = "x"\n[modules.c]\npath = "p/c"\ntest = "x"\n')
-        self.assertEqual(build._own({"p/a.java": 1, "p/c/b.java": 1, "factory/d.md": 1}, cfg, "p"), ["p/a.java"])
+        self.assertEqual(build._groups({"p/a.java": 1, "p/c/b.java": 1, "factory/d.md": 1}, cfg)[0]["p"], ["p/a.java"])
         cfg = config.parse('main = "main"\n[modules.all]\npath = "."\ntest = "x"\n')
-        self.assertEqual(build._own({"README.md": 1, "LICENSE": 1, "src/a.py": 1, "src/data.txt": 1, "factory/d.md": 1}, cfg, "all"),
+        self.assertEqual(build._groups({"README.md": 1, "LICENSE": 1, "src/a.py": 1, "src/data.txt": 1, "factory/d.md": 1}, cfg)[0]["all"],
                          ["src/a.py", "src/data.txt"])
 
     def test_missing_command_vs_code(self):

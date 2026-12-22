@@ -103,9 +103,6 @@ def _groups(files, cfg: dict) -> tuple[dict[str, list[str]], set[str]]:
     return mine, shared
 
 
-def _own(files, cfg: dict, name: str) -> list[str]:
-    return _groups(files, cfg)[0][name]
-
 
 def content(wt: Path, cfg: dict, name: str) -> str:
     """模块内容的指纹：git 管理的文件和没提交的改动，加上不属于任何模块的非文档文件（config.shared）和它依赖的模块。
