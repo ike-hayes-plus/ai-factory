@@ -1007,6 +1007,57 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual([x["module"] for x in records.rows(self.repo) if x["step"] == "backstop_miss"], ["app"])
         self.assertEqual((store.read_json(daily)["ok"], self.lines("runs"), git(self.repo, "status", "--porcelain")), (False, ["run", "run"], ""))     # 没过的原样重跑一次（不稳定的过得去）
 
+    def test_uses_other_project(self):
+        """用别的项目装出的构件（[[uses]]）：那边合入后命令装出新构件，这边以前的通过作废、补一次每日检查，只验用它的模块；
+        这边的需求可以依赖那边的需求，那边交付了才设计。"""
+        producer = self.box / "producer"
+        (producer / ".factory").mkdir(parents=True)
+        (self.repo / "web").mkdir()
+        (self.repo / "web/a.txt").write_text("页\n")
+        self.configure(TOML.replace('push = true', 'push = true\n[[uses]]\nproject = "../producer"\nmodules = ["app"]')
+                       + '\n[modules.web]\npath = "web"\ntest = \'echo web >> "$BOX/runs"\'\n')
+        cfg = config.load(self.repo)
+        before = build.fingerprint(self.repo, cfg, "app", "test"), build.fingerprint(self.repo, cfg, "web", "test")
+        self.assertEqual(scheduler.tick(self.repo, 0), [])          # 头一回只记下
+        daily = self.repo / ".factory/daily.json"
+        store.write_json(daily, {**store.read_json(daily), "date": "2000-01-01"})
+        self.assertEqual(scheduler.tick(self.repo, 0), [])          # 两边都没变：不验
+        (producer / ".factory/published").write_text("B-001 装出\n")
+        self.assertEqual((build.fingerprint(self.repo, cfg, "app", "test") != before[0], build.fingerprint(self.repo, cfg, "web", "test")),
+                         (True, before[1]))
+        store.write_json(daily, {**store.read_json(daily), "date": "2000-01-01"})
+        key, = scheduler.tick(self.repo, 0)
+        self.drive(lambda: self.state("jobs", key) == "done", "每日检查做完")
+        self.assertEqual((store.read_json(daily)["ok"], self.lines("runs")), (True, ["run"]))
+        store.write_json(producer / ".factory/requirements/R-001.json", {"id": "R-001", "state": "running"})
+        self.assertFalse(scheduler._elsewhere(self.repo, "producer:R-001"))
+        store.write_json(producer / ".factory/requirements/R-001.json", {"id": "R-001", "state": "delivered"})
+        self.assertTrue(scheduler._elsewhere(self.repo, "producer:R-001"))
+
+    def test_artifact_locks_per_producer(self):
+        """换构件的独占锁按产出项目分开：别的项目在换构件，不用它的项目照常构建；用它的（自己、[[uses]] 写了它的）要等。"""
+        other = self.box / "other-project"
+        other.mkdir()
+        lock, gate = channels._artifacts(other)
+        held = channels._grab(lock)
+        for f in channels._share(self.repo):
+            f.close()
+        self.configure(TOML.replace('push = true', 'push = true\n[[uses]]\nproject = "../other-project"'))
+        self.assertIsNone(channels._share(self.repo))
+        held.close()
+        with channels.number() as a, channels.number() as b:
+            self.assertEqual((a, b), (channels.BUILD_LANES + 1, channels.BUILD_LANES + 2))
+
+    def test_daily_yields_in_queue(self):
+        """排构建通道时，交付路径上的排在每日检查前面：每日检查先来的，后来的工单也不用等它。"""
+        queue = store.HOME / "channels" / "queue" / "test"
+        queue.mkdir(parents=True, exist_ok=True)
+        now, pid = time.time(), os.getpid()
+        daily, ticket = queue / f"2{now:017.6f}-{pid}.json", queue / f"1{now + 5:017.6f}-{pid}.json"
+        store.write_json(daily, ["build-0.lock"])
+        store.write_json(ticket, ["build-1.lock"])
+        self.assertEqual((channels._ahead(queue, ticket), channels._ahead(queue, daily)), (set(), {"build-1.lock"}))
+
     def test_daily_check_scope(self):
         """每日检查只验上次通过以后改到的模块和它的下游，不把没改过的也跑一遍；改到根文件又说不清范围的，停下问，答了按答案验。"""
         (self.repo / "lib").mkdir()

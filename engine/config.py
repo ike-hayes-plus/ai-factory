@@ -9,7 +9,9 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
-       "ignore", "affected", "common_names", "together", "prebuild"}
+       "ignore", "affected", "common_names", "together", "prebuild", "uses", "limits"}
+USES = {"project", "version", "modules"}
+LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
 MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files"}
 
 
@@ -39,6 +41,16 @@ def parse(text: str) -> dict:
     for name, m in raw.get("modules", {}).items():
         problems += [f"模块 {name} 不认识的配置项 {k}" for k in sorted(set(m) - MODULE)]
         problems += [f"模块 {name} 没写 path"] if not m.get("path") else []
+    for u in raw.get("uses", []):
+        if not isinstance(u, dict) or not u.get("project"):
+            problems.append("[[uses]] 每项要写 project（用的那个项目的目录）")
+        elif extra := set(u) - USES:
+            problems.append(f"[[uses]] 不认识的项：{'、'.join(sorted(extra))}")
+    for u in raw.get("uses", []):
+        if isinstance(u, dict) and (bad := set(u.get("modules", [])) - set(raw.get("modules", {}))):
+            problems.append(f"[[uses]] 的 modules 里有没声明的模块：{'、'.join(sorted(bad))}")
+    if extra := set(raw.get("limits", {})) - LIMITS:
+        problems.append(f"[limits] 不认识的项：{'、'.join(sorted(extra))}，能写的：{'、'.join(sorted(LIMITS))}")
     if problems:
         raise ValueError("factory.toml：" + "；".join(problems))
     whole = lambda path: "" if path.strip("/") in ("", ".") else path.strip("/")       # "." 是整个仓库
@@ -63,6 +75,9 @@ def parse(text: str) -> dict:
             "common_names": [str(w) for w in raw.get("common_names", [])],
             "together": {k: str(v) for k, v in raw.get("together", {}).items() if k in ("build", "quick", "test") and v},
             "prebuild": bool(raw.get("prebuild", True)),
+            "uses": [{"project": str(u["project"]), "version": str(u.get("version", "")), "modules": [str(m) for m in u.get("modules", [])]}
+                     for u in raw.get("uses", []) if isinstance(u, dict) and u.get("project")],
+            "limits": {k: int(v) for k, v in raw.get("limits", {}).items()},
             "not_secret": [str(p) for p in raw.get("not_secret", [])]}
 
 
@@ -134,6 +149,28 @@ def _index(cfg: dict) -> dict[str, str]:
     if cached is None or len(cached) != len(cfg["modules"]):
         cached = cfg["_paths"] = {m["path"]: n for n, m in cfg["modules"].items()}
     return cached
+
+
+def producers(project: Path, cfg: dict | None = None) -> list[Path]:
+    """这个项目读得到谁装进本机仓库的构件：它自己，加 [[uses]] 里的项目（相对本项目目录写的按本项目目录算）。"""
+    try:
+        cfg = cfg or load(project)
+    except (OSError, ValueError):
+        cfg = {"uses": []}
+    return [Path(project).resolve()] + [(Path(project) / u["project"]).resolve() for u in cfg["uses"]]
+
+
+def used(project: Path, cfg: dict) -> list[dict]:
+    """[[uses]] 的每一项，加上那个项目的目录、名字（目录名）和它上次装出构件的记号（合入后命令成功时写的）。"""
+    out = []
+    for u in cfg["uses"]:
+        where = (Path(project) / u["project"]).resolve()
+        try:
+            stamp = (where / ".factory" / "published").read_text().strip()
+        except OSError:
+            stamp = ""
+        out.append({**u, "path": where, "name": where.name, "stamp": stamp, "modules": u["modules"] or list(cfg["modules"])})
+    return out
 
 
 def overview(cfg: dict, roles: bool = False) -> str:

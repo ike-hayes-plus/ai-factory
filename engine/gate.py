@@ -154,7 +154,7 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
     return False, "\n".join(lines) + "".join(f"\n\n[{n} {build.LABEL[k]}]\n{out[-share:]}" for n, k, out in failures), failures[0][0]
 
 
-def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str = "") -> tuple[bool, str, str]:
+def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str = "", used=frozenset()) -> tuple[bool, str, str]:
     """每日检查（全局兜底）：上次通过以后（since）主分支改到的模块和依赖它们的全部模块，静态检查、构建并跑整套测试，
     内容没变、上次通过的跳过。改到不属于模块的文件的，和整批门禁一样按范围命令或用户的决定（wide）定范围，说不清就停下问：
     兜底也不自己跑全量。返回 (通过, 说明, 没过的模块)。"""
@@ -165,6 +165,7 @@ def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str 
         out = "\n".join(f for f in git.sh(wt, "ls-files")[1].splitlines() if config.shared(cfg, f)) or "factory.toml"
     files = set(out.splitlines())
     names = {n for f in files for n in config.users(cfg, f)}
+    names |= {m for u in config.used(project, cfg) if u["name"] in used for m in u["modules"]}       # 用的别的项目装出了新构件
     common = sorted(f for f in files if config.shared(cfg, f) or code != 0)
     if common:
         names |= _scope(project, wt, cfg, common, wide, job, daily=True)
@@ -242,7 +243,7 @@ def sync(project: Path, wt: Path, files: set[str], job: str = "") -> tuple[bool,
         store.write_text(listing, "".join(f"{f}\n" for f in sorted(files)))
         with channels.reading(project, job):
             code, _, timed_out = build.execute(project, job, m["sync"], wt / m["path"], {**os.environ, "FACTORY_CHANGED": str(listing),
-                                               "FACTORY_MODULE": name, "FACTORY_ROOT": str(wt)}, SCOPE_SECONDS, log, own=wt)
+                                               "FACTORY_MODULE": name, "FACTORY_ROOT": str(wt)}, cfg["limits"].get("scope", SCOPE_SECONDS), log, own=wt)
         build.forget(wt)
         if code != 0 or timed_out:
             return False, files, [], f"[{name} 整理]没过：\n{log.read_text(encoding='utf-8', errors='replace')[-3000:]}"
@@ -259,7 +260,8 @@ def _ask(project: Path, wt: Path, cfg: dict, command: str, files: list[str], job
     listing = log.with_suffix(".changed")
     store.write_text(listing, "".join(f"{f}\n" for f in files))
     with channels.reading(project, job):
-        code, _, timed_out = build.execute(project, job, command, wt, {**os.environ, "FACTORY_CHANGED": str(listing)}, SCOPE_SECONDS, log, own=wt)
+        code, _, timed_out = build.execute(project, job, command, wt, {**os.environ, "FACTORY_CHANGED": str(listing)},
+                                           cfg["limits"].get("scope", SCOPE_SECONDS), log, own=wt)
     said = set(log.read_text(encoding="utf-8", errors="replace").split()) if code == 0 and not timed_out else {"all"}
     if "all" in said:
         return None
@@ -306,8 +308,10 @@ def main() -> int:
     wt, job, broken = Path.cwd(), os.environ.get("FACTORY_JOB", ""), ""
     if sys.argv[1:] == ["run"]:
         log = store.state(Path(project)) / "logs" / f"run-{job or batch}.log"
-        with channels.reading(Path(project), job):
-            code = build.execute(Path(project), job, config.load(wt)["run"], wt, {**os.environ}, RUN_SECONDS, log, own=wt)[0]
+        cfg = config.load(wt)
+        with channels.reading(Path(project), job), channels.number() as lane:
+            code = build.execute(Path(project), job, cfg["run"], wt, {**os.environ, "FACTORY_LANE": str(lane)},
+                                 min(cfg["limits"].get("run", RUN_SECONDS), RUN_SECONDS), log, own=wt)[0]
         print(log.read_text(encoding="utf-8", errors="replace")[-6000:])
         return code
     b = store.load(Path(project), "batches", batch)

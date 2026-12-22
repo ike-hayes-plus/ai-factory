@@ -35,6 +35,9 @@ def run(job) -> None:
     """分析一个需求，放进待确认池。"""
     r, modules = store.load(job.project, "requirements", job.target), job.cfg["modules"]
     earlier = {x["id"] for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"])}
+    # 用的别的项目（[[uses]]）还没交付的需求：这边要用它将来装出的构件的，写成“项目名:R-001”，那边交付了才设计
+    elsewhere = {f"{u['name']}:{x['id']}": x.get("title", "") for u in config.used(job.project, job.cfg)
+                 for x in store.every(u["path"], "requirements") if x["state"] not in ("delivered", "withdrawn")}
 
     def flaws(d: dict) -> list[str]:
         strings = lambda v: isinstance(v, list) and all(isinstance(s, str) and s.strip() for s in v)
@@ -46,7 +49,8 @@ def run(job) -> None:
             (not isinstance(d.get("grants"), list) or not all(isinstance(g, dict) and g.get("what") and g.get("why") and strings(g.get("paths", [])) for g in d["grants"]),
              "grants 每项要有 what 和 why，paths 是路径的列表；没有就给空列表"),
             (not d.get("modules") or not set(d["modules"]) <= set(modules), f"modules 只能从这些里选，至少一个：{'、'.join(modules)}"),
-            (not strings(d.get("depends", [])) or not set(d.get("depends", [])) <= earlier, f"depends 只能从比它早提的需求里选：{'、'.join(sorted(earlier)) or '现在没有'}"),
+            (not strings(d.get("depends", [])) or not set(d.get("depends", [])) <= earlier | set(elsewhere),
+             f"depends 只能从比它早提的需求、用的别的项目还没交付的需求里选：{'、'.join(sorted(earlier) + sorted(elsewhere)) or '现在没有'}"),
         ) if bad]
 
     others = [f"- {x['id']} {x.get('title', '')}" for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"]) and x["state"] != "delivered"]
@@ -54,7 +58,9 @@ def run(job) -> None:
         f"用户提的需求（{r['id']}）：\n{r['text']}",
         config.overview(job.cfg),
         "受保护的路径（要改到的必须列进 grants 并写明 paths，没列的后面不许改）：" + "、".join(job.cfg["protected"]) if job.cfg["protected"] else "",
-        "比它早提、还没交付的需求：\n" + "\n".join(others) if others else "", questions.decided(r)] if p), flaws)
+        "比它早提、还没交付的需求：\n" + "\n".join(others) if others else "",
+        "用的别的项目还没交付的需求（要用它们将来装出的构件的，写进 depends）：\n" + "\n".join(f"- {k} {t}" for k, t in elsewhere.items()) if elsewhere else "",
+        questions.decided(r)] if p), flaws)
     unclear = [{**u, "by": "requirement"} for u in found["unclear"]]
     # 每个需求都挑漏，小需求也一样：验收场景是“做对”的依据，要有人查它覆盖了需求的每一条（规格 5.1）
     missed = _ask(job, "critic", "\n\n".join([

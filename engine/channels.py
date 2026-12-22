@@ -2,21 +2,35 @@
 import fcntl
 import hashlib
 import os
+import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import config
 import resources
 import store
 import watchdog
 
-BUILD_LANES = 2     # 同时能跑几个构建
+def _default_lanes() -> int:
+    """同时能跑几个构建：每 4 个核、每 8G 内存一条，至少一条。全机可在 ~/.factory/service.json 的 lanes 里改。"""
+    try:
+        memory = int(subprocess.run(["sysctl", "-n", "hw.memsize"], stdout=subprocess.PIPE, text=True, timeout=5).stdout.strip()) >> 30
+    except (OSError, ValueError, subprocess.SubprocessError):
+        memory = 8
+    return max(1, min((os.cpu_count() or 2) // 4, memory // 8))
+
+
+BUILD_LANES = int((store.read_json(store.HOME / "service.json") or {}).get("lanes") or _default_lanes())
 TIGHT = 15          # 空闲内存不到这个百分比时，一次只跑一个构建
 OVERLOADED = 200    # 处理器负载超过核数的这么多倍（百分比）时，也一次只跑一个构建
 POLL = 0.5
 STALLED = "等着"       # 排队记录里的记号：排在前面的这位占得到通道，只是在等机器腾出内存、或等换构件的命令跑完
-ARTIFACTS = store.HOME / "channels" / "artifacts.lock"       # 构建拿共享锁，换构件的命令（合入后命令）拿独占锁
-GATE = store.HOME / "channels" / "artifacts-gate.lock"       # 换构件的占着它等：新来的构建排在它后面，它不会一直等不到
+def _artifacts(producer: Path) -> tuple[Path, Path]:
+    """一个项目装进本机仓库的构件的锁：构建拿共享锁，它的合入后命令拿独占锁；闸门是合入后命令占着等的，新来的构建排在它后面。
+    按产出构件的项目分开：一个项目换构件，只挡读它构件的项目（它自己、[[uses]] 里写了它的），别的项目照跑。"""
+    key = hashlib.sha256(str(Path(producer).resolve()).encode()).hexdigest()[:12]
+    return store.HOME / "channels" / f"artifacts-{key}.lock", store.HOME / "channels" / f"artifacts-gate-{key}.lock"
 
 
 def _grab(path: Path, mode: int = fcntl.LOCK_EX):
@@ -31,13 +45,14 @@ def _grab(path: Path, mode: int = fcntl.LOCK_EX):
 
 
 def _ahead(queue: Path, me: Path) -> set[str]:
-    """排在我前面、还活着的等待者要的通道。进程没了的排队记录顺手清掉。"""
+    """排在我前面、还活着的等待者要的通道。进程没了的排队记录顺手清掉。
+    排队记录的名字是“优先级 时间-进程号”：交付路径上的（工单、整批门禁）排在兜底的（每日检查）前面，同一级先来先跑。"""
     out: set[str] = set()
     for f in sorted(queue.glob("*.json")):
         if f.name >= me.name:
             break
         # 开机以前排上的：进程号可能已经是别人的了，不能拿来判断
-        if float(f.stem.split("-", 1)[0]) < watchdog.booted() or not watchdog.alive(int(f.stem.rsplit("-", 1)[1])):
+        if float(f.stem.split("-", 1)[0][1:]) < watchdog.booted() or not watchdog.alive(int(f.stem.rsplit("-", 1)[1])):
             f.unlink(missing_ok=True)
             continue
         out |= set(store.read_json(f) or [])
@@ -50,7 +65,8 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, que
     只靠抢锁的话，工单一张接一张地来，整批的可能一直轮不上。"""
     waiting = store.HOME / "channels" / "queue" / (queue or paths[0].stem)
     waiting.mkdir(parents=True, exist_ok=True)
-    me = waiting / f"{time.time():017.6f}-{os.getpid()}.json"
+    low = bool(job) and (store.load(project, "jobs", job) or {}).get("kind") == "daily"     # 兜底给交付让路
+    me = waiting / f"{2 if low else 1}{time.time():017.6f}-{os.getpid()}.json"
     store.write_json(me, [p.name for p in paths])
     held, since = None, 0.0
     try:
@@ -100,9 +116,9 @@ def build(project: Path, job: str = "", heavy: bool = False):
     def ready() -> bool:
         if not roomy():
             return False
-        f = _share()
-        shared.extend([f] if f else [])
-        return bool(f)
+        got = _share(project)
+        shared.extend(got or [])
+        return got is not None
     try:
         with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build") as lane:
             yield lane
@@ -111,22 +127,28 @@ def build(project: Path, job: str = "", heavy: bool = False):
             f.close()
 
 
-def _share():
-    """拿构件的共享锁；有换构件的在等或在跑（占着闸门）就拿不到。"""
-    gate = _grab(GATE)
-    if not gate:
-        return None
-    try:
-        return _grab(ARTIFACTS, fcntl.LOCK_SH)
-    finally:
-        gate.close()
+def _share(project: Path) -> list | None:
+    """拿这个项目读得到的构件（它自己的、[[uses]] 里的项目的）的共享锁；有一个在换（占着闸门）就都不拿，返回 None。"""
+    held = []
+    for producer in config.producers(project):
+        lock, gate = _artifacts(producer)
+        door = _grab(gate)
+        f = _grab(lock, fcntl.LOCK_SH) if door else None
+        if door:
+            door.close()
+        if not f:
+            for h in held:
+                h.close()
+            return None
+        held.append(f)
+    return held
 
 
 @contextmanager
 def reading(project: Path, job: str = ""):
     """不排构建通道、但也要读本机仓库里构件的命令（静态检查、范围命令、评审运行项目）：等换构件的跑完再开始。"""
     told, since = 0.0, time.time()
-    while not (f := _share()):
+    while (held := _share(project)) is None:
         if job and time.time() - told > 30:       # 等的时候报动静，不被看门狗当成失联；等的时间不算进会话的时限
             store.change(project, "jobs", job, {"deadline": time.time() + 300, "waiting_since": since})
             told = time.time()
@@ -136,15 +158,17 @@ def reading(project: Path, job: str = ""):
     try:
         yield
     finally:
-        f.close()
+        for f in held:
+            f.close()
 
 
 @contextmanager
 def exclusive(project: Path, job: str, beat):
-    """换构件的命令：先占闸门（新来的构建进不去），再等在跑的构建都结束，独占着跑。"""
-    with _channel([GATE], project, job, queue="artifacts"):
+    """换构件的命令：先占这个项目的闸门（读它构件的构建进不去），再等它们在跑的都结束，独占着跑。"""
+    lock, gate = _artifacts(project)
+    with _channel([gate], project, job, queue=gate.stem):
         told = 0.0
-        while not (f := _grab(ARTIFACTS)):
+        while not (f := _grab(lock)):
             if time.time() - told > 30:
                 beat()
                 told = time.time()
@@ -153,6 +177,20 @@ def exclusive(project: Path, job: str, beat):
             yield
         finally:
             f.close()
+
+
+@contextmanager
+def number():
+    """评审把项目运行起来时用的号（FACTORY_LANE）：和构建通道的号、别的项目同时在运行的都不重，免得抢同一个端口。"""
+    for i in range(64):
+        f = _grab(store.HOME / "channels" / f"run-{i}.lock")
+        if f:
+            try:
+                yield BUILD_LANES + 1 + i
+            finally:
+                f.close()
+            return
+    raise RuntimeError("同时运行的项目超过 64 个")
 
 
 def merge(project: Path, job: str = ""):

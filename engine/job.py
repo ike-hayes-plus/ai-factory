@@ -194,7 +194,9 @@ def _daily(job: Job) -> tuple[bool, str]:
     f = store.state(project) / "daily.json"
     last = store.read_json(f) or {}
     try:
-        ok, text, name = gate.everything(project, job.wt, last.get("ok_head") or last["head"], last.get("wide"), job.id)
+        # 上次通过以后，用的别的项目装出过新构件的：用它的模块都要验（指纹里有构件版本，没真变的照样跳过）
+        changed = {u["name"] for u in config.used(project, job.cfg) if u["stamp"] != (last.get("ok_used") or {}).get(u["name"], u["stamp"])}
+        ok, text, name = gate.everything(project, job.wt, last.get("ok_head") or last["head"], last.get("wide"), job.id, changed)
     except Exception as error:      # noqa: BLE001
         stuck = _unexpected(job, error)
         if stuck.draft:     # 要不要验全部模块：答案记进 daily.json，下回检查按它定
@@ -207,7 +209,9 @@ def _daily(job: Job) -> tuple[bool, str]:
     if not ok and not fixing:
         found = _traced(job, name, last.get("ok_at", ""))
         rid = requirement.submit(project, f"主分支的每日检查没过，把它修好。没过的是模块 {name}。{found}输出的最后一段：\n\n{text[-3000:]}")
-    store.write_json(f, {**last, "head": head, "ok": ok, "requirement": rid, **({"ok_at": store.now(), "ok_head": head} if ok else {})})
+    used = {u["name"]: u["stamp"] for u in config.used(project, job.cfg)}
+    store.write_json(f, {**last, "head": head, "ok": ok, "requirement": rid, "used": used,
+                         **({"ok_at": store.now(), "ok_head": head, "ok_used": used} if ok else {})})
     return True, "" if ok else f"模块 {name} 没过"
 
 

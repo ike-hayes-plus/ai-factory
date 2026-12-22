@@ -41,7 +41,8 @@ def _wanted(project: Path) -> list[tuple[str, str]]:
         mine = [b for b in batches if b.get("requirement") == r["id"] or b["id"] in r.get("follows", [])]    # 它出的批次，和它改过内容的批次
         if r["state"] == "new":
             out.append(("requirement", r["id"]))
-        elif r["state"] == "confirmed" and all(state.get(d) in ("running", "checking", "delivered") for d in r.get("depends", [])):
+        elif r["state"] == "confirmed" and all(state.get(d) in ("running", "checking", "delivered") if ":" not in d else _elsewhere(project, d)
+                                               for d in r.get("depends", [])):
             out.append(("design", r["id"]))         # 依赖的需求还没设计出批次的，等着
         elif r["state"] == "running" and mine and all(b["state"] == "delivered" for b in mine):
             if len(mine) == 1:                      # 只有一批的，这一批的评审就是最终核对
@@ -87,16 +88,28 @@ def _notify(project: Path) -> None:
         store.write_json(told, sorted(needs))
 
 
+def _elsewhere(project: Path, ref: str) -> bool:
+    """依赖的别的项目的需求（“项目名:R-001”，项目是 [[uses]] 里的）交付了没有。要用它装出的构件，交付了才设计。"""
+    name, _, rid = ref.partition(":")
+    for u in config.used(project, config.committed(project)):
+        if u["name"] == name:
+            return (store.load(u["path"], "requirements", rid) or {}).get("state") == "delivered"
+    return False
+
+
 def _daily_due(project: Path) -> str:
     """今天该不该做每日检查：一天最多一次，主分支比上次检查时变过才做。该做返回今天的日期。"""
     f, today = store.state(project) / "daily.json", time.strftime("%Y-%m-%d")
     last = store.read_json(f)
     if last and last["date"] == today or any(q.get("daily") for q in questions.waiting(project)):      # 等用户定范围的，答了再查
         return ""
-    head = git.sh(project, "rev-parse", config.committed(project)["main"])[1]
+    cfg = config.committed(project)
+    head = git.sh(project, "rev-parse", cfg["main"])[1]
     git.hide_state(project)
-    store.write_json(f, {**(last or {"head": head, "ok_head": head}), "date": today})        # 头一回只记下现在的样子，算通过过，从明天起检查
-    return today if last and head != last.get("head") else ""
+    used = {u["name"]: u["stamp"] for u in config.used(project, cfg)}
+    store.write_json(f, {**(last or {"head": head, "ok_head": head, "used": used, "ok_used": used}), "date": today})        # 头一回只记下现在的样子，算通过过，从明天起检查
+    # 主分支变过，或用的别的项目装出了新构件（那边改坏了这边，这边自己的门禁查不出来）
+    return today if last and (head != last.get("head") or used != last.get("used", used)) else ""
 
 
 def _start(project: Path, kind: str, target: str) -> str:
@@ -139,8 +152,8 @@ def busy(project: Path) -> int:
     return sum(1 for j in store.every(project, "jobs") if j["state"] in ("queued", "running") and j.get("holds_slot", True))
 
 
-def tick(project: Path, capacity: int) -> list[str]:
-    """过一遍一个项目。capacity 是这个项目能用的名额（含它自己占着的）。返回这次派了哪些作业。"""
+def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
+    """过一遍一个项目。capacity 是这个项目能用的名额（含它自己占着的）。daily 是这一轮能不能开每日检查。返回这次派了哪些作业。"""
     watchdog.sweep(project)
     tidied = store.state(project) / "tidied"
     if not tidied.is_file() or tidied.read_text().strip() != time.strftime("%Y-%m-%d"):
@@ -167,7 +180,7 @@ def tick(project: Path, capacity: int) -> list[str]:
         if kind == "batch":
             b = store.load(project, "batches", target) or {}
             records.add(project, step="dispatch", batch=target, seconds=0, wait_seconds=round(time.time() - b.get("ready_at", time.time())))
-    if today := _daily_due(project):        # 每日检查只构建和测试，不开会话，不占名额；机器忙不忙由构建通道管
+    if daily and (today := _daily_due(project)):        # 每日检查只构建和测试，不开会话，不占名额；机器忙不忙由构建通道管
         started.append(store.change(project, "jobs", _start(project, "daily", today), {"holds_slot": False})["id"])
     return started
 
@@ -208,6 +221,9 @@ def _one_round() -> None:
     _turn += 1
     taken = sum(busy(p) for p in listed)
     left = resources.capacity(taken) - taken
+    # 每日检查是兜底：全机同时只跑一个（几个项目的不在同一轮一起排进来），有构建在排队时不开，等机器闲下来
+    daily = not any(j["kind"] == "daily" and j["state"] in ("queued", "running") for p in listed for j in store.every(p, "jobs")) \
+        and not any((store.HOME / "channels" / "queue" / "build").glob("*.json"))
     for project in order:
         try:
             why = ready(project)
@@ -215,8 +231,10 @@ def _one_round() -> None:
                 watchdog.sweep(project)     # 不派新活，在跑的作业照样要查超时、失联（能派活时 tick 里查）
                 _problem(project, why)
                 continue
-            with LOCK:
-                left -= len([k for k in tick(project, left + busy(project)) if (store.load(project, "jobs", k) or {}).get("holds_slot", True)])
+            with LOCK:     # 每轮每个项目最多补一个名额：同时空出几个时，不让排在第一的项目一次拿光
+                started = tick(project, min(left, 1) + busy(project), daily)
+                left -= len([k for k in started if (store.load(project, "jobs", k) or {}).get("holds_slot", True)])
+                daily = daily and not any((store.load(project, "jobs", k) or {}).get("kind") == "daily" for k in started)
         except Exception as e:      # noqa: BLE001 —— 别的项目照常跑；这个项目停下，原因写给用户
             _problem(project, f"调度这个项目时出错：{type(e).__name__}: {e}")
 

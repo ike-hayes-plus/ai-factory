@@ -234,19 +234,40 @@ def _missing(command: str, cwd: Path, env: dict) -> bool:
 BUILTINS = {"cd", "exec", "eval", "source", ".", "test", "[", "true", "false", "exit", "export", "set", "command"}
 
 
-def runtime(cfg: dict, wt: Path) -> str:
-    """项目配的运行环境命令（runtime，比如 java -version; node -v）的输出。换了 JDK、Node 的，以前的通过记录不能再沿用。
-    在工作间里跑：mise、asdf、.nvmrc、rust-toolchain.toml 这类按目录选版本的，读的是工作间里的配置。
-    那些配置开发改得到（有的能带钩子执行命令），所以一样套沙箱。同一个工作间、同一个提交只问一次。"""
-    command = cfg.get("runtime") or ""
-    if not command:
+def _uses(cfg: dict, wt: Path, name: str) -> str:
+    """这个模块用的别的项目的构件（[[uses]]）：配了 version 命令的用它的输出（所用构件的版本或哈希），没配的用那个项目上次装出构件的记号。
+    那边换了构件，这边以前的通过不再沿用。"""
+    if not cfg.get("uses"):
         return ""
+    project = _project(wt)
+    out = []
+    for u in config.used(project, cfg):
+        if name in u["modules"]:
+            out.append(f"{u['name']}={_probe(u['version'], wt, project, u['stamp']) if u['version'] else u['stamp']}")
+    return "\n".join(out)
+
+
+_PROJECTS: dict[str, Path] = {}
+
+
+def _project(wt: Path) -> Path:
+    """工作间属于哪个项目（它的 git 公共目录的上一级）。"""
+    if str(wt) not in _PROJECTS:
+        _PROJECTS[str(wt)] = _find_project(wt)
+    return _PROJECTS[str(wt)]
+
+
+def _find_project(wt: Path) -> Path:
+    common = subprocess.run(["git", "-C", str(wt), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            stdout=subprocess.PIPE, text=True).stdout.strip()
+    return Path(common).parent if common else wt
+
+
+def _probe(command: str, wt: Path, project: Path, extra: str = "") -> str:
+    """在工作间里、沙箱里跑一条只输出版本的命令。同一个工作间、同一个提交（和 extra）只问一次。"""
     head = subprocess.run(["git", "-C", str(wt), "rev-parse", "-q", "--verify", "HEAD"], stdout=subprocess.PIPE, text=True).stdout.strip()
-    key = f"{command}\0{wt}\0{head}"
+    key = f"{command}\0{wt}\0{head}\0{extra}"
     if key not in _RUNTIMES:
-        common = subprocess.run(["git", "-C", str(wt), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                stdout=subprocess.PIPE, text=True).stdout.strip()
-        project = Path(common).parent if common else wt
         try:
             done = subprocess.run([*jail(project, wt), "bash", "-c", command], cwd=wt, text=True, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, timeout=RUNTIME_SECONDS, errors="replace")
@@ -256,11 +277,20 @@ def runtime(cfg: dict, wt: Path) -> str:
     return _RUNTIMES[key]
 
 
+def runtime(cfg: dict, wt: Path) -> str:
+    """项目配的运行环境命令（runtime，比如 java -version; node -v）的输出。换了 JDK、Node 的，以前的通过记录不能再沿用。
+    在工作间里跑：mise、asdf、.nvmrc、rust-toolchain.toml 这类按目录选版本的，读的是工作间里的配置。
+    那些配置开发改得到（有的能带钩子执行命令），所以一样套沙箱。同一个工作间、同一个提交只问一次。"""
+    command = cfg.get("runtime") or ""
+    return _probe(command, wt, _project(wt)) if command else ""
+
+
 def fingerprint(wt: Path, cfg: dict, name: str, kind: str, changed=()) -> str:
     """模块内容、这条命令和运行环境；快测按改动挑着跑，要验的改动也算进去：同样的内容换了一批改动要验，不能拿上一批的结果跳过。"""
     picked = "".join(f"{f}\n" for f in sorted(changed)) if kind == "quick" else ""
     together = cfg.get("together", {}).get(kind, "")
-    return hashlib.sha256(f"{content(wt, cfg, name)}\n{cfg['modules'][name][kind]}\n{together}\n{picked}\n{runtime(cfg, wt)}".encode()).hexdigest()[:32]
+    return hashlib.sha256(f"{content(wt, cfg, name)}\n{cfg['modules'][name][kind]}\n{together}\n{picked}\n{runtime(cfg, wt)}\n{_uses(cfg, wt, name)}"
+                          .encode()).hexdigest()[:32]
 
 
 def _products(wt: Path) -> Path:

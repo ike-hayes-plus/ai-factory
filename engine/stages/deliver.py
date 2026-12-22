@@ -138,9 +138,12 @@ def _after_merge(job) -> str:
         env |= {"FACTORY_CHANGED": str(listing), "FACTORY_MODULES": " ".join(config.ordered(cfg, {n for f in files for n in config.users(cfg, f)}))}
     with channels.exclusive(job.project, job.id, lambda: job.beat("合入后命令等在跑的构建结束")):
         job.beat("合入后命令")
-        code, seconds, timed_out = build.execute(job.project, job.id, command, wt, env, AFTER_MERGE_SECONDS, log, own=wt)
+        code, seconds, timed_out = build.execute(job.project, job.id, command, wt, env, job.cfg["limits"].get("after_merge", AFTER_MERGE_SECONDS),
+                                                 log, own=wt)
     ok, out = code == 0, log.read_text(encoding="utf-8", errors="replace")
     records.add(job.project, step="after_merge", batch=job.target, ok=ok, seconds=seconds, timed_out=timed_out)
+    if ok:      # 装出了新构件：用它的项目（[[uses]] 写了本项目的）照这个记号让以前的通过作废、补一次每日检查
+        store.write_text(store.state(job.project) / "published", f"{job.target} {store.now()}\n")
     return "" if ok else f"合入后命令没成：{str(out)[-1000:]}"
 
 
