@@ -1,4 +1,5 @@
 """需求（规格 5.1、5.7）：理解用户的原话，分两类，写验收场景，挑漏；用户确认后才放行，没开工的可以撤回重新确认。"""
+import re
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,8 +75,9 @@ def run(job) -> None:
         listed = lambda k: [str(v) for v in t[k]] if isinstance(t.get(k), list) else []
         where = {p: config.owner(job.cfg, p.rstrip("/")) for p in listed("allowed_paths")}
         coded = {n for p, n in where.items() if not config.TEST_FILE.search(p) and not p.lower().endswith(config.DOCS)}
+        said = " ".join([r["text"], *d["clear"], *d["scenarios"], str(t.get("title")), *listed("acceptance")])
         return (coded <= m and not any(modules[n]["business"] for n in m | set(where.values()) - {None})
-                and not questions.SERIOUS.search(" ".join([r["text"], *d["clear"], *d["scenarios"], str(t.get("title")), *listed("acceptance")])))
+                and not questions.SERIOUS.search(re.sub(r"不(改|动|碰|影响|涉及|改变)[^，。；;\n]*", "", said)))       # 说“不改对外接口”的，不算碰了它
 
     def uncovered(d: dict) -> list[str]:
         known = {f"C{n}" for n in range(1, len(d["clear"]) + 1)}

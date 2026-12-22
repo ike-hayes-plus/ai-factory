@@ -721,6 +721,30 @@ class FactoryTest(unittest.TestCase):
         self.assertTrue(gate.check(self.repo, self.repo, {"app/src/a.txt"})[0])
         self.assertEqual(self.lines("builds"), ["lib", "app"] * 3)
 
+    def test_failure_comes_before_dependents(self):
+        """改到的模块自己没过：当场交出报错，不先去编译下游；改好了再编译。"""
+        self.configure(TOML + 'build = \'echo app >> "$BOX/builds"\'\ndeps = ["lib"]\n\n[modules.lib]\npath = "lib"\n'
+                       'build = \'echo lib >> "$BOX/builds"\'\ntest = "! grep -q 坏 a.txt"\n', **{"lib/a.txt": "库\n", "app/src/use.sh": "cat ../lib/a.txt\n", ".gitignore": ".factory/\n"})
+        (self.repo / "lib/a.txt").write_text("坏\n")
+        ok, text = gate.check(self.repo, self.repo, {"lib/a.txt"})
+        self.assertEqual((ok, "先不编译下游" in text, self.lines("builds")), (False, True, ["lib"]), text)
+        (self.repo / "lib/a.txt").write_text("好\n")
+        self.assertTrue(gate.check(self.repo, self.repo, {"lib/a.txt"})[0])
+        self.assertEqual(self.lines("builds"), ["lib", "lib", "app"])
+
+    def test_documents_do_not_reach_dependents(self):
+        """顺带改了文档：文档里提到、声明的名字不拿去搜下游；声明成模块输入的文档照样算。"""
+        toml = TOML + 'build = \'echo app >> "$BOX/builds"\'\ndeps = ["lib"]\n\n[modules.lib]\npath = "lib"\ntest = "true"\n'
+        files = {"lib/Money.java": "class Money {}\n", "docs/guide.md": "旧\n", "app/src/use.sh": "Order\n"}
+        self.configure(toml, **files)
+        (self.repo / "lib/Money.java").write_text("class Money { int a; }\n")
+        (self.repo / "docs/guide.md").write_text("class Order\n")
+        self.assertTrue(gate.check(self.repo, self.repo, {"lib/Money.java", "docs/guide.md"})[0])
+        self.assertEqual(self.lines("builds"), [])
+        self.configure(toml + 'inputs = ["docs/guide.md"]\n')
+        self.assertTrue(gate.check(self.repo, self.repo, {"docs/guide.md"})[0])
+        self.assertEqual(self.lines("builds"), ["app"])
+
     def test_checks_module_follows_what_it_checks(self):
         """检查别的模块的模块（checks）：它检查的模块改了就跟着跑快测，快测拿得到改动清单、只挑相关的检查。"""
         (self.repo / "rules").mkdir()
@@ -2142,7 +2166,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_small_requirement_goes_straight_to_work(self):
         """一张工单就做得完的小需求：不挑漏、不开设计会话，用户确认后直接写代码；差一个条件的走完整流程。"""
-        small = {**self.FOUND, "ticket": {**self.TICKET, "covers": ["C1"], "allowed_paths": ["app/src/a.txt"]}}
+        small = {**self.FOUND, "clear": ["构造后清空源列表，不受影响；不改对外接口"], "ticket": {**self.TICKET, "covers": ["C1"], "allowed_paths": ["app/src/a.txt"]}}
         rid = self.requirement(requirement_script=[self.say(small)])
         self.run_kind("requirement", rid)
         r = store.load(self.repo, "requirements", rid)
@@ -2152,7 +2176,7 @@ class FactoryTest(unittest.TestCase):
         b, = store.every(self.repo, "batches")
         self.assertEqual((b["final"], b["contract"], b["tickets"][0]["allowed_paths"]), (True, "", ["app/src/a.txt"]))
         self.assertEqual({x.split()[0] for x in self.lines("calls")}, {"requirement"})
-        for more in ({"unclear": [self.POINT]}, {"grants": [{"what": "改表", "why": "要存"}]}, {"clear": ["退款金额按比例算"]}, {"ticket": {**small["ticket"], "allowed_paths": ["lib/a.txt"]}}):
+        for more in ({"unclear": [self.POINT]}, {"grants": [{"what": "改表", "why": "要存"}]}, {"clear": ["退款金额按比例算"]}, {"clear": ["清空订单表"]}, {"ticket": {**small["ticket"], "allowed_paths": ["lib/a.txt"]}}):
             store.save(self.repo, "requirements", rid, {"id": rid, "text": "加一个列表", "state": "new", "requirement_script": [self.say({**small, **more})]})
             (self.box / "calls").unlink()
             self.run_kind("requirement", rid)
@@ -2175,6 +2199,18 @@ class FactoryTest(unittest.TestCase):
         rid = self.requirement("pending", unclear=[self.POINT])
         self.assertRaises(ValueError, requirement.confirm, self.repo, rid, ["AKIA" + "A" * 16])
         self.assertEqual(self.state("requirements", rid), "pending")
+
+    def test_self_check_gives_up_waiting(self):
+        """会话里自测太久：到时间就收住，停掉在跑的构建，告诉会话直接结束；不算没过，由引擎接着验。"""
+        self.configure(TOML.replace('! grep -rq 坏 src', 'sleep 60'))
+        engine_git.hide_state(self.repo)
+        self.batch(ticket("T1"))
+        (self.repo / "app/src/a.txt").write_text("好\n")
+        env = {**self.env, "FACTORY_PROJECT": str(self.repo), "FACTORY_BATCH": "B1", "FACTORY_TICKET": "T1", "FACTORY_JOB": ""}
+        since = time.time()
+        r = subprocess.run([sys.executable, "-c", f"import sys; sys.path.insert(0, {str(SRC / 'engine')!r}); sys.argv = ['gate.py']; import gate; gate.SELF_SECONDS = 3; sys.exit(gate.main())"],
+                           cwd=self.repo, env=env, capture_output=True, text=True)
+        self.assertEqual((r.returncode, "由工厂接着验" in r.stdout, time.time() - since < 30), (0, True, True), r.stdout + r.stderr)
 
     def test_failure_is_not_rerun_over_and_over(self):
         """同一个作业里内容没变、没过的：再来只独占着重跑一次，还没过就直接给上次的报错；内容变了照常跑。"""
@@ -2676,13 +2712,13 @@ class FactoryTest(unittest.TestCase):
             self.assertEqual(weak(f, a, b), "", (f, b))
 
     def test_indirect_users_are_tested(self):
-        """下游没直接提到改过的文件，但用了提到它的文件（在哪个模块都算）、用的是它的接口或转出它的入口：一样要跑测试；完全没用到的不跑。"""
+        """下游没直接提到改过的文件，但用了同一模块里提到它的文件、用的是它的接口或转出它的入口：一样要跑测试；再隔一层的、完全没用到的不跑。"""
         module = lambda n, deps: f'[modules.{n}]\npath = "{n}"\ndeps = {json.dumps(deps)}\ntest = "true"\n'
         self.configure('main = "main"\n' + module("core", []) + module("mid", ["core"]) + module("top", ["mid"]) + module("other", ["core"]),
                        **{"core/Money.java": "class Money { Rate r; }", "core/Rate.java": "class Rate {}", "core/PayImpl.java": "class PayImpl implements Pay {}", "core/Pay.java": "interface Pay {}",
                           "core/src/index.ts": "export * from './round'", "core/src/round.ts": "export const round = 1", "mid/Bill.java": "uses Money", "top/Page.java": "uses Bill", "other/Else.java": "uses Pay", "other/a.ts": "import { round } from '@x/core'"})
         reached = lambda f: gate._reached(self.repo, config.load(self.repo), {"mid", "top", "other"}, {f})
-        self.assertEqual([reached(f"core/{f}.java") for f in ("Money", "Rate", "PayImpl", "Nobody")], [{"mid", "top"}, {"mid", "top"}, {"other"}, set()])
+        self.assertEqual([reached(f"core/{f}.java") for f in ("Money", "Rate", "PayImpl", "Nobody")], [{"mid"}, {"mid"}, {"other"}, set()])
         self.assertEqual(reached("core/src/round.ts"), {"other"})
 
     def test_rule_files_need_the_user(self):

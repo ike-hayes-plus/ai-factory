@@ -16,7 +16,7 @@ AUTO_SAME, AUTO_ALL = 2, 6      # 开关打开时，同一批（设计阶段的�
 
 
 # 说到这些的都要用户亲自定，不管模型自己标没标影响业务、花不花钱、能不能撤回：标错了没人发现
-SERIOUS = re.compile(r"金额|价格|优惠|折扣|积分|汇率|利率|舍入|保留多久|过期|手续费|费率|付费|付款|支付|退款|扣款|余额|结算|计费|税|权限|鉴权|密钥|隐私|个人信息|对外|删除.{0,6}(数据|记录|表|库)|清空|不可逆|撤不回|发布上线"
+SERIOUS = re.compile(r"金额|价格|优惠|折扣|积分|汇率|利率|舍入|保留多久|过期|手续费|费率|付费|付款|支付|退款|扣款|余额|结算|计费|税|权限|鉴权|密钥|隐私|个人信息|对外|删除.{0,6}(数据|记录|表|库)|清空(?!.{0,4}列表)|不可逆|撤不回|发布上线"
                      r"|\b(prices?|pricing|payments?|refunds?|billing|discounts?|coupons?|rounding|permissions?|retention|expir\w*|drop (table|column)|irreversible)\b", re.I)
 
 

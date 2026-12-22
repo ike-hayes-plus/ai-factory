@@ -137,7 +137,8 @@ COMMON = {"package", "index", "pom", "build", "settings", "application", "main",
           "module", "mod", "lib", "utils", "util", "types", "constants", "common", "test", "tests", "gradle", "tsconfig", "vite"}
 
 
-ROUNDS = 8      # 用到改动的文件最多往外找几层，还没找完的当成受影响
+ENTRIES = ("index", "__init__", "mod", "lib")       # 转手导出别的文件的入口：别人提的是它所在的目录
+ROUNDS = 8      # 只管转手导出的入口文件最多跟几层，还没跟完的当成受影响
 
 
 # 顶格写的声明：文件名和里面的名字对不上的语言（Go 按包引用、一个文件导出好几样的），别人提的是这些名字
@@ -148,7 +149,8 @@ CONSTANT = re.compile(r"^(\w{4,})\s*(?::[^=\n]+)?=(?!=)", re.M)     # Python、R
 
 
 def _reached(wt: Path, cfg: dict, below: set[str], files: set[str]) -> set[str]:
-    """这些下游里，哪些用到了改动（files）：提到了改过的文件的名字或里面声明的名字（整词），或提到了这样的文件，从改动所在的模块起一层层找下去。
+    """这些下游里，哪些用到了改动（files）：提到了改过的文件的名字或里面声明的名字（整词），或提到了改动所在模块里直接用它的文件。
+    再往外不找：隔了几层的，接口改坏了中间那层先编不过，行为变了由每日检查兜底；一层层找下去，几乎改什么都会把下游全拉进来。
     别人不提它自己名字的，换成提得到的：实现类换成它的接口、父类，入口文件（index、__init__）换成所在的目录。
     改过的文件按改之前和现在的内容一起取名字：改了名、删了的，下游用的还是旧名字。取不出能搜的名字的代码文件，当成下游全用到了。
     项目可以在 common_names 里补自己的常见名。"""
@@ -160,7 +162,7 @@ def _reached(wt: Path, cfg: dict, below: set[str], files: set[str]) -> set[str]:
 
     def names(f: str) -> set[str]:
         stem, out = Path(f).stem, set()
-        if stem.lower() in ("index", "__init__", "mod", "lib"):
+        if stem.lower() in ENTRIES:
             stem = next((p for p in reversed(Path(f).parts[:-1]) if p.lower() not in common | {"src", "source"}), "")
         text = (wt / f).read_text(encoding="utf-8", errors="replace") if (wt / f).is_file() else ""
         if f in files and (old := git.sh(wt, "show", f"{base}:{f}"))[0] == 0:
@@ -173,7 +175,7 @@ def _reached(wt: Path, cfg: dict, below: set[str], files: set[str]) -> set[str]:
     if any(not config.DATA.search(f) and not f.lower().endswith(config.DOCS) and not {w for w in names(f) if w and w.lower() not in common} for f in files if config.owner(cfg, f)):
         return below
     words = {w for f in files for w in names(f)}
-    for _ in range(ROUNDS):
+    for n in range(ROUNDS):
         words = {w for w in words if w and w.lower() not in common} - known
         if not words or out == below:
             return out
@@ -181,7 +183,8 @@ def _reached(wt: Path, cfg: dict, below: set[str], files: set[str]) -> set[str]:
         found = set(git.sh(wt, "grep", "-I", "-l", "-w", "-F", *(x for w in sorted(words) for x in ("-e", w)), "--", *where)[1].splitlines()) - seen
         seen |= found
         out |= {n for f in found for n in config.users(cfg, f)} & below
-        words = {w for f in found if not config.TEST_FILE.search(f) and not f.lower().endswith(config.DOCS) for w in names(f)}
+        words = {w for f in found if not config.TEST_FILE.search(f) and not f.lower().endswith(config.DOCS)
+                 and (Path(f).stem.lower() in ENTRIES or n == 0 and not config.users(cfg, f) & below) for w in names(f)}
     return below
 
 
@@ -222,11 +225,12 @@ def clip(text: str, most: int = 12000) -> str:
 
 
 def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-            allow=(), baseline: bool = False, upstream=frozenset()) -> tuple[bool, str, list[str]]:
+            allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset()) -> tuple[bool, str, list[str]]:
     """按顺序跑这些模块的这些步骤。返回 (通过, 说明, 没过的和没验成的模块)。
-    一轮把错报全：测试没过的接着跑别的模块，构建没过的只跳过它自己的测试和依赖它的模块。只报第一个的，修一轮暴露下一个，轮数成倍地多。"""
+    一轮把错报全：测试没过的接着跑别的模块，构建没过的只跳过它自己的测试和依赖它的模块。只报第一个的，修一轮暴露下一个，轮数成倍地多。
+    只编译看有没有编坏的下游（compiled）例外：要验的模块已经没过，改完它们得重编，先不编，早点把错交出去。"""
     with build.steady(wt):
-        return _run_plan(project, wt, cfg, plan, job, heavy, changed, allow, baseline, upstream)
+        return _run_plan(project, wt, cfg, plan, job, heavy, changed, allow, baseline, upstream, compiled)
 
 
 CUT = "……（报错太多，这里没列全）"
@@ -241,7 +245,7 @@ def _short(out: str, share: int) -> str:
 
 
 def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-              allow=(), baseline: bool = False, upstream=frozenset()) -> tuple[bool, str, list[str]]:
+              allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset()) -> tuple[bool, str, list[str]]:
     lines, failures, broken, early, unrun = [], [], set(), {}, []
     plan = [(n, k) for n, k in plan if cfg["modules"][n][k]]
     spared = build.unneeded(project, wt, cfg, plan, changed, upstream)
@@ -254,6 +258,9 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
         if stopped:
             lines.append(f"[{name} {build.LABEL[kind]}] {'、'.join(sorted(stopped))} 没构建出来，没跑")
             unrun += [name] if name not in upstream else []
+            continue
+        if failures and name in upstream | compiled and not any(name in config.upstream(cfg, {n}) for n, _ in plan[i:] if n not in upstream | compiled):
+            lines += [f"[{name} {build.LABEL[kind]}] 改到的模块没过，先不编译下游"] if name in compiled else []
             continue
         if kind in cfg["together"] and (name, kind) not in early:
             # 项目配了一次跑几个模块的命令：接下来连着的同一步合成一次调用（只为下游构建的和要验的分开）；定不下来的（说不清哪个没过）照常逐个跑
@@ -355,7 +362,8 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     # 检查别的模块的模块（架构规则、接口兼容、登记核对这类，checks）：它依赖的模块改了就跟着验，它的快测按改动挑要跑的检查
     names |= {n for n, m in cfg["modules"].items() if m["checks"] and config.upstream(cfg, {n}) & names}
     below = (config.downstream(cfg, names) if whole else {n for n, m in cfg["modules"].items() if set(m["deps"]) & names}) - names
-    code = {f for f in files if not config.TEST_FILE.search(f)}
+    # 测试和不归模块的文档，下游用不到：文档里提到的类名不是它声明的，拿去搜会把下游几乎全拉进来
+    code = {f for f in files if not config.TEST_FILE.search(f) and (config.users(cfg, f) or not f.lower().endswith(config.DOCS))}
     if below and cfg["affected"]:         # 项目自己说影响到哪些下游（按模块路径引用、搜名字会漏的）
         said = _ask(project, wt, cfg, cfg["affected"], sorted(files), job, "affected")
         below = below if said is None else said & below
@@ -368,7 +376,7 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
         return False, text
     test = lambda n: "full" if full and n in direct and cfg["modules"][n]["full"] else "quick" if cfg["modules"][n]["quick"] else "test"
     plan, feeding = _plan(cfg, names, compiled, lambda n: ("build", test(n)))
-    ok, text, _ = _verify(project, wt, cfg, plan, job, whole, files, allow=assertions, upstream=feeding)
+    ok, text, _ = _verify(project, wt, cfg, plan, job, whole, files, allow=assertions, upstream=feeding, compiled=compiled)
     # 工单里改到不属于任何模块的：说明白没验，不能让人以为验过了
     return ok, f"{'、'.join(common)} 不属于任何模块，这里没验，整批门禁按影响到的模块验\n{text}" if common and not whole else text
 
@@ -589,6 +597,17 @@ def original(project: Path, wt: Path, cfg: dict, files: set[str], failed: dict[s
     return "" if ok else said, ran, passed
 
 
+SELF_SECONDS = 480      # 会话里自测最多等多久：会话的一条命令到 10 分钟会被转到后台、读不到结果，只能再跑一遍
+
+
+class Enough(BaseException):
+    """自测到时间了：剩下的由引擎在会话结束后接着验。"""
+
+
+def _enough(*_) -> None:
+    raise Enough
+
+
 SHOTS = ".factory/shots"      # 项目运行时把页面截图写到工作间里的这个目录（环境变量 FACTORY_SHOTS），git 不管它
 RUN_SECONDS = 540       # 评审把项目运行起来核对，最长跑多久：要在会话 Bash 工具的上限（10 分钟）里跑完
 
@@ -668,6 +687,8 @@ def main() -> int:
         print("不认识的参数：不带参数是自测，另有 delete、move、claim、number、lookup，评审核对时有 run")
         return 2
     notes = ""
+    signal.signal(signal.SIGALRM, _enough)
+    signal.alarm(SELF_SECONDS)
     try:
         ok, files, made, text = sync(Path(project), wt, set(git.changed(wt)), job)
         if ok:
@@ -682,9 +703,13 @@ def main() -> int:
             elif over := violations(wt, files, mine, cfg["main"], tests, cfg=cfg):
                 notes = "\n\n下面这些要在回复的 allow、assertions 里补上才算数，补不了的改回去：\n" + "\n".join(f"- {v}" for v in over)
             ok, text = check(Path(project), wt, files, allowed=mine if ticket else None, assertions=tests, job=job)
+    except Enough:
+        ok, text = True, ("自测还没跑完（在排队，或构建本来就久），到这里为止没有验完的由工厂接着验：没过会带着报错回来找你。"
+                          "这不是没过。不要再跑、不要等，通读一遍改动就结束。")
     except questions.Stuck as stuck:
         ok, text, broken = False, f"{stuck.why}\n\n这不是代码的问题，不要为它改代码，现在就结束。", stuck.why
         passing = stuck.passing
+    signal.alarm(0)
     if job:     # 留给引擎：会话结束后由它停下来等用户处理
         store.change(Path(project), "jobs", job, {"environment": broken, "passing": passing})
     print(text + notes)
