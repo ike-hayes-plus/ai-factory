@@ -94,16 +94,16 @@ def allowed(batch: dict, ticket: str = "", key: str = "allowed_paths") -> list[s
 
 
 def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-            every: bool = False) -> tuple[bool, str, str]:
+            every: bool = False, allow=(), baseline: bool = False) -> tuple[bool, str, str]:
     """按顺序跑这些模块的这些步骤。返回 (通过, 说明, 第一个没过的模块)。
     工单的遇到没过的就停，开发改一处验一处。整批的（heavy）和静态检查（every，几分钟就跑完）一轮把错报全：测试没过的接着跑别的模块，
     构建没过的只跳过它自己的测试和依赖它的模块——一轮只报一个模块，修一轮暴露下一个，一批要排十几轮整批门禁。"""
     with build.steady(wt):
-        return _run_plan(project, wt, cfg, plan, job, heavy, changed, every)
+        return _run_plan(project, wt, cfg, plan, job, heavy, changed, every, allow, baseline)
 
 
 def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-              every: bool) -> tuple[bool, str, str]:
+              every: bool, allow=(), baseline: bool = False) -> tuple[bool, str, str]:
     lines, failures, broken = [], [], set()
     for name, kind in plan:
         if not cfg["modules"][name][kind]:
@@ -112,16 +112,16 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
         if stopped:
             lines.append(f"[{name} {build.LABEL[kind]}] {'、'.join(sorted(stopped))} 没构建出来，没跑")
             continue
-        ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed)
+        ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline)
         flaky = False
         if timed_out:
             # 超时多半是机器忙，不是代码错：再跑一次，还超时才算没过，交给接手的人时说明是超时
-            ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, retry=True)
+            ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True)
             out += "\n（连续两次超时：先看是不是测试本身太慢或卡住，不一定是代码逻辑错）" if timed_out else ""
         elif not ok and heavy and kind in ("test", "quick"):
             # 整批门禁和每日检查的测试没过：原样再跑一次，过了的是不稳定的测试，不让模型白修一轮、不替用户提修复需求，记进报表。
             # 自测和工单门禁不重跑：开发要拿到真报错
-            ok, again, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, retry=True)
+            ok, again, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True)
             flaky, out = ok, out if ok else again
             if flaky:
                 records.add(project, step="flaky", module=name, kind=kind, job=job)
@@ -155,7 +155,7 @@ def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str 
         names |= _scope(project, wt, cfg, common, wide, job, daily=True)
     names |= config.downstream(cfg, names)
     plan = [(n, k) for n in config.ordered(cfg, names | config.upstream(cfg, names)) for k in (("lint", "build", "test") if n in names else ("build",))]
-    return _verify(project, wt, cfg, plan, job, True, set())
+    return _verify(project, wt, cfg, plan, job, True, set(), baseline=True)
 
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, assertions: list[str] = (),
@@ -192,7 +192,7 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     test = lambda n: "quick" if cfg["modules"][n]["quick"] else "test"
     plan = [(n, k) for n in config.ordered(cfg, names | compiled | config.upstream(cfg, names | compiled))
             for k in (("build", test(n)) if n in names else ("build",))]
-    return _verify(project, wt, cfg, plan, job, whole, files)[:2]
+    return _verify(project, wt, cfg, plan, job, whole, files, allow=assertions)[:2]
 
 
 SCOPE_SECONDS = 300     # 范围命令最长跑多久

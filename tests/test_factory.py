@@ -641,6 +641,26 @@ class FactoryTest(unittest.TestCase):
         self.assertTrue(gate.check(self.repo, self.repo, {"app/src/a.txt"})[0])
         self.assertEqual((self.lines("runs"), self.lines("seen")), (["run", "rules"], ["app/src/a.txt"]))
 
+    def test_lost_test_cases_blocked(self):
+        """按测试报告比用例：主分支上每日检查跑整套测试时通过的用例，这次跑了它所在的类、它自己却没了或被跳过，算没过；
+        工单写明要改的旧测试放行。没配报告的模块不比。"""
+        (self.repo / "app/rep.sh").write_text('mkdir -p rep\nprintf \'<testsuite><testcase classname="x.ATest" name="a"/>%s</testsuite>\' '
+                                              '"$(cat "$BOX/b" 2>/dev/null)" > rep/r.xml\n')
+        (self.repo / ".gitignore").write_text("rep/\n")
+        self.configure(TOML.replace("test = ", "reports = \"rep/*.xml\"\nquick = \"bash rep.sh\"\ntest = "))
+        cfg = config.load(self.repo)
+        cfg["modules"]["app"]["test"] = "bash rep.sh"
+        (self.box / "b").write_text('<testcase classname="x.ATest" name="b"/>')
+        self.assertTrue(build.run(self.repo, self.repo, cfg, "app", "test", baseline=True)[0])      # 每日检查：记下 a、b
+        (self.box / "b").write_text('<testcase classname="x.ATest" name="b"><skipped/></testcase>')
+        (self.repo / "app/src/a.txt").write_text("改了\n")
+        ok, out, _, _ = build.run(self.repo, self.repo, cfg, "app", "quick", changed={"app/src/a.txt"})
+        self.assertEqual((ok, "x.ATest#b" in out), (False, True))
+        self.assertTrue(build.run(self.repo, self.repo, cfg, "app", "quick", changed={"app/src/a.txt"}, allow=["app/test/ATest.java"])[0])
+        (self.box / "b").write_text("")         # 整个用例删了：同样拦
+        (self.repo / "app/src/a.txt").write_text("又改了\n")
+        self.assertFalse(build.run(self.repo, self.repo, cfg, "app", "quick", changed={"app/src/a.txt"})[0])
+
     def test_module_files(self):
         """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""
         cfg = config.parse('main = "main"\n[modules.p]\npath = "p"\ntest = "x"\n[modules.c]\npath = "p/c"\ntest = "x"\n')

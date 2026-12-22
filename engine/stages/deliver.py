@@ -27,7 +27,8 @@ class Early:
 
         def run() -> None:
             try:
-                self.result = gate.check(job.project, job.wt, files, whole=True, wide=wide(job), job=job.id)
+                self.result = gate.check(job.project, job.wt, files, whole=True, wide=wide(job), job=job.id,
+                       assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
             except Exception as e:      # noqa: BLE001 —— 交给等它的那一边抛出
                 self.error = e
         self.thread = threading.Thread(target=run, daemon=True)
@@ -75,7 +76,8 @@ def verified(job, doing: str, early: Early | None = None) -> bool:
     done = early.take() if early else None      # 先等同时跑的门禁跑完，再动工作间
     if done is None:
         git.clean(job.wt)       # 工单都提交了，还有没提交的只能是上次接手到一半断了的：重来
-        done = gate.check(job.project, job.wt, git.batch_files(job.wt, job.cfg["main"]), whole=True, wide=wide(job), job=job.id)
+        done = gate.check(job.project, job.wt, git.batch_files(job.wt, job.cfg["main"]), whole=True, wide=wide(job), job=job.id,
+                       assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
     ok, text = done
     if ok:
         return True
@@ -99,7 +101,8 @@ def _rebased(job, base: str) -> bool:
     for _ in range(develop.FIXES + 1):
         job.beat("变基后再验")
         git.clean(job.wt)       # 架构合冲突时新建又没提交的文件不算：合进去的只有提交了的
-        ok, text = gate.check(job.project, job.wt, git.batch_files(job.wt, main), whole=True, wide=wide(job), job=job.id)
+        ok, text = gate.check(job.project, job.wt, git.batch_files(job.wt, main), whole=True, wide=wide(job), job=job.id,
+                       assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
         if ok:
             return True
         fixes = store.load(job.project, "batches", job.target).get("rebase_fixes") or {}

@@ -2,12 +2,14 @@
 import contextlib
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 import channels
 import config
@@ -249,17 +251,59 @@ def _passed(project: Path, wt: Path, cfg: dict, name: str, kind: str, changed) -
     return done(kind) or kind == "quick" and done("test")       # 整套测试过了的内容，快测不用再跑
 
 
+def _cases(folder: Path, pattern: str, since: float) -> dict[str, str]:
+    """这次跑出来的测试报告（JUnit XML，各语言的测试工具都能出）里的用例：用例 → passed、skipped、failed。只看这次写的报告文件。"""
+    out: dict[str, str] = {}
+    for f in sorted(folder.glob(pattern)) if pattern else []:
+        try:
+            if f.stat().st_mtime < since - 1:
+                continue
+            for case in ElementTree.parse(f).getroot().iter("testcase"):
+                kids = {c.tag for c in case}
+                key = f"{case.get('classname') or case.get('file') or f.stem}#{case.get('name')}"
+                out[key] = "skipped" if "skipped" in kids else "failed" if kids & {"failure", "error"} else "passed"
+        except (OSError, ElementTree.ParseError):
+            continue
+    return out
+
+
+def _baseline(project: Path, name: str) -> Path:
+    return store.state(project) / "build" / "cases" / f"{name}.json"
+
+
+def _lost(project: Path, name: str, cases: dict[str, str], allow) -> list[str]:
+    """主分支上通过的已有用例，这次跑了它所在的类、它自己却没跑或被跳过的：多半是为了过门禁删了或跳过了测试。
+    只比这次跑到的类（快测只挑一部分）；工单写明要改的旧测试（allow，测试文件路径）所在的类放行。
+    已有的以每日检查在主分支上跑整套测试的报告为准。"""
+    known = store.read_json(_baseline(project, name)) or {}
+    ran = {c.split("#")[0] for c in cases}
+    free = {Path(a).stem for a in allow}
+    return sorted(c for c, st in known.items() if st == "passed" and c.split("#")[0] in ran and cases.get(c) not in ("passed", "failed")
+                  and not set(re.split(r"[./\\]", c.split("#")[0])) & free)
+
+
+def _lost_text(lost: list[str]) -> str:
+    return ("这些原来通过的测试用例这次没跑或被跳过了（删了、改名了、加了跳过标记）：\n" + "\n".join(f"- {c}" for c in lost[:30])
+            + "\n工单没写明这些旧测试要变：不许为了过门禁削弱已有的测试，恢复它们，改代码让它们通过")
+
+
 def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "", *, heavy: bool = False, changed=(),
-        retry: bool = False) -> tuple[bool, str, bool, bool]:
+        retry: bool = False, allow=(), baseline: bool = False) -> tuple[bool, str, bool, bool]:
     """跑一个模块的构建（build）、整套测试（test）、工单用的快测（quick）或静态检查（lint）。返回 (通过, 输出, 是不是跳过的, 是不是超时停掉的)。
     FACTORY_FINGERPRINT 是这个模块连同上游内容和这条命令的指纹：别的工作间构建过同样内容的，构建命令可以按它取回产物，不用重编。
     heavy 是整批的：只用一部分构建通道、降低优先级，给工单的让路。changed 是这次要验的改动，命令从 FACTORY_CHANGED 指的文件里读得到；
-    同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。retry 是有意原样再跑（超时、不稳定），报表不算白跑。命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。"""
+    同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。retry 是有意原样再跑（超时、不稳定），报表不算白跑。命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。
+    模块配了测试报告（reports）的，测试跑完比用例：原来通过的用例少了或被跳过，算没过（allow 是工单写明要改的旧测试）；
+    baseline 是每日检查在主分支上跑的，整套测试的用例记成以后比的依据。"""
     if kind == "quick":     # 只留这个模块看得到的改动（它自己的、上游的、不属于模块的）：别的模块的改动不该让它重跑
         seen = {name} | config.upstream(cfg, {name})
         changed = {f for f in changed if config.owner(cfg, f) in seen or config.shared(cfg, f)}
     fp = fingerprint(wt, cfg, name, kind, changed)
     if _passed(project, wt, cfg, name, kind, changed):
+        stored = (store.read_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json") or {}).get("cases") or {}
+        lost = _lost(project, name, stored, allow) if stored else []
+        if lost:       # 同样的内容上次过了，可这回的工单没写明要改这些测试：照样拦
+            return False, _lost_text(lost), True, False
         records.add(project, step=kind, module=name, job=job, ok=True, skipped=True, seconds=0, wait_seconds=0)
         return True, "", True, False
     queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
@@ -280,6 +324,11 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
         forget(wt)
     ok = code == 0
     text = log.read_text(encoding="utf-8", errors="replace")
+    cases = _cases(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started) if kind in ("test", "quick") else {}
+    if baseline and kind == "test" and cases:
+        store.write_json(_baseline(project, name), cases)
+    if ok and cases and (lost := _lost(project, name, cases, allow)):
+        ok, text = False, text + "\n\n" + _lost_text(lost)
     failed.unlink(missing_ok=True) if ok else shutil.copy(log, failed)
     # 命令自己往模块里写了 git 不忽略的文件：下次指纹对不上，同样的代码每次都白跑。记下来，报表里提示项目把生成物加进 .gitignore
     dirtied = fingerprint(wt, cfg, name, kind, changed) != fp
@@ -289,7 +338,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
         store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp})
     elif ok:
         store.write_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json",
-                         {"ok": True, "at": store.now(), "job": job, "seconds": seconds})
+                         {"ok": True, "at": store.now(), "job": job, "seconds": seconds, **({"cases": cases} if cases else {})})
     if code == BROKEN or code in (126, 127) and _missing(cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env):
         raise questions.Stuck(f"模块 {name} 的{LABEL[kind]}命令报告环境坏了，不是代码的问题：\n{text[-1500:]}", scope="global")
     return ok, text, False, timed_out
