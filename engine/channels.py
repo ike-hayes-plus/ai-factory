@@ -44,34 +44,37 @@ def _grab(path: Path, mode: int = fcntl.LOCK_EX):
         return None
 
 
-def _ahead(queue: Path, me: Path) -> set[str]:
-    """排在我前面、还活着的等待者要的通道。进程没了的排队记录顺手清掉。
-    排队记录的名字是“优先级 时间-进程号”：交付路径上的（工单、整批门禁）排在兜底的（每日检查）前面，同一级先来先跑。"""
-    out: set[str] = set()
-    for f in sorted(queue.glob("*.json")):
-        if f.name >= me.name:
-            break
+def waiting(queue: Path | None = None, low: bool = True) -> list[Path]:
+    """还活着的排队记录（不给目录是等构建通道的），先到的在前。进程没了的顺手清掉。low 是算不算兜底的（每日检查）。
+    记录的名字是“优先级 时间-进程号”：交付路径上的（工单、整批门禁）是 1，排在兜底的 2 前面，同一级先来先跑。"""
+    out = []
+    for f in sorted((queue or store.HOME / "channels" / "queue" / "build").glob("*.json")):
         # 开机以前排上的：进程号可能已经是别人的了，不能拿来判断
         if float(f.stem.split("-", 1)[0][1:]) < watchdog.booted() or not watchdog.alive(int(f.stem.rsplit("-", 1)[1])):
             f.unlink(missing_ok=True)
-            continue
-        out |= set(store.read_json(f) or [])
+        elif low or f.name.startswith("1"):
+            out.append(f)
     return out
+
+
+def _ahead(queue: Path, me: Path) -> set[str]:
+    """排在我前面的等待者要的通道。"""
+    return {p for f in waiting(queue) if f.name < me.name for p in store.read_json(f) or []}
 
 
 @contextmanager
 def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, queue: str = ""):
     """先来先跑：排在前面的人要的通道，后来的不抢；前面的人用不了的通道（整批的不用留给工单的那条），后来的照用。
     只靠抢锁的话，工单一张接一张地来，整批的可能一直轮不上。"""
-    waiting = store.HOME / "channels" / "queue" / (queue or paths[0].stem)
-    waiting.mkdir(parents=True, exist_ok=True)
+    line = store.HOME / "channels" / "queue" / (queue or paths[0].stem)
+    line.mkdir(parents=True, exist_ok=True)
     low = bool(job) and (store.load(project, "jobs", job) or {}).get("kind") == "daily"     # 兜底给交付让路
-    me = waiting / f"{2 if low else 1}{time.time():017.6f}-{os.getpid()}.json"
+    me = line / f"{2 if low else 1}{time.time():017.6f}-{os.getpid()}.json"
     store.write_json(me, [p.name for p in paths])
     held, since = None, 0.0
     try:
         while held is None:
-            taken = _ahead(waiting, me)
+            taken = _ahead(line, me)
             held = next(filter(None, map(_grab, (p for p in paths if p.name not in taken))), None)
             if held and STALLED in taken:       # 排在前面的在等内存或等换构件的：它没进去，后来的也不进
                 held.close()

@@ -21,7 +21,7 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
        "ignore", "affected", "common_names", "together", "prebuild", "uses", "limits", "rules_files",
-       "remote", "env", "setup", "discover", "containers", "read", "rules", "numbers", "defaults", "lookup", "interrupted"}
+       "remote", "env", "setup", "discover", "containers", "read", "rules", "numbers", "defaults", "lookup", "interrupted", "pages"}
 STEPS = {"build", "test", "quick", "full"}        # 能几个模块合成一次调用的步骤
 USES = {"project", "version", "modules"}
 RULES = {"paths", "file", "for"}
@@ -99,6 +99,8 @@ def parse(text: str) -> dict:
             problems.append("[[rules]] 每项写 paths（改到哪些路径）、file（规则文件），可选 for（给谁看：code、review、design，默认前两个）")
     if extra := set(raw.get("limits", {})) - LIMITS:
         problems.append(f"[limits] 不认识的项：{'、'.join(sorted(extra))}，能写的：{'、'.join(sorted(LIMITS))}")
+    if raw.get("pages") and not raw.get("run"):
+        problems.append("写了 pages 就要写 run：靠它把页面跑起来截图")
     if problems:
         raise ValueError("factory.toml：" + "；".join(problems))
     modules = {name: {"path": folder(m["path"]), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
@@ -118,7 +120,7 @@ def parse(text: str) -> dict:
     return {"main": raw.get("main", "main"), "modules": modules, "models": {**MODELS, **raw.get("models", {})},
             "run": raw.get("run", ""), "push": bool(raw.get("push", False)), "after_merge": raw.get("after_merge", ""),
             "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", ""), "runtime": raw.get("runtime", ""), "docs_index": str(raw.get("docs_index", "")),
-            "ignore": [str(p) for p in raw.get("ignore", [])], "affected": str(raw.get("affected", "")),
+            "ignore": [str(p) for p in raw.get("ignore", [])], "pages": [str(p) for p in raw.get("pages", [])], "affected": str(raw.get("affected", "")),
             "interrupted": [str(w) for w in raw.get("interrupted", []) if str(w).strip()],
             "common_names": [str(w) for w in raw.get("common_names", [])],
             "together": {k: str(v) for k, v in raw.get("together", {}).items() if v},
@@ -159,6 +161,8 @@ def _cycle(modules: dict) -> list[str]:
     return []
 
 
+TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)(test_[^/]*|conftest\.py)$|(Test|Tests|IT|_test|_unittest|_spec|\.test|\.spec|\.cy|\.e2e)\.[^/.]+$")       # 测试文件
+DATA = re.compile(r"\.(xml|json|toml|ya?ml|ini|cfg|conf|properties|lock|txt|csv|sql|html|css|scss|less|snap)$", re.I)       # 数据和配置，不是代码
 DOCS = (".md", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg")
 PAPERS = ("factory/requirements/", "factory/design/", "factory/skills/")       # 工厂写的需求、设计和项目自带的职责说明
 OWN = ("factory.toml", ".gitignore")       # 工厂自己的配置（命令算在指纹里）、忽略规则（只影响哪些文件算进来）
@@ -171,7 +175,7 @@ def matches(path: str, patterns) -> bool:
 
 def idle(cfg: dict, files: list[str]) -> list[str]:
     """配置里写了、主分支上却一个文件都对不上的路径：多半写错了，保护和规则其实没生效。"""
-    said = [("protected", p) for p in cfg["protected"]] + [("ignore", p) for p in cfg["ignore"]] + [("not_secret", p) for p in cfg["not_secret"]]
+    said = [("protected", p) for p in cfg["protected"]] + [("ignore", p) for p in cfg["ignore"]] + [("not_secret", p) for p in cfg["not_secret"]] + [("pages", p) for p in cfg["pages"]]
     said += [(f"模块 {n} 的 {k}", p) for n, m in cfg["modules"].items() for k in ("inputs", "sync_files") for p in m[k]]
     said += [("[[rules]] 的 paths", p) for v in cfg["rules"] for p in v["paths"]] + [("[[rules]] 的 file", v["file"]) for v in cfg["rules"]]
     said += [("[numbers]", p) for p in cfg["numbers"]] + [("rules_files", p) for p in cfg["rules_files"]]

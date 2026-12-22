@@ -24,10 +24,13 @@ def view(project: Path) -> dict:
     return {
         "project": str(project), "paused": bool(job.service().get("paused")), "lines": lines, "stopped": scheduler.overview(project), "notes": scheduler.notes(project),
         "auto": bool((store.read_json(store.state(project) / "settings.json") or {}).get("auto_recommend")),
-        "pending": [{k: r.get(k) for k in ("id", "title", "text", "clear", "unclear", "grants")} for r in reqs if r["state"] == "pending"],
+        "pending": [{k: r.get(k) for k in ("id", "title", "text", "clear", "unclear", "grants")} | {"paths": (r.get("ticket") or {}).get("allowed_paths") or []} for r in reqs if r["state"] == "pending"],
         "scenarios": {r["id"]: (store.state(project) / "scenarios" / f"{r['id']}.md").read_text(encoding="utf-8") for r in reqs if r["state"] == "pending"},
         "questions": [{k: q.get(k) for k in ("id", "title", "detail", "options", "recommend", "basis", "source", "reason", "cost", "reversible", "costs_money", "business",
                                              "batch", "requirement", "scope")} for q in questions.waiting(project)],
+        "standing": questions.kept(project),
+        "auto_answered": [{"id": q["id"], "owner": q["batch"] or q["requirement"], "title": q["title"], "choice": q["options"][q["choice"]]["label"], "reason": q["reason"]}
+                          for q in store.every(project, "questions") if q.get("by") == "auto"][-20:],
         "progress": records.progress(project, lines), "stats": records.summary(project),
         "withdrawable": [r["id"] for r in reqs if requirement.can_withdraw(project, r)],
         "delivered": [{"id": r["id"], "title": r.get("title", "")} for r in reqs if r["state"] == "delivered"],
@@ -42,14 +45,16 @@ def act(project: Path, what: str, body: dict) -> None:
             raise ValueError("需求不能是空的")
         requirement.submit(project, body["text"], str(body.get("redo") or ""))
     elif what == "confirm":
-        requirement.confirm(project, body["id"], body["answers"])
+        requirement.confirm(project, body["id"], body["answers"], [int(n) for n in body.get("always") or []])
     elif what == "withdraw":
         requirement.withdraw(project, body["id"])
     elif what == "answer":
         q = store.load(project, "questions", body["id"])
         if not q or q["state"] != "open" or not 0 <= int(body["choice"]) < len(q["options"]):
             raise ValueError("这个问题已经答过，或选项不对")
-        questions.answer(project, q["id"], int(body["choice"]), str(body.get("note") or ""))
+        questions.answer(project, q["id"], int(body["choice"]), str(body.get("note") or ""), always=bool(body.get("always")))
+    elif what == "forget":
+        questions.forget(project, str(body["text"]))
     elif what == "auto":
         store.update(store.state(project) / "settings.json", lambda s: s.update(auto_recommend=bool(body["on"])))
     elif what == "pause":

@@ -1,6 +1,8 @@
 """整批评审和需求整体检查（规格 5.1、5.2）：一批的工单全做完后评一次，只提阻断项，问题交回开发修，复审接着原会话；
 需求有多个批次的，全部合入后按验收场景整体检查一次。"""
 import re
+import zlib
+from collections import Counter
 from pathlib import Path
 
 import config
@@ -20,6 +22,31 @@ INLINE = 20000  # 改动不超过这么多字符的，直接放进提示
 def _running(job) -> str:
     return (f"用 `python3 {session.GATE} run` 把项目运行起来（跑的是项目配的 `{job.cfg['run']}`，最长 {gate.RUN_SECONDS // 60} 分钟，"
             f"{session.PATIENCE}），")
+
+
+SHOWN = ("运行完会列出页面截图：逐张用 Read 打开看，对照需求、设计和页面规范。"
+         "错位、遮挡、溢出、截断、状态缺了、文案不对的是阻断项。结论里加上 `\"shots\": [{\"file\": \"列出来的那个名字\", \"seen\": \"看到了什么\"}]`，每一张都要写。")
+
+
+def pages(job) -> bool:
+    """这一批改到了页面（项目配的 pages）。"""
+    return any(config.matches(f, job.cfg["pages"]) for f in git.batch_files(job.wt, job.cfg["main"]))
+
+
+def runs(job, batch: dict) -> bool:
+    """评审要不要把项目运行起来：需求的最后一批，和改到页面的。"""
+    return bool(job.cfg["run"] and (batch.get("final") or pages(job)))
+
+
+def _shots(job, d: dict) -> list[str]:
+    """改到页面的：截图有没有，是不是每一张都看过。"""
+    there = {f.relative_to(job.wt / gate.SHOTS).as_posix() for f in (job.wt / gate.SHOTS).rglob("*") if ASSET.search(f.name)}
+    said = {str(s.get("file") or "").removeprefix(gate.SHOTS + "/") for s in d.get("shots") or [] if isinstance(s, dict) and str(s.get("seen") or "").strip()} if isinstance(d.get("shots") or [], list) else set()
+    if not there:
+        return ["改到了页面，项目的 run 命令却没有把截图写到 FACTORY_SHOTS：看不到页面，不能算通过"]
+    names = Counter(Path(f).name for f in there)
+    left = sorted(f for f in there if f not in said and not (names[Path(f).name] == 1 and Path(f).name in said))      # 不同目录里重名的，要写带目录的
+    return [f"这些截图还没写看到了什么（shots）：{'、'.join(left[:20])}"] if left else []
 
 
 def _ticket(t: dict) -> str:
@@ -60,12 +87,12 @@ def _prompt(job, batch: dict) -> str:
         f"契约：{batch['contract']}" if batch.get("contract") else "",
         f"工单和验收标准：\n{tickets}",
         f"验收场景（开发看不到，按它核对做对了没有）：\n{_listed(mine)}" if mine else "",
-        _extra(job), _tests(job, batch), _undone(job, batch),
+        _extra(job), _tests(job, batch), _undone(job, batch), _gaps(job, batch),
         f"这一批的内容后来被别的需求改过，也要符合它的验收场景；两边冲突的以它为准：\n{_listed(others)}" if others else "",
         f"这一批被需求 {batch['stop']} 叫停了，只留下做完的工单。验收场景里属于没做的那部分已经由 {batch['stop']} 接手，不算这一批的问题。" if batch.get("stop") else "",
         questions.decided(batch),
-        "这是这个需求的最终核对。" + _running(job) + "照它的输出和验收场景核对。"
-        if batch.get("final") and job.cfg["run"] else "",
+        ("这是这个需求的最终核对。" if batch.get("final") else "这一批改到了页面。") + _running(job) + "照它的输出和验收场景核对。" if runs(job, batch) else "",
+        SHOWN if pages(job) and job.cfg["run"] else "",
     ] if p)
 
 
@@ -75,15 +102,59 @@ def _undone(job, batch: dict) -> str:
     return "设计说确认的需求里这几条不用做，核对理由成不成立，不成立的是阻断项：\n" + "\n".join(f"- {k}：{why}" for k, why in said.items()) if said else ""
 
 
+def _gaps(job, batch: dict) -> str:
+    """小需求没有单独挑漏：由评审对照用户的原话查。"""
+    r = store.load(job.project, "requirements", batch.get("requirement", "")) or {}
+    return (f"这是小需求，没有单独挑漏，由你查：对照用户的原话，确认的条目和验收场景漏没漏必须有的情况（边界、出错、和现有行为冲突）。"
+            f"漏了、代码也没处理的是阻断项，quote 照抄原话里对应的那句。用户的原话：\n{r['text']}") if r.get("ticket") else ""
+
+
+MILD = " 没有变松："
+OLD = "旧测试."      # 动过的已有测试、构建配置各算一条，编号这样打头、后面跟文件名算出的数
+
+
+def _kept(job) -> dict[str, str]:
+    """本批改过或删掉过原有内容的已有测试、标准结果和构建配置：每个文件一条，评审要各举一段证据说明没有变松。只新增的不算。"""
+    rows = [line.split("\t") for line in git.sh(job.wt, "diff", "--numstat", "--no-renames", "--diff-filter=MD", f"{job.cfg['main']}...HEAD")[1].splitlines()]
+    old = [f for _, gone, f in (r for r in rows if len(r) == 3) if gone != "0" and (config.TEST_FILE.search(f) or gate.SNAPSHOT.search(f) or gate.BUILD_CONFIG.search(f))]
+    return {f"{OLD}{zlib.crc32(f.encode())}": f"{f}{MILD}期望值、准备的数据、标准结果、跑哪些测试，改了的都有需求或契约要求" for f in sorted(old)}
+
+
+MUTED = re.compile(r"\bnoqa\b|eslint-disable|stylelint-disable|@SuppressWarnings|@SuppressFBWarnings|NOSONAR|NOPMD|@ts-(ignore|expect-error|nocheck)|type:\s*ignore|//\s*nolint|CHECKSTYLE[.:]\s*OFF"
+                   r"|#!?\[allow\(|pylint:\s*disable|@Suppress\(|coverage:\s*ignore|pragma: no cover|istanbul ignore|c8 ignore", re.I)
+CHECKER = re.compile(r"(^|/)(\.?(eslint|stylelint|prettier|editorconfig|ruff|flake8|pylint|golangci|clippy|rustfmt|checkstyle|pmd|spotbugs|ktlint|detekt|swiftlint)[^/]*|tsconfig[^/]*\.json)$|(^|/)\.github/", re.I)
+ASSET = re.compile(r"\.(png|jpe?g|gif|svg|webp|ico|woff2?|ttf|otf|eot|mp[34]|wav|pdf)$", re.I)
+
+
+def _watched(job) -> list[str]:
+    """容易混过去、又不一定错的改动，点名让评审看：新关掉的检查，动过的检查脚本和规则配置，新增的素材。"""
+    span, out, muted, at = f"{job.cfg['main']}...HEAD", [], [], ""
+    for line in git.sh(job.wt, "diff", "-U0", "--no-renames", span)[1].splitlines():
+        if line.startswith("+++ "):
+            at = line[4:].removeprefix("b/")
+        elif line.startswith("+") and MUTED.search(line):
+            muted.append(f"{at} 新关掉了检查：{line[1:].strip()[:160]}")
+    commands = "\n".join([*(m[k] for m in job.cfg["modules"].values() for k in ("build", "test", "quick", "full", "lint")), *job.cfg["together"].values(), job.cfg["scope"], job.cfg["affected"], job.cfg["run"]])
+    for row in git.sh(job.wt, "diff", "--name-status", "--no-renames", span)[1].splitlines():
+        how, _, f = row.partition("\t")
+        if CHECKER.search(f) or f.rsplit("/", 1)[-1] in re.findall(r"[\w.-]+\.\w+", commands):
+            out.append(f"{f} 是检查用的脚本或规则配置，{'新加的' if how == 'A' else '动过'}")
+        elif how == "A" and ASSET.search(f):
+            out.append(f"{f} 是新增的素材：来源和许可要说得清")
+    out.sort(key=lambda w: w.endswith("说得清"))
+    out += muted
+    return out[:40] + ([f"另有 {len(out) - 40} 处没列出，看改动时一并留意"] if len(out) > 40 else [])
+
+
 def _tests(job, batch: dict) -> str:
-    """最容易拿来糊弄门禁的：本批动过的已有测试、架构接手时改的断言、补登记的文件。评审逐个核对，不能拿它当借口放宽测试、扩大范围。"""
-    old = [f for f in git.sh(job.wt, "diff", "--name-only", "--no-renames", "--diff-filter=MD", f"{job.cfg['main']}...HEAD")[1].splitlines()
-           if gate.TEST_FILE.search(f) or gate.SNAPSHOT.search(f) or gate.BUILD_CONFIG.search(f)]
+    """最容易拿来糊弄门禁的：架构接手时改的断言和契约、补登记的文件、关掉的检查。评审逐个核对，不能拿它当借口放宽测试、扩大范围。"""
     rows, more = batch.get("changed_tests") or [], [c for t in batch["tickets"] for c in t.get("claimed") or []]
     parts = [("架构接手时改了这些已有测试的断言，逐个核对理由成不成立、新断言是不是和原来一样严；不成立的是阻断项：\n"
             + "\n".join(f"- {r['file']}：{r['why']}" for r in rows)) if rows else "",
-             "本批动过或删掉了这些已有的测试和构建配置，逐个看改动，测试有没有变松：准备的数据、提前返回、吞掉断言的异常、换掉用例、少跑测试。没有依据地变松是阻断项：\n"
-             + "\n".join(f"- {f}" for f in old) if old else "",
+             "本批动过这些已有的测试和构建配置，逐个看改动、各举一段现在的原文（整个删掉的写 gone）。没有依据地变松是阻断项：改期望值迁就代码、提前返回、吞掉断言的异常、换掉用例、少跑测试：\n"
+             + _listed(kept) if (kept := _kept(job)) else "",
+             "下面这些也要看：没有正当理由关掉检查、放宽规则的，和来路不明的素材、依赖，是阻断项：\n" + "\n".join(f"- {w}" for w in watched) if (watched := _watched(job)) else "",
+             f"架构接手时改过契约，核对只是纠正笔误和自相矛盾，没有改变业务规则、对外接口和数据含义；改变了的是阻断项：{batch['contract_changed']}" if batch.get("contract_changed") else "",
              "开发或架构补登记了这些工单漏列的文件，逐个核对是不是完成工单必须改的；顺手改的是阻断项：\n"
              + "\n".join(f"- {c['file']}：{c['why']}" for c in more) if more else ""]
     return "\n\n".join(p for p in parts if p)
@@ -122,7 +193,7 @@ def _same(proofs: dict[str, list[dict]], items: dict[str, str]) -> list[str]:
     for k, ps in proofs.items():
         for p in ps:
             what = evidence.flat(p.get("quote") or p.get("gone") or p.get("ran"))
-            if not what or ".A" in k or k not in items:       # 用户的回答说的常是场景里的同一件事
+            if not what or ".A" in k or k.startswith(OLD) or k not in items:       # 用户的回答说的常是场景里的同一件事
                 continue
             where = (".S" in k, p.get("file"))        # 核对过的，行号是原文真正开始的那一行
             other = next((x for w, q, x in seen if w == where and (q in what or what in q) and items[x] != items[k]), "")
@@ -133,10 +204,10 @@ def _same(proofs: dict[str, list[dict]], items: dict[str, str]) -> list[str]:
 
 
 def _flaws(job, d: dict, items: dict[str, str], needed: set[str], given: str, base: str, later: dict[str, set[str]], ran: tuple[int, str] | None = None,
-           runs: bool = False) -> list[str]:
+           runs: bool = False, shown: bool = False) -> list[str]:
     """评审的结论站不站得住：needed 里每一条都要么有核对得上的证据、要么列成了阻断项；阻断项指的位置和条文要真有。
     given 是交给评审的全部文字，引用的条文在里面找。base 是改动从哪里算起。later 见 _waived。
-    runs 是这一轮必须把项目运行起来，ran 是最近一次运行的（退出码, 输出），没运行是 None。"""
+    runs 是这一轮必须把项目运行起来，shown 是还要逐张看页面截图，ran 是最近一次运行的（退出码, 输出），没运行是 None。"""
     if not isinstance(d.get("blocking"), list) or not isinstance(d.get("checked"), list):
         return ["blocking、checked 都是列表，没有阻断项 blocking 就给空列表"]
     out, blocked = [], _grounded(d["blocking"], items)
@@ -144,6 +215,8 @@ def _flaws(job, d: dict, items: dict[str, str], needed: set[str], given: str, ba
         out.append("还没把项目运行起来：照提示里的命令运行，看过输出再下结论")
     elif runs and ran[0] and not blocked:
         out.append(f"项目运行没成功（退出码 {ran[0]}），不能算通过：是代码的问题就列成阻断项，不是的再运行一次")
+    elif shown and ran and not blocked:
+        out += _shots(job, d)
     for b in blocked:
         if b.get("file") and (why := evidence.wrong_place(job.wt, job.cfg["main"], b["file"], b.get("missing") is True)):
             out.append(f"阻断项“{b['problem'][:40]}”指的位置不对：{why}")
@@ -161,6 +234,9 @@ def _flaws(job, d: dict, items: dict[str, str], needed: set[str], given: str, ba
                 why = "用户已经答过这一条以哪个为准，照用户的决定核对" if k in answered else "wrong 只用在验收场景上"
             else:
                 why = evidence.unproved(job.wt, p, base, ran[1] if ran and not ran[0] else "")
+                f = items[k].split(MILD)[0] if k.startswith(OLD) else ""
+                if not why and f and (job.wt / f).is_file() and str(p.get("file") or "").rsplit(":", 1)[0] != f:      # 搬走了、删了的，引搬到的地方或写 gone
+                    why = f"要引 {f} 自己现在的原文"
             if why:
                 out.append(f"{k} 没核对清楚：{why}")
     return out + _same({k: ps for k, ps in proofs.items() if k in needed}, items)
@@ -169,7 +245,7 @@ def _flaws(job, d: dict, items: dict[str, str], needed: set[str], given: str, ba
 def _grounded(blocking: list, items: dict[str, str]) -> list[dict]:
     """写明了问题和违反哪一处的才是阻断项。违反的是哪一条，统一成条目的编号。"""
     def item(said: str) -> str:
-        m = re.match(r"〔?([\w-]+\.[SA]?\d+)", said)
+        m = re.match(r"〔?([\w-]+\.[SA]?\d+)", said)       # 验收场景、验收标准、动过的旧测试
         return m[1] if m and m[1] in items else said
     return [{**b, "violates": item(b["violates"].strip())} for b in blocking
             if isinstance(b, dict) and str(b.get("problem") or "").strip() and isinstance(b.get("violates"), str) and b["violates"].strip()]
@@ -194,7 +270,7 @@ def _verdict(job, prompt: str, resume: str, step: str, name: str, runs: bool, it
         return None if code is None or not log.is_file() else (code, log.read_text(encoding="utf-8", errors="replace"))
 
     data, sid, why = session.ask(
-        job.wt, prompt, resume=resume, check=lambda d: _flaws(job, d, items, needed, given, base, later, ran(), runs),
+        job.wt, prompt, resume=resume, check=lambda d: _flaws(job, d, items, needed, given, base, later, ran(), runs, step == "review" and runs and pages(job)),
         skill="review", models=job.cfg["models"], tools=session.READ_ONLY + ([f"Bash(python3 {session.GATE} run:*)"] if runs else []),
         limit=records.limit(job.project, step), env={"FACTORY_PROJECT": str(job.project), "FACTORY_JOB": job.id,
                                                      "FACTORY_BATCH" if step == "review" else "FACTORY_REQUIREMENT": name},
@@ -229,11 +305,13 @@ def _held(job, rv: dict, items: dict[str, str], later: dict[str, set[str]]) -> d
     moved = {n for f in touched for n in config.users(job.cfg, f)}
 
     def stands(k: str, p: dict) -> bool:
+        if k.startswith(OLD) and items[k].partition(" 没有变松")[0] in touched:
+            return False
         if p.get("later"):
             return _waived(p, k, later)
         file = evidence.place(job.wt, p.get("file"))[0]
         n = config.owner(job.cfg, file)
-        still = gate.TEST_FILE.search(file) or not touched or n and not moved & ({n} | config.upstream(job.cfg, {n}))
+        still = config.TEST_FILE.search(file) or not touched or n and not moved & ({n} | config.upstream(job.cfg, {n}))
         return bool(p.get("file") and file not in touched and still) and not evidence.unproved(job.wt, p, job.cfg["main"])
     return {k: ps for k, ps in (rv.get("checked") or {}).items() if k in items and all(stands(k, p) for p in ps)}
 
@@ -260,7 +338,7 @@ def _moved(job, rv: dict) -> str:
 
 def _review(job, batch: dict, rv: dict) -> dict:
     """评一轮。复审接着上一轮的会话，接不上就换新会话从头评。返回新的评审状态。"""
-    head, runs = git.sh(job.wt, "rev-parse", "HEAD")[1], bool(batch.get("final") and job.cfg["run"])
+    head, start = git.sh(job.wt, "rev-parse", "HEAD")[1], runs(job, batch)
     job.beat(f"评审第 {rv.get('round', 0) + 1} 轮")
     data, why = None, ""
     # 上次已经通过、整批门禁没过由架构修过的：只看修的这部分，别的上次评过
@@ -278,14 +356,14 @@ def _review(job, batch: dict, rv: dict) -> dict:
         items |= theirs
         for x in undone(r):
             later[x] = later.get(x, set()) | set(theirs)
-    items |= mine
+    items |= mine | _kept(job)
     later |= _settled([batch])
     how, held = {"items": items, "later": later, "base": job.cfg["main"]}, _held(job, rv, items, later)
     if rv.get("session"):
         data, sid, why = _verdict(job, (fixed or f"开发改完了，改动是 `git diff {rv.get('head')}..HEAD`。只核对上一轮的问题改好没有、修改有没有带来新的阻断项，"
-                                  "不重新通读。") + (f"\n\n{tests}\n\n" if tests else "") + "按同样的格式给结论。", rv["session"], "review", batch["id"], runs, held=held, given=fresh, **how)
+                                  "不重新通读。") + (f"\n\n{tests}\n\n" if tests else "") + (_running(job) + "这一轮也要。" + (SHOWN if pages(job) else "") if start else "") + "按同样的格式给结论。", rv["session"], "review", batch["id"], start, held=held, given=fresh, **how)
     if data is None:
-        data, sid, why = _verdict(job, fresh + (f"\n\n{fixed}" if fixed else ""), "", "review", batch["id"], runs, held=held if fixed else {}, **how)
+        data, sid, why = _verdict(job, fresh + (f"\n\n{fixed}" if fixed else ""), "", "review", batch["id"], start, held=held if fixed else {}, **how)
     if data is None:
         raise questions.Stuck(f"评审没有给出能读的结论：{why}")
     return {**rv, **data, "round": rv.get("round", 0) + 1, "session": sid, "head": head}

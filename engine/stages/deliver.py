@@ -10,7 +10,7 @@ import git
 import questions
 import records
 import store
-from stages import design, develop, review
+from stages import design, develop, requirement, review
 
 PUSHES = 3      # 推送被拒（远程比本地新）最多重来几次
 AFTER_MERGE_SECONDS = 1800      # 合入后命令最长跑多久
@@ -24,12 +24,10 @@ class Early:
         git.clean(job.wt)       # 门禁验的要是提交了的内容：上次接手到一半断了留下的改动先撤掉
         self.head = git.sh(job.wt, "rev-parse", "HEAD")[1]
         store.change(job.project, "jobs", job.id, {"concurrent": True})
-        files = git.batch_files(job.wt, job.cfg["main"])
 
         def run() -> None:
             try:
-                self.result = gate.check(job.project, job.wt, files, whole=True, full=True, wide=wide(job), job=job.id,
-                       assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
+                self.result = _gate(job, full=True)
             except Exception as e:      # noqa: BLE001 —— 交给等它的那一边抛出
                 self.error = e
         self.thread = threading.Thread(target=run, daemon=True)
@@ -47,10 +45,7 @@ class Early:
     def failed(self) -> str:
         """等它跑完，没过的返回报的错。"""
         self.wait()
-        if not self.result or self.result[0]:
-            return ""
-        text = self.result[1]
-        return text + develop.blame(self.job, git.batch_files(self.job.wt, self.job.cfg["main"]), text)
+        return "" if not self.result or self.result[0] else self.result[1]
 
     def quiet(self) -> None:
         """等它跑完，出的错不管：调用方自己已经在出错退出了。"""
@@ -65,10 +60,10 @@ class Early:
         return self.result if self.result and git.sh(self.job.wt, "rev-parse", "HEAD")[1] == self.head else None
 
 
-def start(job, final: bool = False) -> Early | None:
+def start(job) -> Early | None:
     """额度够用时整批门禁和评审同时开始（规格 1.2：额度够用先缩短时间）；可能不够时先门禁、过了再评审，没过就省下这一轮评审。
-    final 是需求的最后一批：评审要把项目跑起来（run）核对，和门禁在同一个工作间里会抢端口和产物，不同时跑。"""
-    return None if records.tight() or final and job.cfg["run"] else Early(job)
+    评审要把项目跑起来核对的，和门禁在同一个工作间里会抢端口和产物，不同时跑。"""
+    return None if records.tight() or review.runs(job, store.load(job.project, "batches", job.target)) else Early(job)
 
 
 def wide(job) -> bool | None:
@@ -77,28 +72,38 @@ def wide(job) -> bool | None:
     return said[-1] if said else None
 
 
+def _gate(job, full: bool = False) -> tuple[bool, str]:
+    """跑一次整批门禁。full 是合入前那一次，变基后再验不跑完整检查。"""
+    batch = store.load(job.project, "batches", job.target)
+    tried = (batch.get("gate_fixes" if full else "rebase_fixes") or {}).get("count", 0)
+    return develop.gated(job, git.batch_files(job.wt, job.cfg["main"]), not tried, whole=True, full=full, wide=wide(job), assertions=gate.allowed(batch, key="assertions"))
+
+
+def _again(job, field: str, text: str, doing: str) -> int:
+    """整批的门禁没过、要去修之前记一次：同一个错连续出现、或修满次数的抛出 Stuck。返回这是第几次。"""
+    tried = store.load(job.project, "batches", job.target).get(field) or {}
+    count, sig = tried.get("count", 0), develop.signature(text)
+    if count >= develop.FIXES or sig == tried.get("last"):
+        raise questions.Stuck(f"{doing}没过，{'同一个错连续出现' if sig == tried.get('last') else f'架构修了 {count} 次'}：\n{gate.clip(text, 4000)}")
+    store.change(job.project, "batches", job.target, {field: {"count": count + 1, "last": sig}})
+    return count + 1
+
+
 def verified(job, doing: str, early: Early | None = None) -> bool:
-    """整批门禁：本批改到的模块和依赖它们的模块，指纹没变的都会跳过。
+    """整批门禁：本批改到的模块和用到了改动的下游，指纹没变的都会跳过。
     没过的交给架构修，它改过代码就返回 False：要重新评审。和开发修错一样（结构 7.10）最多 develop.FIXES 次，
     同一个错连续出现的不等次数用完就进待决策池；一次没过就找用户的话，整批门禁一批常要过好几轮，批次会一直搁着等人。"""
     job.beat(doing)
     done = early.take() if early else None      # 先等同时跑的门禁跑完，再动工作间
     if done is None:
         git.clean(job.wt)       # 工单都提交了，还有没提交的只能是上次接手到一半断了的：重来
-        done = gate.check(job.project, job.wt, git.batch_files(job.wt, job.cfg["main"]), whole=True, full=True, wide=wide(job), job=job.id,
-                       assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
+        done = _gate(job, full=True)
     ok, text = done
     if ok:
         return True
-    text += develop.blame(job, git.batch_files(job.wt, job.cfg["main"]), text)
-    tried = store.load(job.project, "batches", job.target).get("gate_fixes") or {}
-    count, sig = tried.get("count", 0), develop.signature(text)
-    if count >= develop.FIXES or sig == tried.get("last"):
-        why = "同一个错连续出现" if sig == tried.get("last") else f"架构修了 {count} 次"
-        raise questions.Stuck(f"{doing}没过，{why}：\n{gate.clip(text, 4000)}")
+    _again(job, "gate_fixes", text, doing)
     # 先作废评审结论再改：改完没来得及记账就断了，也不会把没评审过的代码合进去
     store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
-    store.change(job.project, "batches", job.target, {"gate_fixes": {"count": count + 1, "last": sig}})
     design.rescue(job, f"{doing}没过：\n{text}", f"{job.target}: 修整批门禁")
     return False
 
@@ -112,21 +117,14 @@ def _rebased(job, base: str) -> bool:
     for _ in range(develop.FIXES + 1):
         job.beat("变基后再验")
         git.clean(job.wt)       # 架构合冲突时新建又没提交的文件不算：合进去的只有提交了的
-        ok, text = gate.check(job.project, job.wt, git.batch_files(job.wt, main), whole=True, wide=wide(job), job=job.id,
-                       assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
+        ok, text = _gate(job)
         if ok:
             if review.unchanged(job):
                 return True
             store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
             return False
-        text += develop.blame(job, git.batch_files(job.wt, main), text)
-        fixes = store.load(job.project, "batches", job.target).get("rebase_fixes") or {}
-        tried, sig = fixes.get("count", 0), develop.signature(text)
-        if tried >= develop.FIXES or sig == fixes.get("last"):
-            why = "同一个错连续出现" if sig == fixes.get("last") else f"当场修了 {tried} 次"
-            raise questions.Stuck(f"变基到 {main} 后整批门禁没过，{why}：\n{gate.clip(text, 4000)}")
-        store.change(job.project, "batches", job.target, {"rebase_fixes": {"count": tried + 1, "last": sig}})
-        design.rescue(job, f"本批整批门禁已经通过，变基到新的 {main} 后没过（第 {tried + 1} 次当场修）。多半是合冲突留下的，"
+        n = _again(job, "rebase_fixes", text, f"变基到 {main} 后整批门禁")
+        design.rescue(job, f"本批整批门禁已经通过，变基到新的 {main} 后没过（第 {n} 次当场修）。多半是合冲突留下的，"
                            f"或主分支新进来的改动和本批对不上：新进来的看 `git log -p {base}..{main}`，本批的看 `git diff {main}...HEAD`。"
                            "两边的功能都保留，同类问题在本批改过的文件里一并查一遍。\n" + text, f"{job.target}: 变基后修整批门禁")
     raise AssertionError("走不到：上面要么返回、要么抛出")
@@ -169,7 +167,7 @@ def _after_merge(job) -> str:
     log = store.state(job.project) / "logs" / f"after_merge-{job.id}.log"
     wt = git.pinned(job.project, "after_merge", job.cfg["main"])      # 刚合入的内容，不是主目录里用户正在改的
     # 这批改了哪些文件、哪些模块：命令可以只装改到的构件，不用每批全量装一遍。
-    # 记账前断过、不知道改了什么的（旧作业没记下），两个变量都不给，命令照全量处理
+    # 记账前断过、不知道改了什么的（换了新作业，那边没记下），两个变量都不给，命令照全量处理
     files = (store.load(job.project, "jobs", job.id) or {}).get("merged_files")
     env = {**os.environ, "FACTORY_BATCH": job.target}
     if files is not None:
@@ -193,7 +191,13 @@ def run(job, early: Early | None = None) -> tuple[bool, str, str]:
     early 是和评审同时跑的整批门禁，代码没再动过就用它的结果。"""
     if not verified(job, "整批门禁", early):
         return False, "", ""
-    return land(job, lambda base: _rebased(job, base))
+    done, pushing, notice = land(job, lambda base: _rebased(job, base))
+    if old := store.load(job.project, "batches", job.target).get("inherited"):
+        fixing = "、".join(sorted({r for m, r in requirement.mending(job.project).items() if m in old}))
+        notice = "；".join(n for n in (notice, f"模块 {'、'.join(old)} 有主分支上本来就没过的检查，没算在这一批头上" + (f"，由 {fixing} 修" if fixing else "")) if n)
+    if changed := store.load(job.project, "batches", job.target).get("contract_changed"):
+        notice = "；".join(n for n in (notice, f"架构接手时改正过设计文档：{changed}") if n)
+    return done, pushing, notice
 
 
 def land(job, verified=lambda base: True) -> tuple[bool, str, str]:

@@ -145,7 +145,7 @@ def source() -> Path:
         return FACTORY
 
 
-SANDBOX = shutil.which("sandbox-exec")      # macOS 自带；别的系统上没有，命令不隔离（规格 5.6）
+SANDBOX = "/usr/bin/sandbox-exec"      # macOS 自带（规格 5.6）
 # 容器引擎的入口：连得上它，就能把任何目录挂进容器里读写，等于没有沙箱
 CONTAINERS = ("/var/run/docker.sock", "~/.docker/run", "~/.colima", "~/.orbstack", "~/.rd", "~/.lima", "~/.local/share/containers")
 UNSANDBOXABLE = 71      # sandbox-exec 套不上（已经在别的沙箱里）时的退出码
@@ -156,11 +156,6 @@ def jail(project: Path, own: Path, readable=(), containers: bool = False) -> lis
     工厂的状态目录（验收场景、别的会话的日志）和工厂自己的代码不许碰，项目主目录和别的工作间不许写，主目录下的凭据不许读；
     own 是它自己的工作间（都在状态目录里），连同它的 git 目录随便读写；readable 是工厂交给它读的文件。
     主目录下只有工具放缓存的位置（点开头的、config.WRITABLE）写得了。依赖仓库要联网、主目录以外的不限，只有工厂自己的页面、没声明要用（containers）的容器引擎连不上。"""
-    if not SANDBOX:     # 这台机器没有沙箱：用户在这台机器上明说同意了才不隔离跑（factory unsandboxed on），不悄悄降级
-        if (store.HOME / "unsandboxed").is_file():
-            return []
-        raise questions.Stuck("这台机器上没有 sandbox-exec，项目命令（开发写的代码）没法隔离：不隔离的话，测试能读到验收场景和主目录下的凭据。"
-                              "确认要不隔离跑，运行 factory unsandboxed on", scope="global")
     real = lambda p: os.path.realpath(str(p))
     state, own = real(store.state(project)), real(own)
     params = {"P": real(project), "S": state, "F": real(source()), "O": own, "U": real(Path.home())}
@@ -207,24 +202,25 @@ def execute(project: Path, job: str, command: str, cwd: Path, env: dict, limit: 
     """在自己的进程组里、套着沙箱（jail，own 是它能写的目录）跑一条项目命令，输出写进 log。返回 (退出码, 用了几秒, 是不是超时停掉的)。
     跑的期间作业没有别的动静：告诉看门狗最晚什么时候该有，进程记进作业的子进程；这段时间不算进会话的时限。
     超时连它起的进程一起停掉。沙箱套不上的抛出 Stuck：不能悄悄不隔离就跑。"""
-    started = time.time()
+    started = time.monotonic()        # 电脑睡着的时间不算
     readable = [env[k] for k in ("FACTORY_CHANGED", "FACTORY_LAST_FAILURE") if env.get(k)]
-    containers = False
-    env = {"FACTORY_ROOT": str(own), "FACTORY_WORKTREE": own.name, **env}
+    containers, setup = False, ""
+    env = {"FACTORY_ROOT": str(own), **env}
     try:        # 项目配的环境（env）和每条命令前先跑的（setup，比如 eval "$(mise env)"）：后台服务拿不到终端里激活的环境
         cfg = config.committed(project)
-        env, command = {**env, **cfg["env"]}, f"{cfg['setup']}\n{command}" if cfg["setup"] else command
+        env, setup = {**env, **cfg["env"]}, cfg["setup"]
         containers = cfg["containers"]
     except (OSError, ValueError):
         pass
     prefix = jail(project, own, readable, containers)
+    command = f"{setup}\nset -o pipefail\n{command}"      # 管道里前面的没过就是没过：只看最后一段的话，mvn test | tail 永远算通过
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "w") as out:
         p = subprocess.Popen([*prefix, "bash", "-c", command], cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
                              start_new_session=True, preexec_fn=(lambda: os.nice(10)) if heavy else None)
         if job:
             store.change(project, "jobs", job, lambda j: j.update(
-                deadline=time.time() + limit + 60, building={"since": started, "pid": p.pid, "session": env.get("FACTORY_SESSION", "")},
+                deadline=time.time() + limit + 60, building={"since": time.time(), "pid": p.pid, "session": env.get("FACTORY_SESSION", "")},
                 children=watchdog.living(j.get("children", [])) + [p.pid]))
         timed_out = False
         try:
@@ -239,10 +235,10 @@ def execute(project: Path, job: str, command: str, cwd: Path, env: dict, limit: 
                 pass
             p.wait()
         code = p.returncode if code is None else code
-    seconds = round(time.time() - started)
+    seconds = round(time.monotonic() - started)
     if job:
         store.change(project, "jobs", job, lambda j: j.update(building=None, waited=j.get("waited", 0) + seconds))
-    if prefix and code == UNSANDBOXABLE and "sandbox_apply" in log.read_text(encoding="utf-8", errors="replace")[:2000]:
+    if code == UNSANDBOXABLE and "sandbox_apply" in log.read_text(encoding="utf-8", errors="replace")[:2000]:
         raise questions.Stuck("项目命令套不上沙箱（工厂是不是跑在别的沙箱里？），不能不隔离就跑开发写的代码：换个不在沙箱里的终端装服务", scope="global")
     return code, seconds, timed_out
 
@@ -252,7 +248,7 @@ _RUNTIMES: dict[str, str] = {}      # 运行环境命令 → 它的输出；一�
 
 
 def broken(command: str, wt: Path, cwd: Path, code: int, text: str, what: str) -> None:
-    """命令报告环境坏了（退出码 75）、或命令本身就找不到的：抛出 Stuck。让谁改代码都没用，全部停下；75 的先自己重试几次。"""
+    """命令报告环境坏了（退出码 75）、或命令本身就找不到的：抛出 Stuck。让谁改代码都没用；75 的先自己重试几次。"""
     if code == BROKEN or code in (126, 127) and _missing(command, wt, cwd):
         raise questions.Stuck(f"{what}报告环境坏了，不是代码的问题：\n{text[-1500:]}", scope="global", passing=code == BROKEN)
 
@@ -310,7 +306,7 @@ def _find_project(wt: Path) -> Path:
 def _quiet(command: str, wt: Path) -> subprocess.CompletedProcess:
     """在工作间里、沙箱里跑一条查询用的命令，和别的项目命令用同样的环境（env、setup；setup 自己打的字不算进输出）。"""
     project = _project(wt)
-    env, line = {**os.environ, "FACTORY_ROOT": str(wt), "FACTORY_WORKTREE": wt.name}, command
+    env, line = {**os.environ, "FACTORY_ROOT": str(wt)}, command
     try:
         cfg = config.committed(project)
         env, line = {**env, **cfg["env"]}, f"{{ {cfg['setup']}\n}} >/dev/null 2>&1\n{command}" if cfg["setup"] else command
@@ -363,8 +359,15 @@ def _passed(project: Path, wt: Path, cfg: dict, name: str, kind: str, changed, u
     if kind == "build":
         fp, built = fingerprint(wt, cfg, name, kind), (store.read_json(_products(wt)) or {}).get(name)
         return built == fp or upstream and built == fp + UPSTREAM
+    if cfg.get("fresh"):        # 要看现在的环境（gate.original）：以前的通过不算
+        return False
     done = lambda k: bool((store.read_json(_proof(project, name, k, fingerprint(wt, cfg, name, k, changed))) or {}).get("ok"))
     return done(kind) or kind == "quick" and (done("test") or done("full"))       # 整套测试、完整检查过了的内容，快测不用再跑
+
+
+def passed(project: Path, wt: Path, cfg: dict, name: str, kind: str, changed) -> bool:
+    """同样的内容以前过没过这一步，不管 fresh。"""
+    return _passed(project, wt, {**cfg, "fresh": False}, name, kind, _seen(cfg, name, kind, changed))
 
 
 def _proof(project: Path, name: str, kind: str, fp: str) -> Path:
@@ -439,12 +442,23 @@ def _skip(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, ch
     return True, "", True, False
 
 
+def _silent(wt: Path, cfg: dict, name: str) -> bool:
+    """模块配了测试报告、也有测试文件，却一份带用例的报告都没有（以前留下的也没有：增量构建没重写的不算）。"""
+    m = cfg["modules"][name]
+    return bool(m["reports"]) and not _cases(wt / m["path"], m["reports"], 0) and any(
+        config.TEST_FILE.search(f) and not config.DATA.search(f) and not f.lower().endswith(config.DOCS) for f in _git(wt, "ls-files", "--cached", "--others", "--exclude-standard", "--", m["path"] or ".").splitlines())
+
+
 def _settle(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, changed, allow, baseline: bool, upstream: bool,
             ok: bool, text: str, started: float, fp: str, seconds: int, wait: int, timed_out: bool, retry: bool, whole: bool, together: bool = False):
     """一个模块跑完以后：比测试用例、记账、记通过。返回 (通过, 输出)。"""
     cases = _cases(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started) if kind in ("test", "quick", "full") else {}
+    if kind in ("test", "quick", "full"):
+        store.write_json(_ran(project, wt, name, kind, job), sorted({c.split("#")[0] for c in cases}))
     if baseline and kind == "test" and cases:
         store.write_json(_baseline(project, name), cases)
+    if ok and not cases and kind in ("test", "full") and _silent(wt, cfg, name):
+        ok, text = False, text + "\n\n命令退出码是 0，可配置的测试报告（reports）里一个用例都没有：测试没真跑起来，或 reports 的路径写错了"
     if ok and cases and (lost := _lost(project, name, cases, allow)):
         ok, text = False, text + "\n\n" + _lost_text(lost)
     # 命令自己往模块里写了 git 不忽略的文件：下次指纹对不上，同样的代码每次都白跑。记下来，报表里提示项目把生成物加进 .gitignore
@@ -456,14 +470,35 @@ def _settle(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, 
         store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp + (UPSTREAM if upstream else "")})
     if ok and not (kind == "build" and upstream):       # 只为下游构建的可能跳过了检查插件，不算它自己通过
         store.write_json(_proof(project, name, kind, fp),
-                         {"ok": True, "at": store.now(), "job": job, "seconds": seconds, **({"cases": cases} if cases else {})})
+                         {"ok": True, **({"cases": cases} if cases else {})})
     return ok, text
 
 
+# 各种工具都这么报的环境问题。代码写错了也可能报出这几句，所以只拿来决定要不要再跑一次、要不要到主分支上现跑一次比（develop.blame）
+ENVIRONMENT = re.compile(r"Connection refused|ECONNREFUSED|UnknownHostException|ENOTFOUND|Could not resolve host|Temporary failure in name resolution"
+                         r"|No space left on device|ENOSPC|Cannot connect to the Docker daemon|Could not find a valid Docker environment|Too many open files|EMFILE"
+                         r"|Address already in use|EADDRINUSE")
+
+
 def _interrupted(cfg: dict, code: int | None, text: str) -> bool:
-    """没过是因为机器忙、测试进程被停掉（项目在 interrupted 里写了这时会打的字样）：和被系统结束的一样，独占着再跑一次，不当成代码错。
-    构建工具常把测试进程被停掉包成普通的没过，退出码看不出来。"""
-    return code != 0 and any(w in text for w in cfg["interrupted"])
+    """没过是因为机器忙、测试进程被停掉（项目在 interrupted 里写了这时会打的字样），或像是环境的问题：和被系统结束的一样，
+    独占着再跑一次，不当成代码错。构建工具常把测试进程被停掉包成普通的没过，退出码看不出来。"""
+    return code != 0 and (bool(ENVIRONMENT.search(text)) or any(w in text for w in cfg["interrupted"]))
+
+
+def _ran(project: Path, wt: Path, name: str, kind: str, job: str) -> Path:
+    return store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}-{wt.name}.ran.json"
+
+
+def ran(project: Path, wt: Path, name: str, label: str, job: str) -> list[str]:
+    """这个作业在这个工作间里最近一次跑这一步（label 是报错里的叫法），测试报告里有哪些类的用例；没配报告的是空的。"""
+    return store.read_json(_ran(project, wt, name, next(k for k, v in LABEL.items() if v == label), job)) or []
+
+
+def _before(project: Path, name: str, kind: str, job: str, fp: str) -> tuple[Path, dict]:
+    """同一个作业里，同样的内容这一步以前没过的记录（没有是空的）和它放在哪。"""
+    f = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}-{fp[:12]}.failed.json"
+    return f, store.read_json(f) or {}
 
 
 FAILED_LINE = re.compile(r"^FACTORY-FAILED (\S+)\s*$", re.M)
@@ -481,7 +516,7 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
         seen = _seen(cfg, n, kind, changed)
         if (hit := _skip(project, wt, cfg, n, kind, job, seen, allow, upstream)) is not None:
             results[n] = hit
-        else:
+        elif not _before(project, n, kind, job, fingerprint(wt, cfg, n, kind, seen))[1]:       # 没过过的由 run 处理
             todo.append(n)
     if len(todo) < 2:
         return results
@@ -493,7 +528,7 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
     listing = log.with_suffix(".changed")
     store.write_text(listing, "".join(f"{f}\n" for f in sorted(set().union(*picked.values()))))
     env = {**os.environ, "FACTORY_MODULES": " ".join(todo), "FACTORY_PATHS": " ".join(cfg["modules"][n]["path"] or "." for n in todo),
-           "FACTORY_ROLE": "upstream" if upstream else "verify", "FACTORY_WORKTREE": wt.name, "FACTORY_ROOT": str(wt),
+           "FACTORY_ROLE": "upstream" if upstream else "verify", "FACTORY_ROOT": str(wt),
            "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES)),
            **({"FACTORY_CHANGED": str(listing)} if kind in PICKED else {})}
     if kind == "build":
@@ -516,6 +551,7 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
     for n in failed:
         results[n] = (*_settle(project, wt, cfg, n, kind, job, picked[n], allow, baseline, upstream, False, text, started, fps[n],
                                share, wait, False, False, heavy, together=True), False, False)
+        store.write_json(_before(project, n, kind, job, fps[n])[0], {"final": False, "text": results[n][1]})
     return results
 
 
@@ -524,19 +560,25 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     """跑一个模块的构建（build）、整套测试（test）、快测（quick）、合入前完整检查（full）或静态检查（lint）。返回 (通过, 输出, 是不是跳过的, 是不是超时停掉或被系统结束的)。
     FACTORY_FINGERPRINT 是这个模块连同上游内容和这条命令的指纹：别的工作间构建过同样内容的，构建命令可以按它取回产物，不用重编。
     heavy 是整批的：只用一部分构建通道、降低优先级，给工单的让路。changed 是这次要验的改动，命令从 FACTORY_CHANGED 指的文件里读得到；
-    同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。retry 是有意原样再跑（超时、不稳定），报表不算白跑。命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。
+    同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。retry 是有意原样再跑（超时、不稳定），报表不算白跑。命令报告环境坏了的抛出 Stuck：让谁改代码都没用。
+    同一个作业里同样的内容没过的，再来只独占着重跑一次（过了是测试不稳定），还没过就直接给上次的输出，不一遍遍地跑。
     模块配了测试报告（reports）的，测试跑完比用例：原来通过的用例少了或被跳过，算没过（allow 是工单写明要改的旧测试）；
     baseline 是每日检查在主分支上跑的，整套测试的用例记成以后比的依据。"""
     changed = _seen(cfg, name, kind, changed)
     if (hit := _skip(project, wt, cfg, name, kind, job, changed, allow, upstream)) is not None:
         return hit
     fp = fingerprint(wt, cfg, name, kind, changed)
+    said, before = _before(project, name, kind, job, fp)
+    if before.get("final"):
+        store.write_json(_ran(project, wt, name, kind, job), before.get("ran") or [])
+        return False, before["text"], True, False
+    asked, retry = retry, retry or bool(before)
     queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
     log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
     listing, failed = log.with_suffix(".changed"), log.with_suffix(".failed")
     store.write_text(listing, "".join(f"{f}\n" for f in sorted(changed)))
     # 只有快测和完整检查拿改动清单：整套测试（test）要跑全，它的通过记录是每日兜底跳过的依据，按改动挑着跑的话兜底就失效了
-    env = {**os.environ, "FACTORY_FINGERPRINT": fp, "FACTORY_WORKTREE": wt.name, "FACTORY_MODULE": name, "FACTORY_ROOT": str(wt),
+    env = {**os.environ, "FACTORY_FINGERPRINT": fp, "FACTORY_MODULE": name, "FACTORY_ROOT": str(wt),
            "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES)), "FACTORY_ROLE": "upstream" if upstream else "verify",
            **({"FACTORY_CHANGED": str(listing)} if kind in PICKED else {}),
            **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
@@ -554,5 +596,13 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     timed_out = timed_out or code in KILLED or _interrupted(cfg, code, text)
     ok, text = _settle(project, wt, cfg, name, kind, job, changed, allow, baseline, upstream, code == 0, text, started, fp,
                        seconds, round(started - queued), timed_out, retry, heavy)
-    failed.unlink(missing_ok=True) if ok else shutil.copy(log, failed)
+    if ok:
+        failed.unlink(missing_ok=True)
+        said.unlink(missing_ok=True)
+        if before and not asked:
+            records.add(project, step="flaky", module=name, kind=kind, job=job)
+    else:
+        shutil.copy(log, failed)
+        if not timed_out and code != 0:     # 命令过了、只是用例比原来少的不记：工单补写了要改的旧测试，再验就过
+            store.write_json(said, {"final": retry or light, "text": text, "ran": store.read_json(_ran(project, wt, name, kind, job)) or []})
     return ok, text, False, timed_out

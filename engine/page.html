@@ -47,7 +47,7 @@
   <header>
     <h1>软件工厂</h1>
     <select id="project" title="项目"></select>
-    <label class="inline" title="打开后，待决策问题自动按推荐处理：同一个问题最多 2 次；撤不回的、要花钱的、影响业务结果而项目文档没写的，仍然等你"><input type="checkbox" id="auto"> 我不在，按推荐定</label>
+    <label class="inline" title="打开后，待决策问题自动按推荐处理：同一个问题最多 2 次，一批合计最多 6 次；撤不回的、要花钱的、影响业务结果的，一律等你"><input type="checkbox" id="auto"> 我不在，按推荐定</label>
     <button class="plain" id="pause"></button>
   </header>
   <div id="banner"></div>
@@ -65,6 +65,7 @@
 
   <h2>待决策问题池<small>不急，有空集中处理；等着的批次先搁置，别的照常做</small></h2>
   <div id="questions"></div>
+  <div id="decided"></div>
 
   <h2>进度和交付</h2>
   <div class="card" id="overall"></div>
@@ -128,11 +129,35 @@ function draw(id, data, render) {
   $(id).replaceChildren(...render(data));
 }
 
+// “以后都照此办”的勾选框：勾了的记进长期决定，以后的需求不再问
+function keepBox(boxes) {
+  const label = el("label", null, "inline"), box = el("input");
+  box.type = "checkbox";
+  boxes.push(box);
+  label.append(box, " 以后都照此办");
+  return label;
+}
+
+function decidedCard([standing, auto]) {
+  const card = el("div", null, "card");
+  if (standing.length) {
+    card.append(el("h3", "以后都照此办的"));
+    standing.forEach(text => {
+      const row = el("div", null, "row"), drop = el("button", "删掉", "plain");
+      drop.onclick = () => post("forget", { text });
+      row.append(el("span", text), drop);
+      card.append(row);
+    });
+  }
+  if (auto.length) card.append(el("h3", "按推荐替你定的（不同意的，重新提一条需求说明怎么改）"), list(auto.map(q => `${q.id} ${q.owner}：${q.title} → ${q.choice}（${q.reason}）`)));
+  return standing.length || auto.length ? [card] : [];
+}
+
 function pendingCard(r, scenarios) {
   const card = el("div", null, "card");
   card.append(el("h3", `${r.id} ${r.title}`), el("p", r.text, "soft"));
   if (r.clear.length) card.append(el("div", "理解无歧义的："), list(r.clear));
-  const inputs = [];
+  const inputs = [], always = [];
   r.unclear.forEach(u => {
     const box = el("div", null, "ask"), title = el("div", `${u.point}：${u.question}`);
     title.append(el("span", "有歧义", "tag hot"));
@@ -141,13 +166,14 @@ function pendingCard(r, scenarios) {
     input.type = "text";
     input.value = u.answer || u.recommend;        // 撤回来重新确认的，先填上次的回答
     inputs.push(input);
-    box.append(title, el("div", `推荐：${u.recommend}（${u.reason}）。照推荐就不用改，要别的直接改下面这一格。`, "soft"), input);
+    box.append(title, el("div", `推荐：${u.recommend}（${u.reason}）。照推荐就不用改，要别的直接改下面这一格。`, "soft"), input, keepBox(always));
     card.append(box);
   });
   if (r.grants.length) card.append(el("div", "确认即授权："), list(r.grants.map(g => `${g.what}（${g.why}）${(g.paths || []).length ? "：" + g.paths.join("、") : ""}`)));
+  if (r.paths.length) card.append(el("div", "小需求，确认后直接开工，只许改：" + r.paths.join("、")));
   card.append(el("div", "做完后按这些场景验收："), el("pre", scenarios, "soft"));
   const ok = el("button", "确认，开工");
-  ok.onclick = () => post("confirm", { id: r.id, answers: inputs.map(i => i.value) });
+  ok.onclick = () => post("confirm", { id: r.id, answers: inputs.map(i => i.value), always: always.flatMap((b, i) => b.checked ? [i] : []) });
   const row = el("div", null, "row");
   row.append(ok, el("span", "不对的话，在上面重新提一条需求说明要改什么。", "soft"));
   card.append(row);
@@ -176,10 +202,10 @@ function questionCard(q, first) {
   const note = el("input");
   note.type = "text";
   note.placeholder = "补充说明（可不填）";
-  const ok = el("button", "就这么定");
-  ok.onclick = () => post("answer", { id: q.id, choice: +card.querySelector("input[type=radio]:checked").value, note: note.value });
+  const ok = el("button", "就这么定"), always = [];
+  ok.onclick = () => post("answer", { id: q.id, choice: +card.querySelector("input[type=radio]:checked").value, note: note.value, always: always.some(b => b.checked) });
   const row = el("div", null, "row");
-  row.append(note, ok);
+  row.append(note, ...(q.basis === "没有依据" ? [] : [keepBox(always)]), ok);      // 只能“处理好了，重试”的，没有以后可言
   card.append(row);
   return card;
 }
@@ -201,6 +227,8 @@ async function refresh() {
   draw("pending", [s.pending, s.scenarios], ([ps, sc]) => ps.length ? ps.map(p => pendingCard(p, sc[p.id])) : [el("p", "没有要确认的需求", "soft")]);
   draw("questions", [s.questions, s.stopped.answer_first], ([qs, first]) => qs.length ? qs.map(q => questionCard(q, first)) : [el("p", "没有要你决定的问题", "soft")]);
 
+  draw("decided", [s.standing, s.auto_answered], decidedCard);
+
   const o = s.progress.overall, bar = el("div", null, "bar"), fill = el("i");
   fill.style.width = (o.total ? 100 * o.done / o.total : 0) + "%";
   bar.append(fill);
@@ -218,7 +246,9 @@ async function refresh() {
   const withdraw = id => {
     if (!s.withdrawable.includes(id)) return "";
     const b = el("button", "撤回", "plain");
-    b.title = "还没开工：撤回到待确认需求池，改了回答再确认";
+    const pending = s.pending.some(r => r.id === id);
+    if (pending) b.textContent = "不做了";
+    b.title = pending ? "这条需求不做了" : "还没开工：撤回到待确认需求池，改了回答再确认";
     b.onclick = () => post("withdraw", { id });
     return b;
   };

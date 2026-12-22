@@ -12,7 +12,7 @@ import store
 BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60, "lint": 5 * 60}      # 没有历史时的起步值，秒；没列的步骤是 40 分钟；finish 是一批写完到合入（评审、门禁、合入）
 
 
-STEPS = {"requirement": "需求", "critic": "挑漏", "design": "设计", "ticket": "写代码", "inherited": "写代码时碰到主分支的旧问题", "review": "评审", "rescue": "架构接手", "resolve": "合冲突",
+STEPS = {"requirement": "需求", "critic": "挑漏", "design": "设计", "ticket": "写代码", "review": "评审", "rescue": "架构接手", "resolve": "合冲突",
          "apply": "落实决定", "check": "整体检查", "build": "构建", "test": "整套测试", "quick": "快测", "full": "完整检查", "lint": "静态检查"}     # 给用户看的叫法
 KINDS = {"requirement": "需求", "design": "设计", "batch": "批次", "apply": "落实决定", "check": "整体检查", "daily": "每日检查"}       # 作业的叫法
 BUILDS = ("build", "test", "quick", "full", "lint")

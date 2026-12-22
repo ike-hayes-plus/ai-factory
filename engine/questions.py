@@ -81,8 +81,45 @@ def retry(project: Path) -> None:
             answer(project, q["id"], 0, by="retry")
 
 
-def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user") -> dict:
-    """记下答案，把等它的批次或需求放开。批次的答案要改文件的，等落实后再放开。"""
+def keep(project: Path, text: str) -> None:
+    """用户说以后都照此办的：记进长期决定，后面每个需求的理解和设计都带上，不再问同样的事。"""
+    store.update(store.state(project) / "settings.json", lambda s: s.update(
+        standing=[t for t in s.get("standing") or [] if t.split(" → ")[0] != text.split(" → ")[0]] + [text]))      # 同一个问题后来改了主意的，换掉旧的
+
+
+def forget(project: Path, text: str) -> None:
+    """删掉一条长期决定（文字和 kept 列出的一样）。"""
+    def edit(s: dict) -> None:
+        s["standing"] = [t for t in s.get("standing") or [] if t != text]
+        for where, files in (s.get("wide") or {}).items():
+            s["wide"][where] = {f: w for f, w in files.items() if _scope(where, f, w) != text}
+    store.update(store.state(project) / "settings.json", edit)
+
+
+def _scope(where: str, file: str, wide: bool) -> str:
+    return f"{'每日检查' if where == 'daily' else '整批门禁'}碰到改了 {file} → {'验全部模块' if wide else '只验改到的模块'}"
+
+
+def kept(project: Path) -> list[str]:
+    """用户能看能删的全部长期决定：给会话看的（told），和门禁自己照着办的验证范围。"""
+    s = store.read_json(store.state(project) / "settings.json") or {}
+    return [*(s.get("standing") or []), *(_scope(where, f, w) for where, files in (s.get("wide") or {}).items() for f, w in files.items())]
+
+
+def told(project: Path) -> str:
+    """长期决定写成给会话看的一段话；没有就是空串。"""
+    lines = (store.read_json(store.state(project) / "settings.json") or {}).get("standing") or []
+    return "用户以前定下、以后都照此办的，照着做、不再问；这次的原话和它冲突的，列成有歧义的问用户：\n" + "\n".join(f"- {t}" for t in lines) if lines else ""
+
+
+def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user", always: bool = False) -> dict:
+    """记下答案，把等它的批次或需求放开。批次的答案要改文件的，等落实后再放开。always 是以后都照此办。"""
+    q = store.load(project, "questions", qid) if always else {}
+    q = {} if q.get("basis") == "没有依据" else q       # 只能“处理好了，重试”的，没有以后可言
+    if q.get("where"):      # 要不要验全部模块：以后改到这些文件，门禁直接照办
+        store.update(store.state(project) / "settings.json", lambda s: s.setdefault("wide", {}).setdefault(q["where"], {}).update({f: q["options"][choice]["wide"] for f in q["files"]}))
+    elif q:
+        keep(project, f"{q['title']} → {q['options'][choice]['label']}" + (f"：{note}" if note.strip() else ""))
     return _apply(project, store.change(project, "questions", qid, {"state": "answered", "choice": choice, "note": note, "by": by, "answered": store.now()}))
 
 
@@ -99,8 +136,6 @@ def _apply(project: Path, q: dict) -> dict:
         store.change(project, "requirements", rid, lambda r: granted in r.setdefault("grants", []) or r["grants"].append(granted))
     if q.get("daily") and "wide" in option:      # 每日检查要不要验全部模块：下回检查按它定
         store.update(store.state(project) / "daily.json", lambda d: d.update(wide=option["wide"], date=""))
-    if option.get("always"):        # 以后改到这些文件都照此办
-        store.update(store.state(project) / "settings.json", lambda s: s.setdefault("wide", {}).setdefault(option["where"], {}).update({f: option["wide"] for f in option["always"]}))
     if q["batch"]:
         def edit(b: dict) -> None:
             if by == "retry":       # 不是用户的决定：不记，修错的次数也不重新算

@@ -1,5 +1,5 @@
 # 工厂的项目配置，放在项目根目录、提交进主分支。只有 main 和模块要写，其余用到再打开。
-# 各生态（Maven、Gradle、pnpm、Python、Go、Rust）照抄就能用的写法在同目录的 EXAMPLES.md。
+# 各生态（Maven、Gradle、pnpm、Python、Go、Rust）照抄就能用的写法，在工厂目录的 templates/EXAMPLES.md。
 
 main = "main"
 
@@ -8,7 +8,9 @@ main = "main"
 # remote = "origin"
 # after_merge = "bash tools/publish.sh"    # 每批合入后，在停在主分支的专用工作间里跑（比如把新构件装给别的项目用）。
 #                                  # 拿得到 FACTORY_BATCH、FACTORY_CHANGED、FACTORY_MODULES；后两个没给的按全量处理。没成只提醒，不撤回
-# run = "bash run.sh"              # 评审最终核对时用：起服务、照验收场景自检、打出结果、收掉服务再退出，9 分钟内跑完
+# run = "bash run.sh"              # 评审核对时用（需求的最后一批，和改到页面的）：起服务、照验收场景自检、打出结果、收掉服务再退出，9 分钟内跑完
+# pages = ["web/src/pages/**"]     # 哪些文件是页面，要和 run 一起配。改到它们的每一批都跑上面的 run，它要把改到的页面和各种状态的截图写进
+#                                  # FACTORY_SHOTS 目录，评审逐张看。改到哪些文件用 git diff main...HEAD 查
 
 # ---------- 环境 ----------
 # runtime = "node -v"              # 输出运行环境的版本，只打版本号。换了版本，以前的通过不再沿用
@@ -36,8 +38,8 @@ main = "main"
 # ignore = [".github/"]            # 不影响任何模块的文件。* 不跨目录，** 跨
 # scope = "bash tools/scope.sh"    # 改到不属于任何模块的文件（根构建配置）时影响哪些模块。读 FACTORY_CHANGED，
 #                                  # 一行一个模块名，说不清输出 all。不配就停下问你
-# affected = "bash tools/affected.sh"      # 整批门禁里哪些下游要跑测试，读写同上。不配的按下游有没有提到改过的文件名判断：
-#                                  # 按包、按路径引用的语言（Go、Python）搜不准，要配
+# affected = "bash tools/affected.sh"      # 哪些下游用到了改动、要一起验，读写同上。不配的按下游有没有提到改过的文件名和
+#                                  # 里面声明的名字判断；靠反射、字符串拼名字引用的搜不到，要配
 # common_names = ["models"]        # 按文件名判断下游时不拿来搜的常见名
 # prebuild = false                 # 上游不用先构建（Cargo、Go 自己会编依赖）
 # discover = "bash tools/modules.sh"       # 从构建工具读出模块和依赖：{"模块名": {"path": "目录", "deps": [...]}}。
@@ -62,12 +64,14 @@ main = "main"
 # 命令在模块目录里、沙箱里执行。写命令时守住这几条：
 # - 自测、工单门禁和整批门禁跑的是 lint、build、quick。合入前会拦的都放进来，写代码的当场就能改。
 # - 一次报全：几种检查、全部测试都跑完再退出。关键的报错放在输出最后，写明期望什么、实际什么、怎么改。
+# - 命令在 bash 里跑，管道里任何一段没过都算没过。`| head -1` 会掐断前面的命令，取第一行用 `| sed -n 1p`。
 # - 环境的问题（容器没起、连不上依赖）用退出码 75，工厂自己重试，不让开发改代码。
 # - 写出的产物、报告放进 .gitignore，不然同样的代码下次还要重跑。源码删了，旧产物也要清掉。
 # - 几条线同时跑：并行数用 FACTORY_CPUS，端口和库名用 FACTORY_LANE 错开，本地仓库放在工作间里。
 # - 脚本放在本仓库里。
 # 命令拿得到 FACTORY_ROOT（工作间）、FACTORY_MODULE；构建和测试另有 FACTORY_FINGERPRINT（同样内容可以按它取回产物）、
-# FACTORY_LAST_FAILURE（上次没过的输出，合成一次调用的没有）；FACTORY_ROLE=upstream 是只为下游构建，可以跳过检查插件。
+# FACTORY_LAST_FAILURE（上次没过的输出），合成一次调用时这两个没有；
+# 命令里有管道的，哪一段没过都算没过（接 head 会让前面的提前断开，也算没过）；FACTORY_ROLE=upstream 是只为下游构建，可以跳过检查插件。
 # sync、quick、full 拿得到 FACTORY_CHANGED（装着改到的文件的清单，一行一个）；test 没有，它要跑全。
 
 # [defaults]                       # 各模块都一样的写在这里，模块里写了的以模块为准
@@ -85,7 +89,7 @@ test = "make test"                 # 整套测试：每日检查跑；没配 qui
 # sync = "make fmt"                # 整理：格式化、更新锁文件、生成代码。门禁前自动跑，写出的一起提交
 # sync_files = ["app.lock"]        # 整理命令写到模块目录外的文件
 # inputs = ["tools/gen/**"]        # 模块目录外、只影响它的文件
-# reports = "build/reports/*.xml"  # 测试报告（JUnit XML）：原来通过的用例少了就拦下
+# reports = "build/reports/*.xml"  # 测试报告（JUnit XML）：原来通过的用例少了，或 test、full 一个用例都没跑，都拦下
 # checks = true                    # 它是检查别的模块的（架构规则、接口兼容），deps 里的改了它就跟着跑。自测会先构建那些模块
 # business = true                  # 管钱、权限这类业务规则的模块：它的问题都由你定，“按推荐定”不自动处理
 # limit = 3600                     # 每条命令最长几秒，默认按以往用时算

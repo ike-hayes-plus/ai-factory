@@ -9,21 +9,21 @@
     factory pause | resume     暂停：不派新活，在跑的做完手上这一步停下
     factory budget <上限> <起算时刻>   每周花费上限，折合美元；起算时刻是周额度哪天几点重置，如 "2026-12-21 12:00"。到了上限停下，重置后自动接着做
     factory budget off         不设上限
-    factory unsandboxed on|off 没有沙箱的机器上，同意（或撤回同意）不隔离跑项目命令
-    factory notify <命令> | off   有新的事等你时运行这条命令（要说的话在环境变量 FACTORY_MESSAGE 里）；不配就不通知
+    factory notify <命令> | off   有新的事等你、或整个停下时运行这条命令（要说的话在环境变量 FACTORY_MESSAGE 里）；不配就不通知
     factory open               在浏览器里打开页面（地址里带着口令，直接输网址读不到内容）
     factory verify             把主分支的全部模块验一遍（全量，慢），没过的替你提修复需求
     factory modules            按项目的 discover 命令写出 factory.toml 里还没有的模块段，照抄进去
     factory status
     factory submit <需求> [--redo <已交付的需求编号>]   提一条需求；--redo 表示它是回头改那个已交付的需求
     factory todo               等你处理的：待确认的需求、待决定的问题
-    factory confirm <需求编号> [回答 ...]   确认需求。有歧义的按顺序一条一个回答，不写或写 - 的按推荐
-    factory answer <问题编号> <第几个选项，从 0 数> [补充说明]
+    factory confirm <需求编号> [回答 ...] [--always 1,3]   确认需求。有歧义的按顺序一条一个回答，不写或写 - 的按推荐；--always 是第几条以后都照此办
+    factory answer <问题编号> <第几个选项，从 0 数> [补充说明] [--always]   --always 表示以后都照此办
+    factory standing [--drop <第几条，从 0 数>]   以后都照此办的决定，和按推荐替你定的
     factory withdraw <需求编号>   撤回还没开工的需求，改了回答再确认；待确认的撤回就是不做了
     factory auto on|off        我不在，按推荐定：撤不回的、花钱的、业务规则仍然等你
     factory report             哪个模块的构建和测试慢、钱花在哪一步、评审最常指出什么
 
-submit、todo、confirm、answer、withdraw、auto、report、verify、modules 针对当前目录所在的项目；不在项目里就是登记的第一个。submit 到 auto 这几个要后台服务在运行。
+submit、todo、confirm、answer、standing、withdraw、auto、report、verify、modules 针对当前目录所在的项目；不在项目里就是登记的第一个。submit 到 auto 这几个要后台服务在运行。
 factory 命令由 install 放到 ~/.local/bin；没装服务时用 python3 engine/cli.py 代替。
 """
 import hashlib
@@ -45,6 +45,7 @@ import config
 import git
 import job
 import records
+import resources
 import scheduler
 import store
 import web
@@ -108,8 +109,6 @@ def _release() -> Path:
 
 
 def install() -> str:
-    if sys.platform != "darwin":
-        return "自动安装只支持 macOS；别的系统用自己的服务管理器运行：python3 " + str(ENGINE / "scheduler.py")
     if subprocess.run(["python3", "-c", "import tomllib"], env={**os.environ, **_service_env()}, stderr=subprocess.DEVNULL).returncode != 0:
         raise ValueError("PATH 里的 python3 低于 3.11，会话自测要用它：把 3.11 以上的放到 PATH 前面再装")
     (store.HOME / "logs").mkdir(parents=True, exist_ok=True)
@@ -161,18 +160,6 @@ def uninstall() -> str:
     PLIST.unlink(missing_ok=True)
     LAUNCHER.unlink(missing_ok=True)
     return "后台服务已卸载。在跑的作业会把手上这一批做完；项目里的状态都还在"
-
-
-def unsandboxed(args: list[str]) -> str:
-    """没有沙箱的机器上，用户明说同意不隔离跑项目命令（结构 7.11）。"""
-    f = store.HOME / "unsandboxed"
-    if args == ["on"]:
-        store.write_text(f, time.strftime("%Y-%m-%d %H:%M") + " 用户同意不隔离跑项目命令\n")
-        return "这台机器上项目命令不隔离跑了：开发写的测试能读到验收场景和主目录下的凭据"
-    if args == ["off"]:
-        f.unlink(missing_ok=True)
-        return "恢复成没有沙箱就停下"
-    return __doc__
 
 
 def budget(args: list[str]) -> str:
@@ -228,6 +215,7 @@ def todo() -> str:
         lines += [f"{r['id']} 需求待确认：{r['title']}", *(f"  - {c}" for c in r["clear"])]
         lines += [f"  有歧义 {i}：{u['point']}——{u['question']}\n    推荐：{u['recommend']}（{u['reason']}）" for i, u in enumerate(r["unclear"], 1)]
         lines += [f"  确认即授权：{g['what']}（{g['why']}）{'：' + '、'.join(g['paths']) if g.get('paths') else ''}" for g in r["grants"]]
+        lines += [f"  小需求，确认后直接开工，只许改：{'、'.join(r['paths'])}"] if r["paths"] else []
         lines += ["  验收场景：", *(f"    {line}" for line in s["scenarios"][r["id"]].splitlines()), f"  确认：factory confirm {r['id']}" + " <回答>" * len(r["unclear"])]
     for q in s["questions"]:
         lines += [f"{q['id']} {q['batch'] or q['requirement'] or '全局'}：{q['title']}", *(f"  {line}" for line in q["detail"].splitlines())]
@@ -241,19 +229,35 @@ def confirm(rid: str, answers: list[str]) -> str:
     r = next((r for r in _api("state")["pending"] if r["id"] == rid), None)
     if not r:
         return f"{rid} 不在待确认"
+    at = answers.index("--always") if "--always" in answers else len(answers)
+    always = [int(n) - 1 for n in ",".join(answers[at + 1:]).split(",") if n]
+    if not all(0 <= n < len(r["unclear"]) for n in always):
+        raise ValueError(f"--always 写第几条有歧义的（1 到 {len(r['unclear'])}），几条用逗号隔开")
+    answers = answers[:at]
     given = answers + ["-"] * (len(r["unclear"]) - len(answers))
-    _api("confirm", {"id": rid, "answers": [u["recommend"] if a == "-" else a for u, a in zip(r["unclear"], given)]})
+    _api("confirm", {"id": rid, "answers": [u["recommend"] if a == "-" else a for u, a in zip(r["unclear"], given)], "always": always})
     return f"{rid} 已确认，开始做了"
 
 
-def answer(qid: str, choice: str, note: str) -> str:
-    _api("answer", {"id": qid, "choice": int(choice), "note": note})
+def answer(qid: str, choice: str, words: list[str]) -> str:
+    _api("answer", {"id": qid, "choice": int(choice), "note": " ".join(w for w in words if w != "--always"), "always": "--always" in words})
     return f"{qid} 已回答"
 
 
+def standing(args: list[str]) -> str:
+    s = _api("state")
+    kept = s["standing"]
+    if args[:1] == ["--drop"]:
+        _api("forget", {"text": kept[int(args[1])]})
+        return f"不再照此办：{kept[int(args[1])]}"
+    auto = ["按推荐替你定的：", *(f"  {q['id']} {q['owner']}：{q['title']} → {q['choice']}（{q['reason']}）" for q in s["auto_answered"])] if s["auto_answered"] else []
+    return "\n".join([*(f"{n}. {t}" for n, t in enumerate(kept)), *auto]) or "还没有以后都照此办的决定"
+
+
 def withdraw(rid: str) -> str:
+    dropped = any(r["id"] == rid for r in _api("state")["pending"])
     _api("withdraw", {"id": rid})
-    return f"{rid} 已撤回到待确认"
+    return f"{rid} 不做了" if dropped else f"{rid} 已撤回到待确认"
 
 
 def auto(switch: str) -> str:
@@ -307,7 +311,8 @@ def status() -> str:
     lines = ["打开页面：factory open", records.over_budget() or ("已暂停" if job.paused() else "运行中（服务没装或没启动时什么都不会做）")]
     for p in scheduler.projects():
         working = [j for j in store.every(p, "jobs") if j["state"] == "running"]
-        lines.append(f"{p}：{len(working)} 个作业在跑。{_verified(p)}" + "".join(f"\n  提醒：{n}" for n in scheduler.notes(p))
+        done = records.progress(p, resources.capacity())["requirements"]
+        lines.append(f"{p}：{len(working)} 个作业在跑。{_verified(p)}" + "".join(f"\n  {r['id']} {r['title']}：工单 {r['done']} / {r['total']}" + (f"，约剩 {max(1, round(r['left'] / 60))} 分钟" if r["left"] else "") for r in done if r["state"] not in ("delivered", "withdrawn")) + "".join(f"\n  提醒：{n}" for n in scheduler.notes(p))
                      + "".join(f"\n  {j['id']} {records.KINDS[j['kind']]} {j['target']}：{j.get('doing', '')}" for j in working))
     return "\n".join(lines)
 
@@ -330,9 +335,9 @@ def main(argv: list[str]) -> int:
         job.service(paused=cmd == "pause")
     elif cmd == "notify" and args:
         job.service(notify="" if args == ["off"] else " ".join(args))
-    elif cmd in ("submit", "todo", "confirm", "answer", "withdraw", "auto"):
+    elif cmd in ("submit", "todo", "confirm", "answer", "withdraw", "auto", "standing"):
         run = {"submit": lambda: submit(args), "todo": todo, "confirm": lambda: confirm(args[0], args[1:]), "withdraw": lambda: withdraw(args[0]),
-               "answer": lambda: answer(args[0], args[1], " ".join(args[2:])), "auto": lambda: auto(args[0])}
+               "answer": lambda: answer(args[0], args[1], args[2:]), "auto": lambda: auto(args[0]), "standing": lambda: standing(args)}
         try:
             print(run[cmd]())
         except (ValueError, IndexError) as e:
@@ -342,8 +347,6 @@ def main(argv: list[str]) -> int:
         print(records.report(_here()) if _here() else "先登记项目：factory add <项目目录>")
     elif cmd == "budget" and args:
         print(budget(args))
-    elif cmd == "unsandboxed" and args:
-        print(unsandboxed(args))
     elif cmd == "open":
         print(open_page())
     elif cmd == "verify":

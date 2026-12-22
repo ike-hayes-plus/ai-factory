@@ -7,7 +7,7 @@
 
 ## 开始用
 
-要 macOS、Python 3.11 以上、git、已登录的 Claude Code 命令行（`claude`）。别的系统能在前台运行，没有沙箱时要你同意才跑。
+要 macOS、Python 3.11 以上、git、已登录的 Claude Code 命令行（`claude`）。
 
 ```bash
 python3 engine/cli.py install            # 装成后台服务，并放一个 factory 命令到 ~/.local/bin
@@ -15,9 +15,9 @@ factory add <项目目录>                    # 登记项目；没有 factory.to
 ```
 
 1. 改好 `factory.toml` 并提交，工厂自己接着开工。工作间是从主分支拉的干净副本，没有 `node_modules`、`.venv`：在 `setup` 或 `build` 里装依赖。照抄用的写法在 [templates/EXAMPLES.md](templates/EXAMPLES.md)；模块多的写好 `discover`，用 `factory modules` 生成。
-2. 运行 `factory verify` 把主分支完整验一遍：命令写错、缺依赖、以前就有的问题先暴露出来。之后才发现主分支本来就坏的，工厂另提一条修复需求，相关的批次等它修好再接着做。
+2. 运行 `factory verify` 把主分支完整验一遍：命令写错、缺依赖、以前就有的问题先暴露出来。之后才发现主分支本来就坏的，工厂另提一条修复需求等你确认，别的批次照常做。
 3. 运行 `factory open` 打开页面，用自己的话提需求。
-4. 工厂理解后放进“待确认需求池”，有歧义的逐条问你并给推荐，确认后开工。
+4. 工厂理解后放进“待确认需求池”，有歧义的逐条问你并给推荐，确认后开工。以后都一样的，勾上“以后都照此办”，不再问。
 5. 拿不准的事进“待决策问题池”，那一批先搁置，别的照做，有空再集中答。
 6. 每批评审和门禁通过后合入主分支，就算交付。
 

@@ -1,8 +1,10 @@
 """需求（规格 5.1、5.7）：理解用户的原话，分两类，写验收场景，挑漏；用户确认后才放行，没开工的可以撤回重新确认。"""
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import config
+import gate
 import git
 import questions
 import records
@@ -15,12 +17,19 @@ def submit(project: Path, text: str, redo: str = "") -> str:
     """提一条需求。redo 是它返工的已交付需求（交付了不符合预期、回头再改的），报表里按它数返工。"""
     if redo and (store.load(project, "requirements", redo) or {}).get("state") != "delivered":
         raise ValueError(f"{redo} 不是已交付的需求")
-    return store.create(project, "requirements", "R", {"text": text.strip(), "state": "new", "submitted": store.now(), "redo": redo})
+    _no_secret(text)
+    return store.create(project, "requirements", "R", {"text": text.strip(), "state": "new", "redo": redo})
 
 
-def _ask(job, skill: str, prompt: str, check) -> dict:
+def _no_secret(*texts: str) -> None:
+    """用户写的话会存进状态文件、提交进需求文档、交给每个会话：里面有密钥的不收。"""
+    if any(gate.SECRET.search(t.encode()) for t in texts):
+        raise ValueError("里面有像密钥的内容，会被写进需求文档提交进仓库：去掉再提，密钥放进环境变量或密钥文件")
+
+
+def _ask(job, skill: str, prompt: str, check, advise=None) -> dict:
     data, _, why = session.ask(
-        job.project, prompt, check=check, skill=skill, models=job.cfg["models"], tools=session.READ_ONLY, limit=records.limit(job.project, skill),
+        job.project, prompt, check=check, advise=advise, skill=skill, models=job.cfg["models"], tools=session.READ_ONLY, limit=records.limit(job.project, skill),
         env={"FACTORY_PROJECT": str(job.project), "FACTORY_REQUIREMENT": job.target},
         log=store.state(job.project) / "logs" / f"{job.target}-{skill}-{job.id}.log", beat=lambda doing, **more: job.beat(f"{records.STEPS[skill]} {doing}", **more),
         record=lambda ok, use: records.add(job.project, step=skill, requirement=job.target, ok=ok, **use))
@@ -55,25 +64,44 @@ def run(job) -> None:
             (bool(_new_modules(job, d.get("new_modules") or "")), _new_modules(job, d.get("new_modules") or "")),
             (not strings(d.get("depends", [])) or not set(d.get("depends", [])) <= earlier | set(elsewhere),
              f"depends 只能从比它早提的需求、用的别的项目还没交付的需求里选：{'、'.join(sorted(earlier) + sorted(elsewhere)) or '现在没有'}"),
-            (bool(d.get("depends")) and (r.get("repair") or d.get("repair")), "这是修主分支的需求，别的批次在等它，depends 只能是空列表"),
-        ) if bad]
+        ) if bad] or (design.ticket_flaws(here, d["ticket"], "ticket", job.target) + uncovered(d) if small(d) else [])
 
+    def small(d: dict) -> bool:
+        """一张工单就做完的小需求：需求职责给了工单，并且没有要问的、要授权的、要等的，不是返工，代码只动一个模块，不碰业务规则。"""
+        t, m = d.get("ticket"), set(d.get("modules") or [])
+        if not isinstance(t, dict) or d["unclear"] or d["grants"] or d.get("new_modules") or d.get("depends") or r.get("redo") or len(m) != 1:
+            return False
+        listed = lambda k: [str(v) for v in t[k]] if isinstance(t.get(k), list) else []
+        where = {p: config.owner(job.cfg, p.rstrip("/")) for p in listed("allowed_paths")}
+        coded = {n for p, n in where.items() if not config.TEST_FILE.search(p) and not p.lower().endswith(config.DOCS)}
+        return (coded <= m and not any(modules[n]["business"] for n in m | set(where.values()) - {None})
+                and not questions.SERIOUS.search(" ".join([r["text"], *d["clear"], *d["scenarios"], str(t.get("title")), *listed("acceptance")])))
+
+    def uncovered(d: dict) -> list[str]:
+        known = {f"C{n}" for n in range(1, len(d["clear"]) + 1)}
+        said = {str(c) for c in d["ticket"]["covers"]} if isinstance(d["ticket"].get("covers"), list) else set()
+        return [] if said == known else [f"ticket 的 covers 要写全 clear 的每一条（{'、'.join(sorted(known))}）；这一张做不完的，不写 ticket"]
+
+    here = SimpleNamespace(project=job.project, wt=job.project, cfg=job.cfg)       # 需求会话没有工作间，看的是项目目录
     others = [f"- {x['id']} {x.get('title', '')}" for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"]) and x["state"] != "delivered"]
     found = _ask(job, "requirement", "\n\n".join(p for p in [
         f"用户提的需求（{r['id']}）：\n{r['text']}",
+        f"这是回头改已交付的 {r['redo']}（factory/requirements/{r['redo']}.md）：先弄清上次为什么没做对。" if r.get("redo") else "",
         config.overview(job.cfg),
         "受保护的路径（要改到的必须列进 grants 并写明 paths，没列的后面不许改）：" + "、".join(job.cfg["protected"]) if job.cfg["protected"] else "",
         "比它早提、还没交付的需求：\n" + "\n".join(others) if others else "",
         "用的别的项目还没交付的需求（要用它们将来装出的构件的，写进 depends）：\n" + "\n".join(f"- {k} {t}" for k, t in elsewhere.items()) if elsewhere else "",
-        questions.decided(r)] if p), flaws)
+        questions.told(job.project), questions.decided(r),
+        f"开发职责（ticket 的 role 从这里选）：{'、'.join(sorted(session.roles(job.project)))}"] if p), flaws,
+        advise=lambda d: design.missed(here, [d["ticket"]]) if small(d) else "")
     unclear = [{**u, "by": "requirement"} for u in found["unclear"]]
-    # 每个需求都挑漏，小需求也一样：验收场景是“做对”的依据，要有人查它覆盖了需求的每一条（规格 5.1）
-    missed = _ask(job, "critic", "\n\n".join([
+    # 小需求不单独开挑漏和设计：多开两个会话花的时间比写代码还长，漏没漏由评审对照用户原话查（review._gaps，规格 5.1）
+    missed = {"missed": []} if small(found) else _ask(job, "critic", "\n\n".join([
         f"用户提的需求：\n{r['text']}",
         "需求职责的理解：\n无歧义：\n" + "\n".join(f"- {c}" for c in found["clear"]) + "\n有歧义、已经要问用户的：\n"
         + "\n".join(f"- {u['point']}：{u['question']}" for u in unclear),
         "验收场景（查它有没有覆盖需求的每一条；没覆盖到的写成新的场景补上）：\n" + "\n".join(f"- {x}" for x in found["scenarios"]),
-        "已列出的授权：\n" + "\n".join(f"- {g['what']}" for g in found["grants"])]),
+        "已列出的授权：\n" + "\n".join(f"- {g['what']}" for g in found["grants"]), questions.told(job.project)]),
         lambda d: [why for bad, why in ((not _points(d.get("missed")), "missed 每项要有 point、question、recommend、reason，没有就给空列表"),
                                         (not isinstance(d.get("scenarios", []), list) or not all(isinstance(s, str) and s.strip() for s in d.get("scenarios", [])),
                                          "scenarios 是要补的验收场景，字符串列表，没有就给空列表")) if bad])
@@ -85,7 +113,7 @@ def run(job) -> None:
     clear = found["clear"] + ([f"新加模块 {'、'.join(names)}（确认这个需求就是同意工厂把它们写进 factory.toml）：\n{added}"] if names else [])
     store.change(job.project, "requirements", r["id"], {
         "state": "pending", "title": found["title"], "clear": clear, "unclear": unclear, "grants": found["grants"],
-        "modules": found["modules"] + names, "depends": found.get("depends", []), "new_modules": added,
+        "modules": found["modules"] + names, "ticket": found["ticket"] if small(found) else None, "depends": found.get("depends", []), "new_modules": added,
         "repair": bool(r.get("repair") or found.get("repair")), "mends": r.get("mends") or (found["modules"] if found.get("repair") else [])})
 
 
@@ -116,9 +144,10 @@ def mending(project: Path, closed: bool = False) -> dict[str, str]:
     return {m: r["id"] for m, r in latest.items() if r["state"] == "withdrawn" and m not in live} if closed else {m: r["id"] for m, r in live.items()}
 
 
-def mend(project: Path, modules, text: str) -> None:
-    """替用户提一条需求，把主分支上这些没过的模块修好；已经有人在修的不重复提。"""
-    if left := sorted(set(modules) - set(mending(project))):
+def mend(project: Path, modules, text: str, again: bool = False) -> None:
+    """替用户提一条需求，把主分支上这些没过的模块修好；已经有人在修的、用户撤回过的不重复提（again：撤回过的也再提，每日检查用）。"""
+    if left := sorted(set(modules) - set(mending(project)) - (set() if again else set(mending(project, closed=True)))):
+        text = gate.SECRET.sub(b"***", text.encode()).decode(errors="replace")       # 报错里带出来的密钥不能写进需求
         rid = submit(project, f"主分支上的检查没过，把没过的全部修好：模块 {'、'.join(left)}。{text}")
         store.change(project, "requirements", rid, {"repair": True, "mends": left})
 
@@ -126,17 +155,21 @@ def mend(project: Path, modules, text: str) -> None:
 ANSWERED = "\n用户确认时的回答，和上面的场景对不上的以它为准：\n"
 
 
-def confirm(project: Path, rid: str, answers: list[str]) -> None:
-    """用户确认：有歧义的每一条都要有回答（照推荐的就填推荐的内容），授权一并确认。确认后才进自动化。"""
+def confirm(project: Path, rid: str, answers: list[str], always=()) -> None:
+    """用户确认：有歧义的每一条都要有回答（照推荐的就填推荐的内容），授权一并确认。确认后才进自动化。
+    always 是第几条回答以后都照此办。"""
     r = store.load(project, "requirements", rid)
     if r["state"] != "pending":
         raise ValueError(f"{rid} 不在待确认")
     if len(answers) != len(r["unclear"]) or not all(a.strip() for a in answers):
         raise ValueError("有歧义的每一条都要回答")
+    _no_secret(*answers)
     if answers:     # 场景是用户回答之前写的：评审要按用户的回答核对
         f = store.state(project) / "scenarios" / f"{rid}.md"
         before = f.read_text(encoding="utf-8").split(ANSWERED)[0] if f.is_file() else ""
         store.write_text(f, before + ANSWERED + "".join(f"- {u['point']}：{u['question']} → {a.strip()}\n" for u, a in zip(r["unclear"], answers)))
+    for n in always:
+        questions.keep(project, f"{r['unclear'][n]['point']}：{r['unclear'][n]['question']} → {answers[n].strip()}")
     store.change(project, "requirements", rid, {"state": "confirmed", "confirmed": store.now(),
                                                 "unclear": [{**u, "answer": a.strip()} for u, a in zip(r["unclear"], answers)]})
 

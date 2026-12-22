@@ -1,8 +1,11 @@
 """做一批里的工单（规格 5.3、5.4，结构 7.10）：一张一张来，写代码、自测、过门禁；没过接着原会话修，修不过交给架构。"""
+import hashlib
 import re
-import time
+from collections import Counter
+from pathlib import Path
 
 import build
+import config
 import gate
 import git
 import questions
@@ -33,6 +36,7 @@ def _prompt(job, batch: dict, t: dict, leftover: bool) -> str:
         f"只许改这些路径：{' '.join(t['allowed_paths'])}",
         f"这些已有测试的断言允许改（旧行为本来就要变），改成新行为下同样严的：{' '.join(t['assertions'])}。别的已有断言不许动。" if t.get("assertions") else "",
         f"写代码的规则，照着写，评审按同一份核对：\n\n{rules}" if rules else "",
+        f"主分支上模块 {'、'.join(old)} 有本来就没过的检查，另有需求在修：自测报出来的错和本工单的改动没关系的，不用改，改好自己的就结束。" if (old := sorted(requirement.mending(job.project))) else "",
         "最近几张工单反复在检查里报的错，写的时候就避开：\n" + "\n".join(f"- {h}" for h in habits) if habits else "",
         f"写完运行 `python3 {session.GATE}` 自测（{session.PATIENCE}）：规范和静态检查、构建、单元测试一次都查，合入前会拦的这里就看得到。没过就接着改，过了再结束。只能用这个命令跑检查和测试。",
         f"要删除或改名的文件：`python3 {session.GATE} delete <路径>…`、`python3 {session.GATE} move <原路径> <新路径>`。",
@@ -52,48 +56,79 @@ def _prompt(job, batch: dict, t: dict, leftover: bool) -> str:
 SECTION = re.compile(rf"^\[(\S+ (?:{'|'.join(build.LABEL.values())}))\]\n", re.M)      # 门禁报错里每个没过的模块、步骤一段
 
 
-class Inherited(Exception):
-    """没过的地方主分支上本来就坏，不是这一批的问题：另提一条需求修，这一批等它修好接着做。"""
+def gated(job, files: set[str], first: bool = False, **how) -> tuple[bool, str]:
+    """过一次门禁（how 见 gate.check），没过的先分清是不是这一批的问题（blame）：全是主分支上本来就有的，算过了。
+    那边静态检查本来就没过的，不停在静态检查这一步，接着构建和测试。"""
+    excused: set[str] = set()
+    while True:
+        ok, text = gate.check(job.project, job.wt, files, job=job.id, excused=excused, **how)
+        if ok:
+            return True, text
+        old, text = blame(job, files, text, first)
+        lint = {k.split()[0] for k in _parts(text) if k.split()[1] == build.LABEL["lint"]}
+        if not old or lint <= excused:
+            return old, text
+        excused |= lint
 
 
-WAITS = 2       # 一批最多等几次主分支修好；还碰到旧问题就自己处理，处理不了的照常问用户
-
-
-def blame(job, files: set[str], text: str) -> str:
-    """门禁没过、准备去修之前先对照主分支（拉出工作间时的）：没过的全是那边本来就有的错，抛出 Inherited；新旧都有的，返回一段话告诉修的人哪些不归它。
-    同一个起点上每个模块的每一步只对照一次。归这一批自己修、不再等的：就是去修主分支的，用户撤回了修复需求的模块，等过 WAITS 次的。"""
-    project, batch = job.project, store.load(job.project, "batches", job.target)
-    owner, waited = store.load(project, "requirements", batch.get("requirement") or "") or {}, batch.get("waited") or []
-    now = {k: _errors(v) for k, v in _parts(text).items()}
-    names = {k.split()[0] for k in now} - set(requirement.mending(project, closed=True))
-    if not names or owner.get("repair") or len(waited) >= WAITS:
-        return ""
+def blame(job, files: set[str], text: str, first: bool = False) -> tuple[bool, str]:
+    """门禁没过、准备去修之前先对照主分支（拉出工作间时的）。返回 (是不是全是那边本来就有的错, 交给修的人的报错)。
+    全是旧问题的，替用户提一条修复需求，这一批照常往下走；新旧都有的，在报错后面写明哪些不归它。同一个起点上每个模块的每一步只对照一次。
+    first 是头一回没过：报错里提到这次改的文件的，多半就是这次改坏的，先去修，不花时间对照。
+    主分支上构建就没过、或测试没真跑起来（编译不过、碰到第一个错就停）的，这一批的改动没法验，由这一批先修好：
+    算旧问题放行的，测试报告要证明那边跑过的类、这一批动过的测试都跑到了；没配报告的证明不了。去修主分支的批次，没过的都归它。"""
+    project, batch, now = job.project, store.load(job.project, "batches", job.target), _parts(text)
+    owner, broken = store.load(project, "requirements", batch.get("requirement") or "") or {}, bool(build.ENVIRONMENT.search(text))
+    if not now or owner.get("repair") or first and not broken and any(Path(f).name in text for f in files):
+        return False, text
     base = git.sh(job.wt, "merge-base", job.cfg["main"], "HEAD")[1]
     seen = batch.get("original") or {}
-    seen = seen if seen.get("base") == base else {"base": base, "said": {}}
-    if new := [k for k in now if k not in seen["said"]]:
-        job.beat("看主分支上是不是本来就没过")
+    seen = seen if seen.get("base") == base else {"base": base, "said": {}, "ran": {}, "passed": []}
+    # 快测和完整检查按改动挑着跑：换了改动，那边挑中的也不一样，要重新对照
+    picked = hashlib.sha256("\n".join(sorted(files)).encode()).hexdigest()[:12]
+    key = lambda k: f"{k} {picked}" if k.split()[1] in [build.LABEL[p] for p in build.PICKED] else k
+    if new := [k for k in now if broken or key(k) not in seen["said"]]:
         failed: dict[str, set[str]] = {}
         for k in new:
             failed.setdefault(k.split()[0], set()).add(k.split()[1])
-        there = _parts(gate.original(project, job.wt, job.cfg, files, failed, job.id))
-        seen["said"].update({k: there.get(k) for k in new})        # None：那边过了
+        text_there, ran, passed = gate.original(project, job.wt, job.cfg, files, failed, job.id, fresh=broken)
+        there = _parts(text_there)
+        seen["said"].update({key(k): there.get(k) for k in new})        # None：那边过了
+        seen["ran"].update({key(k): ran.get(k, []) for k in new})
+        seen["passed"] = sorted(passed)
         store.change(project, "batches", job.target, {"original": seen})
-    old = {k: _errors(seen["said"][k] or "") for k in now}
-    if any(seen["said"][k] is None or now[k] - old[k] for k in now):
-        both = sorted({line for k in now for line in now[k] & old[k]})
-        return "\n\n下面这些是主分支上本来就有的错，不用改，把别的改好就结束：\n" + "\n".join(f"- {line}" for line in both[:20]) if both else ""
-    said = "\n\n".join(f"[{k}]\n{seen['said'][k]}" for k in now)
-    requirement.mend(project, names, f"做 {job.target} 时发现的。各模块的报错：\n\n{gate.clip(said)}")
+    said = {k: seen["said"][key(k)] for k in now}
+    mine = [k for k in now if said[k] is None or gate.CUT in now[k] + said[k] or _errors(now[k]) - _errors(said[k])]
+    # 主分支上现跑也是同样的错，而那边以前过了、或报的全是环境的错：不是谁的代码，是环境
+    if not mine and broken and (set(seen["passed"]) & set(now) or all(build.ENVIRONMENT.search(line) or records.SUMMARY.search(line) or line.startswith("（") for k in now for line in _errors(now[k]))):
+        raise questions.Stuck(f"检查没过，主分支上现跑一遍也是同样的错，像是环境坏了：\n{gate.clip(text, 3000)}", scope="global", passing=True)
+    unbuilt = [k.split()[0] for k in now if k not in mine and (k.split()[1] == build.LABEL["build"] or not _tested(job, k, seen["ran"][key(k)], files))]
+    if mine or unbuilt:
+        both = sorted({line for k in now if said[k] is not None and k.split()[0] not in unbuilt for line in _errors(now[k]) & _errors(said[k])})
+        return False, text + (f"\n\n模块 {'、'.join(unbuilt)} 在主分支上本来就构建不过，或测试没真跑起来（没配测试报告的看不出来），这一批的改动没法验：由你先修好，要改的文件工单没列的补登记。" if unbuilt else "") + (
+            "\n\n下面这些是主分支上本来就有的错，不用改，把别的改好就结束：\n" + "\n".join(f"- {line}" for line in both[:20]) if both else "")
+    names = {k.split()[0] for k in now}
+    requirement.mend(project, names, f"做 {job.target} 时发现的。各模块的报错：\n\n{gate.clip(text)}")
     store.update(store.state(project) / "daily.json", lambda d: d.update(ok=False, bad=sorted({*(d.get("bad") or []), *names})))
-    store.change(project, "batches", job.target, {"waited": [*waited, sorted(names)]})
-    raise Inherited(f"主分支上的模块 {'、'.join(sorted(names))} 本来就没过，等修好再接着做")
+    store.change(project, "batches", job.target, lambda b: b.update(inherited=sorted({*(b.get("inherited") or []), *names})))
+    return True, text
 
 
-def _errors(text: str) -> set[str]:
-    """报错的那几行，去掉数字、内存地址、临时目录和工作间的名字：同一个错在两个工作间里报出来是同一句。"""
+def _tested(job, step: str, there: list[str], files: set[str]) -> bool:
+    """没过的这一步，测试是不是真跑过：那边跑到的类、这一批动过的测试文件，这次的报告里都有。静态检查不用。"""
+    name, label = step.split()
+    if label == build.LABEL["lint"]:
+        return True
+    here = build.ran(job.project, job.wt, name, label, job.id)
+    mine = {Path(f).name.split(".")[0] for f in files if config.TEST_FILE.search(f) and not config.DATA.search(f) and Path(f).name != "conftest.py"
+            and config.owner(job.cfg, f) == name and (job.wt / f).is_file()}
+    return bool(here) and set(there) <= set(here) and mine <= {w for c in here for w in re.split(r"[./\\]", c)}
+
+
+def _errors(text: str) -> Counter:
+    """报错的那几行和各有几处，去掉数字、内存地址、临时目录和工作间的名字：同一个错在两个工作间里报出来是同一句。"""
     lines = [l.strip() for l in text.splitlines() if records.PROBLEM.search(l)] or [l.strip() for l in text.splitlines()[-5:]]
-    return {re.sub(r"0x[0-9a-fA-F]+|\d+|\btmp[.\-_]?\w{6,}", "#", re.sub(r"\S*/worktrees/[^/\s]+/?|(?<![\w.])(/private)?/(tmp|var/folders)/(\S*/)?", "", l)) for l in lines if l}
+    return Counter(re.sub(r"0x[0-9a-fA-F]+|\d+|\btmp[.\-_]?\w{6,}", "#", re.sub(r"\S*/worktrees/[^/\s]+/?|(?<![\w.])(/private)?/(tmp|var/folders)/(\S*/)?", "", l)) for l in lines if l)
 
 
 def _parts(text: str) -> dict[str, str]:
@@ -164,14 +199,7 @@ def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
             job.beat(f"{tid} 过门禁")
             ok, files, made, problem = gate.sync(job.project, job.wt, files, job.id)
             if ok:
-                ok, problem = gate.check(job.project, job.wt, files, allowed=t["allowed_paths"] + made, assertions=t.get("assertions") or [], job=job.id)
-                if not ok:
-                    try:
-                        problem += blame(job, files, problem)
-                    except Inherited:       # 半截改动存起来，修好以后接着做
-                        git.save_patch(job.wt, patch)
-                        records.add(job.project, step="inherited", batch=batch["id"], ticket=tid, **use)
-                        raise
+                ok, problem = gated(job, files, attempt == 1, allowed=t["allowed_paths"] + made, assertions=t.get("assertions") or [])
             if ok and rc != 0:      # 门禁过了、会话却没正常结束（多半是超时）：不能拿“通过”的清单当问题去修
                 ok, problem = False, "上次会话没有正常结束（多半是超时），代码已经过了门禁。逐条核对验收标准做完没有，没做完的接着做，做完就结束。"
         records.add(job.project, step="ticket", batch=batch["id"], ticket=tid, attempt=attempt, ok=ok, files=len(files), **use)
@@ -186,7 +214,6 @@ def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
         same = signature(problem) == last
         if stop or same or attempt == FIXES + 1:
             git.save_patch(job.wt, patch)
-            _set(job, tid, rescued=True)
             why = (f"开发说做不了：{problem}" if stop else f"同一个错连续出现，不再原样重试：\n{gate.clip(problem)}" if same
                    else f"修了 {FIXES} 次仍没过：\n{gate.clip(problem)}")
             design.rescue(job, f"工单 {tid}（{t['title']}）{why}", message, patch, tid)
@@ -213,7 +240,7 @@ def run(job) -> str:
             return "paused"
         message = f"{t['id']}: {t['title']}"
         if not git.sh(job.wt, "log", "--format=%s", "--fixed-strings", f"--grep={message}", f"{job.cfg['main']}..HEAD")[1]:     # 上次提交了、没来得及记账就断了的不重做
-            _set(job, t["id"], status="doing", started=time.time())
+            _set(job, t["id"], status="doing")
             work(job, t, message)
         _set(job, t["id"], status="done")
         store.change(job.project, "batches", job.target, {"strikes": 0})     # 有进展：之前被处置的次数不再算连续

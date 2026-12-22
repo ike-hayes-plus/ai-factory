@@ -3,7 +3,6 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -47,11 +46,8 @@ def booted() -> float:
 
 
 def _boot_time() -> float:
-    if sys.platform == "darwin":
-        out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], stdout=subprocess.PIPE, text=True).stdout
-        found = re.search(r"sec = (\d+)", out)
-    else:
-        found = re.search(r"^btime (\d+)", Path("/proc/stat").read_text(), re.M)
+    out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], stdout=subprocess.PIPE, text=True).stdout
+    found = re.search(r"sec = (\d+)", out)
     return float(found[1]) if found else 0.0
 
 
@@ -82,6 +78,13 @@ def _stranded(project: Path) -> list[str]:
                 store.change(project, kind, x["id"], {"state": back, "note": "上次做到一半断了，接着做"})
                 out.append(x["id"])
     return out
+
+
+def slept(project: Path, seconds: float) -> None:
+    """电脑睡了这么多秒才醒：在跑的作业期限跟着往后挪，睡着时没动静不算它失联。"""
+    for j in store.every(project, "jobs"):
+        if j["state"] == "running" and j.get("deadline"):
+            store.change(project, "jobs", j["id"], lambda x: x.update(deadline=x["deadline"] + seconds))
 
 
 def sweep(project: Path) -> list[str]:

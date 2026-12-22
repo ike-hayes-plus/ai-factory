@@ -3,14 +3,12 @@
 
 开发会话自测时在工作间里直接运行本文件；引擎在工单做完、整批做完、变基之后调用 check()。
 """
-import contextlib
 import hashlib
-import json
 import os
 import re
+import shutil
 import signal
 import sys
-from collections import Counter
 from pathlib import Path
 
 import build
@@ -25,11 +23,9 @@ import store
 SECRET = re.compile(rb"(AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY"
                     rb"|(^|[^a-zA-Z0-9])sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{30,}|xox[baprs]-[a-zA-Z0-9-]{10,})")
 FROZEN = (*config.PAPERS, "factory.toml")     # 已确认的需求、契约、各职责的要求和项目配置，开发不许改
-TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)(test_[^/]*|conftest\.py)$|(Test|Tests|IT|_test|_unittest|_spec|\.test|\.spec|\.cy|\.e2e)\.[^/.]+$")
 ASSERTION = re.compile(r"\b([Aa]ssert\w*|ASSERT\w*|EXPECT\w*|REQUIRE\w*|CHECK\w*|XCT(?:Assert\w*|Fail|Unwrap|Expect\w*)|expect|verify|should\w*|check(That)?)\b|\bt\.(Error|Fatal|Fail)\w*\(")
 CASE = re.compile(r"""@\w*Test\b|\bdef test_\w+|\bfunc [Tt]est\w+|\b(?:it|test)(?:\.each)?\s*[(\0]|^\s*it\s+\0|#\[(?:\w+::)?test\b|\[(?:Fact|Theory|Test|TestCase|TestMethod)\b|\bTEST\w*\(|\bfunction test\w+""", re.M)      # 一个用例的开头
 SNAPSHOT = re.compile(r"(^|/)(__snapshots__|snapshots?|goldens?|expected)/|\.snap$")       # 测试拿来比的标准结果
-DATA = re.compile(r"(?<!/requirements)(?<!/package)(?<!/tsconfig)\.(csv|tsv|jsonl?|txt|html|out)$", re.I)        # 测试目录里的这些：用例的输入和期望值；依赖清单、编译配置不是
 
 
 SKIP = re.compile(r"@Disabled\w*|@Enabled(If|On|For)\w*|@Ignore\b|\bAssum(e|ptions)\.|\b(it|describe|test)\.(skip|todo|only|fails|runIf)\w*\(|(?<![.\w])(x|f)(it|describe|test)\b\s*[(\"']|\bthis\.skip\("
@@ -48,8 +44,8 @@ HASH_NOTES = (".py", ".rb", ".sh", ".exs", ".pl", ".r")      # # 打头是注释
 
 def _tested(text: str, f: str) -> str:
     """文件里算测试的那一段：测试文件是全部，测试写在源文件里的从那里往后，别的是空串。"""
-    at = None if TEST_FILE.search(f) else INLINE_TESTS.search(text)
-    return text if TEST_FILE.search(f) else text[at.start():] if at else ""
+    at = None if config.TEST_FILE.search(f) else INLINE_TESTS.search(text)
+    return text if config.TEST_FILE.search(f) else text[at.start():] if at else ""
 
 
 def _split(text: str, f: str) -> tuple[str, list[tuple[int, int, bool]]]:
@@ -67,97 +63,17 @@ def _split(text: str, f: str) -> tuple[str, list[tuple[int, int, bool]]]:
     return "".join(bare), spans
 
 
-ROWS = re.compile(r"\bparametrize\(|@\w+Source\(|\bInlineData\(|\bTestCase\(|\.each\s*[(\0]|\b[Aa]rguments(\.of)?\s*[(:]|#\[case\(|\bValues\(|\[\]struct\s*\{|\b\w*(cases|expected|want)\w*\b\s*(:=|=(?!=)|:(?!:))", re.I)
-VALUE = re.compile(r"(?<![\w.])\d[\w.]*|\b(?:[Tt]rue|[Ff]alse|null|nil|None|undefined)\b|\b[A-Z]\w*\.[A-Z]\w*\b|\b[A-Z][A-Z0-9_]{2,}\b")
-
-
-def _rows(text: str, f: str) -> Counter:
-    """参数化的数据和写死的期望值（ROWS 打头的那一段）里的每个值：字符串、数字、真假、枚举。别处的字符串和数字多半只是准备数据，由评审看。"""
-    text = _tested(text, f)
-    (code, spans), out, done = _split(text, f), Counter(), 0
-    for m in ROWS.finditer(code):
-        if m.start() < done:
-            continue
-        last = m[0][-1]
-        depth, end = (1 if last in "({" else 0), m.end() - (last == "\0")
-        while end < len(code):
-            c = code[end]
-            depth += (c in "([{") - (c in ")]}")
-            if depth < 0 or depth == 0 and (c in ",;\n" and code[m.end():end].strip() or last in "({" and c in ")]}" and not re.match(r"\s*\{", code[end + 1:])):
-                break
-            end += 1
-        done = end
-        for a, b, note in spans:
-            if m.start() <= a < end and not note and not ("parametrize" in m[0] and a == m.end()):       # 参数的名字不是数据
-                out.update(" ".join(line.split()) for line in text[a:b].strip("\"'`").splitlines() if line.strip())
-        out.update(VALUE.findall(code[m.end():end + 1]))
-    return out
-
-
-def _assertions(text: str, f: str) -> Counter:
-    """测试文件里每条完整的断言语句，去掉排版上的差别（空白、折行、引号样式、末尾的逗号分号、注释）：格式化过的还是同一条，改了一个字就是另一条。
-    一条从断言所在行的行首算起，到括号配平的那一行为止，下一行接着点号调用的也算。测试写在源文件里的只看测试那一段。"""
-    text = _tested(text, f)
-    (code, spans), out, done = _split(text, f), Counter(), 0
-    for m in ASSERTION.finditer(code):
-        start = code.rfind("\n", 0, m.start()) + 1
-        if start < done or re.match(r"\s*(import|from|use|using|package)\b", code[start:]):
-            continue
-        depth, end = 0, m.start()
-        while end < len(code):
-            c = code[end]
-            depth += (c in "([{") - (c in ")]}")
-            if depth < 0 or c == "\n" and depth == 0 and not re.match(r"\s*\??\.", code[end:]):
-                break
-            end += 1
-        done = end if "\n" not in code[start:end] else 0       # 同一行里的几条算一条；跨行的里面可能还有别的断言，接着找
-        parts, here = [], start
-        for a, b, note in [s for s in spans if start <= s[0] < end] + [(end, end, True)]:
-            parts.append(re.sub(r"(?<!\w)\s+|\s+(?!\w)", "", " ".join(text[here:a].split()) if text[here:a].strip() else ""))
-            quoted = text[a:b]
-            parts.append("" if note else f'"{quoted[1:-1]}"' if quoted[0] == "'" and '"' not in quoted and quoted[:3] != "'''" else quoted)
-            here = b
-        out[re.sub(r",(?=[)\]}])|[;,]+$", "", "".join(parts))] += 1
-    return out
-
-
-def _kept(old, new) -> bool:
-    """标准结果里原来的都还在，只是多了新的。"""
-    if old in ({}, []):         # 期望是空的，多出一项就是另一个期望
-        return old == new
-    if isinstance(old, dict) and isinstance(new, dict):
-        return all(k in new and _kept(v, new[k]) for k, v in old.items())
-    if isinstance(old, list) and isinstance(new, list):
-        rest = iter(new)
-        return all(any(_kept(v, w) for w in rest) for v in old)
-    return type(old) is type(new) and old == new
-
-
-def _only_more(f: str, before: str, now: str) -> bool:
-    """数据、标准结果文件是不是只新增：JSON 按内容比（加一项会给上一行补逗号），别的按行比。"""
-    if f.lower().endswith(".json"):
-        with contextlib.suppress(ValueError):
-            return _kept(json.loads(before), json.loads(now))
-    return "\0" not in before + now and not Counter(l for l in before.splitlines() if l.strip()) - Counter(now.splitlines())
-
-
-def _renamed(line: str, before: str, now: str, fresh: Counter) -> bool:
-    """这条断言只是跟着变量改了名：新的断言里有一条只差名字，而旧名字在新文件里、新名字在旧文件里都没有。"""
-    word = re.compile(r"\"[^\"]*\"|(?<![.\w])[a-z_]\w*\b(?!\()")
-    names, has = word.findall(line), lambda t, w: re.search(rf"\b{re.escape(w)}\b", t)
-    for other in fresh:
-        theirs = word.findall(other)
-        if len(theirs) == len(names) and word.sub("\0", other) == word.sub("\0", line) and all(
-                a == b or a[0] != '"' and b[0] != '"' and not {a, b} & {"true", "false", "null", "nil"} and not has(now, a) and not has(before, b) for a, b in zip(names, theirs)):
-            return True
-    return False
+def _assertions(text: str, f: str) -> int:
+    """测试文件里有几条断言。字符串、注释里的和引入语句不算；测试写在源文件里的只看测试那一段。"""
+    code = _split(_tested(text, f), f)[0]
+    return sum(len(ASSERTION.findall(line)) for line in code.splitlines() if not re.match(r"\s*(import|from|use|using|package)\b", line))
 
 
 def _weakened(wt: Path, main: str, f: str) -> str:
-    """这张工单（没提交的改动）有没有为了过门禁削弱已有的测试：删改拉出工作间时主分支上已有的断言、参数化的数据、标准结果，少了用例，加跳过标记，
-    在构建配置里跳过或排除测试。返回原因，没有是空串。只拦看得准的，别的改动由评审逐个看（stages/review.py 的 _tests）。
-    已有的按分叉点算：别的批次后来往主分支加的、本批前面的工单新加或合法改过的，都不算这张工单删的。"""
-    if not (TEST_FILE.search(f) or BUILD_CONFIG.search(f) or SNAPSHOT.search(f) or f.endswith(".rs")):
+    """这张工单（没提交的改动）有没有为了过门禁削弱已有的测试：断言、用例比原来少了，加跳过标记，在构建配置里跳过或排除测试。返回原因，没有是空串。
+    只拦数得出来的；改了内容的（期望值、数据、标准结果）由评审逐个举证（stages/review.py 的 _kept）。
+    原来有多少，取分叉点和本批前面的工单提交之后里少的那个：别的批次后来往主分支加的、本批合法删过的，都不算这张工单删的。"""
+    if not (config.TEST_FILE.search(f) or BUILD_CONFIG.search(f) or f.endswith(".rs")):
         return ""
     code, base = git.sh(wt, "merge-base", main, "HEAD")
     base = base if code == 0 else main
@@ -169,30 +85,20 @@ def _weakened(wt: Path, main: str, f: str) -> str:
     now = (wt / f).read_text(encoding="utf-8", errors="replace") if (wt / f).is_file() else ""
     diff = git.sh(wt, "diff", "--no-renames", "-U0", "HEAD", "--", f)[1].splitlines()
     added = [line[1:] for line in diff if line.startswith("+") and not line.startswith("+++")]
-    gone = [line[1:] for line in diff if line.startswith("-") and not line.startswith("---") or line.startswith("Binary files ")]
-    if SNAPSHOT.search(f) or TEST_FILE.search(f) and DATA.search(f):
-        return "改了测试用的数据或拿来比的标准结果" if gone and not _only_more(f, head, now) else ""
-    if TEST_FILE.search(f) or INLINE_TESTS.search(before):
-        old, was, new = (_assertions(t, f) for t in (before, head, now))
-        if any(s in old and not _renamed(s, head, now, new - was) for s in was - new):
-            return "删掉或改了已有的测试断言"
-        old, was, new = (_rows(t, f) for t in (before, head, now))
-        if any(s in old for s in was - new):
-            return "改了已有测试里写死的值（参数化的数据、期望值）"
-        old, was, new = (len(CASE.findall(_split(_tested(t, f), f)[0])) for t in (before, head, now))
-        if new < min(old, was):
-            return "删掉了已有的测试用例"
-        if any(SKIP.search(line) for line in added):
-            return "给已有的测试加了跳过标记"
-        return ""
-    if BUILD_CONFIG.search(f):
-        commands = lambda lines: {line.strip().rstrip(",") for line in lines if re.match(r'\s*"test[\w:.-]*"\s*:\s*"(?![~^]?\d|workspace:)', line)}
-        if commands(gone) - commands(added) or any(re.search(r"\b(add_test|enable_testing)\b", line) for line in gone):
-            return "改了或删了测试命令"
-        # 打包、检查工具的配置也写在这些文件里，那里的 exclude 说的不是跑哪些测试
-        mixed = f.endswith((".toml", ".cfg", ".ini"))
-        if any(LOOSER.search(line) and not NOT_TESTS.search(line) and not (mixed and re.search(r"^\s*exclude", line)) for line in added) or OFF.search(now) and not OFF.search(head):
-            return "在构建配置里跳过或排除了测试"
+    gone = [line[1:] for line in diff if line.startswith("-") and not line.startswith("---")]
+    if config.TEST_FILE.search(f) or INLINE_TESTS.search(before):
+        cases = lambda t, f: len(CASE.findall(_split(_tested(t, f), f)[0]))
+        for count, what in ((_assertions, "断言"), (cases, "用例")):
+            if count(now, f) < min(count(before, f), count(head, f)):
+                return f"删掉了已有的测试{what}"
+        return "给已有的测试加了跳过标记" if any(SKIP.search(line) for line in added) else ""
+    commands = lambda lines: {line.strip().rstrip(",") for line in lines if re.match(r'\s*"test[\w:.-]*"\s*:\s*"(?![~^]?\d|workspace:)', line)}
+    if commands(gone) - commands(added) or any(re.search(r"\b(add_test|enable_testing)\b", line) for line in gone):
+        return "改了或删了测试命令"
+    # 打包、检查工具的配置也写在这些文件里，那里的 exclude 说的不是跑哪些测试
+    mixed = f.endswith((".toml", ".cfg", ".ini"))
+    if any(LOOSER.search(line) and not NOT_TESTS.search(line) and not (mixed and re.search(r"^\s*exclude", line)) for line in added) or OFF.search(now) and not OFF.search(head):
+        return "在构建配置里跳过或排除了测试"
     return ""
 
 
@@ -206,7 +112,7 @@ def violations(wt: Path, files: set[str], allowed: list[str], main: str = "main"
         p = wt / f
         if p.is_file() and SECRET.search(p.read_bytes()):
             out.append(f"{f} 里有疑似密钥")
-        if f.startswith(FROZEN):
+        if f.startswith(FROZEN) and f not in allowed:       # 架构接手时改契约，写明的是那一份文件
             out.append(f"{f} 是已确认的文档或项目配置，不许改")
         elif not git.within(f, allowed):
             out.append(f"{f} 超出本工单允许修改的范围：{' '.join(allowed)}")
@@ -234,10 +140,19 @@ COMMON = {"package", "index", "pom", "build", "settings", "application", "main",
 ROUNDS = 8      # 用到改动的文件最多往外找几层，还没找完的当成受影响
 
 
+# 顶格写的声明：文件名和里面的名字对不上的语言（Go 按包引用、一个文件导出好几样的），别人提的是这些名字
+DECLARED = re.compile(r"^(?:(?:export|default|public|internal|open|abstract|final|async|pub(?:\([^)]*\))?|data|sealed)\s+)*(?:class|interface|struct|enum|trait|protocol|type|func|fun|fn|def|object|record|const|let|function)\s+(\w{4,})", re.M)
+
+
+CONSTANT = re.compile(r"^(\w{4,})\s*(?::[^=\n]+)?=(?!=)", re.M)     # Python、Ruby 顶格写的常量
+
+
 def _reached(wt: Path, cfg: dict, below: set[str], files: set[str]) -> set[str]:
-    """这些下游里，哪些用到了改动（files）：提到了改过的文件的名字（整词），或提到了这样的文件，从改动所在的模块起一层层找下去。
+    """这些下游里，哪些用到了改动（files）：提到了改过的文件的名字或里面声明的名字（整词），或提到了这样的文件，从改动所在的模块起一层层找下去。
     别人不提它自己名字的，换成提得到的：实现类换成它的接口、父类，入口文件（index、__init__）换成所在的目录。
+    改过的文件按改之前和现在的内容一起取名字：改了名、删了的，下游用的还是旧名字。取不出能搜的名字的代码文件，当成下游全用到了。
     项目可以在 common_names 里补自己的常见名。"""
+    base = git.sh(wt, "merge-base", cfg["main"], "HEAD")[1]
     common = COMMON | {w.lower() for w in cfg.get("common_names", [])}
     near = below | {n for f in files for n in config.users(cfg, f)}
     where = sorted({cfg["modules"][n]["path"] or "." for n in near})
@@ -248,11 +163,15 @@ def _reached(wt: Path, cfg: dict, below: set[str], files: set[str]) -> set[str]:
         if stem.lower() in ("index", "__init__", "mod", "lib"):
             stem = next((p for p in reversed(Path(f).parts[:-1]) if p.lower() not in common | {"src", "source"}), "")
         text = (wt / f).read_text(encoding="utf-8", errors="replace") if (wt / f).is_file() else ""
+        if f in files and (old := git.sh(wt, "show", f"{base}:{f}"))[0] == 0:
+            text += "\n" + old[1]
         for head in re.findall(r"^[^\n\"'#/*]*\b(?:class|struct|enum|object|impl|record|actor)\b[^{;\n]*(?:\n\s+(?:implements|extends)[^{;\n]*)*", text, re.M)[:5]:
             out |= set(re.findall(r"\b[A-Z]\w+", head)) & ours
-        return {stem} | out
+        return {stem, *DECLARED.findall(text), *(CONSTANT.findall(text) if f.endswith((".py", ".rb")) else [])} | out
 
     known, seen, out = set(), set(files), set()
+    if any(not config.DATA.search(f) and not f.lower().endswith(config.DOCS) and not {w for w in names(f) if w and w.lower() not in common} for f in files if config.owner(cfg, f)):
+        return below
     words = {w for f in files for w in names(f)}
     for _ in range(ROUNDS):
         words = {w for w in words if w and w.lower() not in common} - known
@@ -262,7 +181,7 @@ def _reached(wt: Path, cfg: dict, below: set[str], files: set[str]) -> set[str]:
         found = set(git.sh(wt, "grep", "-I", "-l", "-w", "-F", *(x for w in sorted(words) for x in ("-e", w)), "--", *where)[1].splitlines()) - seen
         seen |= found
         out |= {n for f in found for n in config.users(cfg, f)} & below
-        words = {w for f in found if not TEST_FILE.search(f) and not f.lower().endswith(config.DOCS) for w in names(f)}
+        words = {w for f in found if not config.TEST_FILE.search(f) and not f.lower().endswith(config.DOCS) for w in names(f)}
     return below
 
 
@@ -273,9 +192,9 @@ def followers(wt: Path, cfg: dict, tickets: list[dict]) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for f in listed:
         name = f.rsplit("/", 1)[-1].split(".")[0]
-        if (wt / f).is_file() and not TEST_FILE.search(f) and len(name) > 2 and name.lower() not in common:
+        if (wt / f).is_file() and not config.TEST_FILE.search(f) and len(name) > 2 and name.lower() not in common:
             for test in git.sh(wt, "grep", "-l", "-w", "-F", "-e", name)[1].splitlines():
-                if TEST_FILE.search(test) and not git.within(test, listed):
+                if config.TEST_FILE.search(test) and not git.within(test, listed):
                     out.setdefault(test, []).append(f)
     return out
 
@@ -308,6 +227,17 @@ def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job
     一轮把错报全：测试没过的接着跑别的模块，构建没过的只跳过它自己的测试和依赖它的模块。只报第一个的，修一轮暴露下一个，轮数成倍地多。"""
     with build.steady(wt):
         return _run_plan(project, wt, cfg, plan, job, heavy, changed, allow, baseline, upstream)
+
+
+CUT = "……（报错太多，这里没列全）"
+
+
+def _short(out: str, share: int) -> str:
+    """一个模块的输出太长：留末尾，前面的只留报错的那几行。还列不全的写明，不能让人以为就这些。"""
+    if len(out) <= share:
+        return out
+    early = [line.strip()[:300] for line in out[:-share].splitlines() if records.PROBLEM.search(line)]      # 重复的也留：对照主分支要数条数
+    return "\n".join(early[:40] + [CUT if len(early) > 40 else "……"]) + "\n" + out[-share:]
 
 
 def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
@@ -344,10 +274,10 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
             # 超时、被系统结束多半是机器忙，不是代码错：再跑一次，还这样才算没过，交给接手的人时说明
             ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True,
                                                       upstream=name in upstream)
-            out += "\n（连续两次超时或被系统结束：先看是不是测试本身太慢、卡住或太占内存，不一定是代码逻辑错）" if timed_out else ""
+            out += "\n（连续两次超时、被系统结束或像是环境的问题：先看是不是测试本身太慢、卡住或太占内存，不一定是代码逻辑错）" if timed_out else ""
         elif not ok and heavy and kind in ("test", "quick", "full"):
             # 整批门禁和每日检查的测试没过：原样再跑一次，过了的是不稳定的测试，不让模型白修一轮、不替用户提修复需求，记进报表。
-            # 自测和工单门禁不重跑：开发要拿到真报错
+            # 自测和工单门禁当场不重跑：开发要拿到真报错
             ok, again, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True,
                                                       upstream=name in upstream)
             flaky, out = ok, out if ok else again
@@ -362,7 +292,7 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
     if not failures:
         return True, "\n".join(lines) or "没有改到需要构建或测试的模块", []
     share = max(1000, 8000 // len(failures))       # 交给模型的总长有数，每个没过的模块分一份末尾
-    return False, "\n".join(lines) + "".join(f"\n\n[{n} {build.LABEL[k]}]\n{out[-share:]}" for n, k, out in failures), list(dict.fromkeys([f[0] for f in failures] + unrun))
+    return False, "\n".join(lines) + "".join(f"\n\n[{n} {build.LABEL[k]}]\n{_short(out, share)}" for n, k, out in failures), list(dict.fromkeys([f[0] for f in failures] + unrun))
 
 
 def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str = "", used=frozenset(), again=()) -> tuple[bool, str, list[str]]:
@@ -399,9 +329,10 @@ def _plan(cfg: dict, names: set[str], compiled: set[str], steps) -> tuple[list[t
 
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, assertions: list[str] = (),
-          whole: bool = False, full: bool = False, wide: bool | None = None, job: str = "") -> tuple[bool, str]:
+          whole: bool = False, full: bool = False, wide: bool | None = None, job: str = "", excused=frozenset()) -> tuple[bool, str]:
     """files 是要验的改动。allowed 给了就查白名单和已有断言（工单）；whole 是整批：依赖它们的模块也一起验。
-    依赖它们的模块一律构建（接口、签名改坏了编译就拦住）；测试只跑用到了改动的（_reached）。
+    依赖它们的模块只管用到了改动的（_reached）：工单门禁编译直接依赖的那些（接口、签名改坏了当场拦住），整批的构建并跑测试。
+    excused 是静态检查在主分支上本来就没过的模块（develop.gated）：不为它们停在静态检查这一步。
     改到不属于任何模块的非文档文件（根构建配置这类，config.shared）的，影响到哪些模块程序判断不了：
     项目配了范围命令（scope）的按它说的加进来；没配或它说不清的，按用户的决定（wide），没决定过就停下问。
     要验的模块依赖的模块先构建出来，本工作间里已有同样内容的产物就跳过。
@@ -423,20 +354,17 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     direct = set(names)
     # 检查别的模块的模块（架构规则、接口兼容、登记核对这类，checks）：它依赖的模块改了就跟着验，它的快测按改动挑要跑的检查
     names |= {n for n, m in cfg["modules"].items() if m["checks"] and config.upstream(cfg, {n}) & names}
-    # 只构建、不跑测试的下游。工单门禁编译直接依赖改动模块的：接口、签名改坏了当场拦住，不等整批。只新增的改不坏已有的用法，留给整批
-    compiled = set() if whole or git.only_adds(wt, files) else {n for n, m in cfg["modules"].items() if set(m["deps"]) & names} - names
-    if whole:
-        below = config.downstream(cfg, names) - names
-        if cfg["affected"]:         # 项目自己说哪些下游要测（按包、按模块路径引用的语言，搜文件名会漏）
-            said = _ask(project, wt, cfg, cfg["affected"], sorted(files), job, "affected")
-            tested = below if said is None else said & below
-        else:
-            tested = _reached(wt, cfg, below, {f for f in git.batch_files(wt, cfg["main"]) if not TEST_FILE.search(f)})
-        names |= tested
-        compiled = below - names
+    below = (config.downstream(cfg, names) if whole else {n for n, m in cfg["modules"].items() if set(m["deps"]) & names}) - names
+    code = {f for f in files if not config.TEST_FILE.search(f)}
+    if below and cfg["affected"]:         # 项目自己说影响到哪些下游（按模块路径引用、搜名字会漏的）
+        said = _ask(project, wt, cfg, cfg["affected"], sorted(files), job, "affected")
+        below = below if said is None else said & below
+    elif below:
+        below = _reached(wt, cfg, below, code)
+    names, compiled = (names | below, set()) if whole else (names, below)
     # 静态检查不用构建、不排队，几分钟就能报出格式和规范问题：先把要验的模块都查完、一次报全，没过就不进构建排队
-    ok, text, _ = _verify(project, wt, cfg, [(n, "lint") for n in config.ordered(cfg, names)], job, whole, files)
-    if not ok:
+    ok, text, bad = _verify(project, wt, cfg, [(n, "lint") for n in config.ordered(cfg, names)], job, whole, files)
+    if not ok and not set(bad) <= excused:
         return False, text
     test = lambda n: "full" if full and n in direct and cfg["modules"][n]["full"] else "quick" if cfg["modules"][n]["quick"] else "test"
     plan, feeding = _plan(cfg, names, compiled, lambda n: ("build", test(n)))
@@ -474,6 +402,7 @@ def sync(project: Path, wt: Path, files: set[str], job: str = "") -> tuple[bool,
         if code != 0 or timed_out:
             failed = f"[{name} 整理]没过：\n{text[-3000:]}"
             break
+    git.discard(wt, {f for f in set(git.changed(wt)) - files if f.startswith(FROZEN)})      # 整个仓库一起格式化的，已确认的文档和项目配置恢复原样
     after = set(git.changed(wt))
     mine = sorted(f for f in after - (files - theirs) if any((not cfg["modules"][n]["path"] or git.within(f, [cfg["modules"][n]["path"]]))
                                                   or config.matches(f, cfg["modules"][n]["sync_files"]) for n in todo))
@@ -523,11 +452,9 @@ def _scope(project: Path, wt: Path, cfg: dict, common: list[str], wide: bool | N
             "title": f"{who}改了影响全部模块的文件，要不要验全部模块",
             "detail": f"改到的文件：{'、'.join(common)}。工厂判断不了它们影响哪些模块" + ("（范围命令也没说清）" if cfg["scope"] else "（项目没配范围命令 scope）") + "。",
             "options": [{"label": f"验全部 {n} 个模块", "effect": ("每日检查" if daily else "整批门禁") + "构建并测试全部模块，会慢不少", "change": False, "wide": True},
-                        {"label": "只验改到的模块", "effect": rest, "change": False, "wide": False},
-                        {"label": "验全部，以后改到这些文件都这样", "effect": f"{who[:2] if not daily else '每日检查'}以后不再为它们问", "change": False, "wide": True, "always": common, "where": where},
-                        {"label": "只验改到的，以后改到这些文件都这样", "effect": f"以后不再为它们问。{rest}", "change": False, "wide": False, "always": common, "where": where}],
+                        {"label": "只验改到的模块", "effect": rest, "change": False, "wide": False}], "files": common, "where": where,
             "recommend": 0, "basis": "业内通行做法", "reason": "根构建配置改坏了，往往是别的模块先坏；" + ("兜底这一回验全最稳" if daily else "交付前验全最稳"),
-            "cost": "验全部要多花构建时间，不花额度；常改这类文件的，给项目配一条范围命令就不用每次问",
+            "cost": "验全部要多花构建时间，不花额度；常改这类文件的，勾上“以后都照此办”，或给项目配一条范围命令",
             "reversible": True, "costs_money": False, "business": False})
     return set(cfg["modules"]) if wide else set()
 
@@ -537,18 +464,12 @@ def governs(cfg: dict, path: str) -> bool:
     return Path(path).name in ("CLAUDE.md", "AGENTS.md") or path in cfg["rules_files"] or any(path == r["file"] for r in cfg["rules"])
 
 
-def contested(project: Path, batch: str, path: str) -> list[str]:
-    """正在改这个路径（或它里面的文件）的别的批次。"""
-    return [b["id"] for b in store.every(project, "batches") if b["id"] != batch and b["state"] in ("running", "held")
-            and any(git.within(path, [a.rstrip("/")]) or git.within(a.rstrip("/"), [path]) for a in allowed(b))]
-
-
 CLAIMS = 5      # 一张工单最多补登记几个文件：再多说明工单拆得不对，交给架构
 
 
 def _claim(project: Path, wt: Path, batch: dict, ticket: str, args: list[str]) -> int:
     """开发发现工单漏列了必须跟着改的文件：登记（路径、为什么）后就能改，不用停下等架构接手；评审逐个核对理由。
-    需求、契约、项目配置、没授权的受保护路径、别的批次正在改的，登记不了；登记了也不能改已有断言。"""
+    需求、契约、项目配置、没授权的受保护路径登记不了；登记了也不能改已有断言。别的批次也在改的照样能登记：撞上了合入时会合。"""
     if len(args) < 2 or not " ".join(args[1:]).strip():
         print("用法：claim <路径> <为什么非改它不可>。一次一个文件")
         return 2
@@ -556,14 +477,12 @@ def _claim(project: Path, wt: Path, batch: dict, ticket: str, args: list[str]) -
     real = (wt / path).parent.resolve() / Path(path).name
     rel = real.relative_to(base).as_posix() if real.is_relative_to(base) else ""
     grants = store.load(project, "requirements", batch.get("requirement", ""))
-    others = contested(project, batch["id"], rel)
     mine = next(t for t in batch["tickets"] if t["id"] == ticket)
     why = ("不在工作间里" if not rel or ".git" in rel.split("/") else "是目录，写明具体文件" if real.is_dir()
            else "是已确认的文档或项目配置，不许改" if rel.startswith(FROZEN)
            else "是给会话立规矩的，不许改" if governs(cfg, rel)
            else "理由太短，写清哪一处非改它不可" if len(" ".join(args[1:]).strip()) < 6
            else "是受保护的路径，用户没有授权" if unauthorized([rel], cfg, grants)
-           else f"批次 {'、'.join(others)} 也在改" if others
            else f"超过一张工单最多补登记的 {CLAIMS} 个" if len(mine.get("claimed") or []) >= CLAIMS else "")
     if git.within(rel, mine["allowed_paths"]):
         print("本来就允许改")
@@ -651,21 +570,26 @@ def _repeated(wt: Path, cfg: dict) -> list[str]:
     return out
 
 
-def original(project: Path, wt: Path, cfg: dict, files: set[str], failed: dict[str, set[str]], job: str) -> str:
-    """在拉出工作间时的主分支上，跑同样这些模块的这些步骤（failed：模块 → 步骤的叫法），返回那边的报错，都过是空串。
-    主分支上的内容验过、过了的直接跳过，不重跑。"""
+def original(project: Path, wt: Path, cfg: dict, files: set[str], failed: dict[str, set[str]], job: str, fresh: bool = False) -> tuple[str, dict[str, list[str]], set[str]]:
+    """在拉出工作间时的主分支上，跑同样这些模块的这些步骤（failed：模块 → 步骤的叫法），返回 (那边的报错，都过是空串；
+    每一步跑到了哪些测试类；以前同样的内容过了的步骤)，后两样的键是“模块 步骤”。
+    主分支上的内容验过、过了的直接跳过，不重跑；fresh 是怀疑环境坏了：以前过了的不算，现跑一次。"""
     kinds = {v: k for k, v in build.LABEL.items()}
     with store.locked(store.state(project) / "worktrees/.baseline"):
         old = git.pinned(project, "baseline", git.sh(wt, "merge-base", cfg["main"], "HEAD")[1])
-        was = config.load(old)
+        was = {**config.load(old), "fresh": fresh}
         names = {n for n in failed if n in was["modules"]}
         if not names:
-            return ""
+            return "", {}, set()
+        steps = [(n, label) for n in names for label in failed[n] if label != build.LABEL["build"]]
+        passed = {f"{n} {label}" for n, label in steps if build.passed(project, old, was, n, kinds[label], files)}
         plan, feeding = _plan(was, names, set(), lambda n: [k for k in PHASE if k == "build" or k in {kinds[label] for label in failed[n]}])
         ok, said, _ = _verify(project, old, was, plan, job, True, files, upstream=feeding)
-    return "" if ok else said
+        ran = {f"{n} {label}": build.ran(project, old, n, label, job) for n, label in steps}
+    return "" if ok else said, ran, passed
 
 
+SHOTS = ".factory/shots"      # 项目运行时把页面截图写到工作间里的这个目录（环境变量 FACTORY_SHOTS），git 不管它
 RUN_SECONDS = 540       # 评审把项目运行起来核对，最长跑多久：要在会话 Bash 工具的上限（10 分钟）里跑完
 
 
@@ -701,7 +625,7 @@ def _files(wt: Path, verb: str, args: list[str], allowed: list[str] | None) -> i
 def main() -> int:
     """会话只有这一个入口能执行东西，不让它直接跑项目命令：跑的是开发写的代码，要套沙箱、有时限，起的进程跟着收掉。
     不带参数是自测当前没提交的改动；delete、move 删除、改名文件；claim 补登记工单漏列的文件；number 取一个不和别的批次撞的编号；
-    lookup 查公开信息；run 是评审做最终核对时把项目运行起来（项目配的 run 命令）。"""
+    lookup 查公开信息；run 是评审核对时把项目运行起来（项目配的 run 命令）。"""
     project, batch, ticket = (os.environ.get(k) for k in ("FACTORY_PROJECT", "FACTORY_BATCH", "FACTORY_TICKET"))
     running, looking = sys.argv[1:] == ["run"], sys.argv[1:2] == ["lookup"]
     target = batch or (running or looking) and os.environ.get("FACTORY_REQUIREMENT")      # 需求、设计、整体检查时没有批次
@@ -717,8 +641,11 @@ def main() -> int:
     if running:
         log = store.state(Path(project)) / "logs" / f"run-{job or target}.log"
         cfg = config.load(wt)
+        shots = wt / SHOTS
+        shutil.rmtree(shots, ignore_errors=True)
+        shots.mkdir(parents=True)
         with channels.reading(Path(project), job), channels.number() as lane:
-            code = build.execute(Path(project), job, cfg["run"], wt, {**os.environ, "FACTORY_LANE": str(lane)},
+            code = build.execute(Path(project), job, cfg["run"], wt, {**os.environ, "FACTORY_LANE": str(lane), "FACTORY_SHOTS": str(shots)},
                                  min(cfg["limits"].get("run", RUN_SECONDS), RUN_SECONDS), log, own=wt)[0]
         text = log.read_text(encoding="utf-8", errors="replace")
         try:
@@ -727,7 +654,8 @@ def main() -> int:
             broken, passing = stuck.why, stuck.passing
         if job:     # 留给引擎：评审说运行过，由它核对（stages/review.py）
             store.change(Path(project), "jobs", job, {"ran": code, "environment": broken, "passing": passing})
-        print(text[-6000:] + f"\n退出码 {code}")
+        there = [f.relative_to(wt).as_posix() for f in sorted(shots.rglob("*")) if f.is_file()]
+        print(text[-6000:] + f"\n退出码 {code}" + ("\n页面截图：\n" + "\n".join(there) if there else ""))
         return code
     b = store.load(Path(project), "batches", batch)
     if sys.argv[1:2] in (["delete"], ["move"]):
@@ -737,7 +665,7 @@ def main() -> int:
     if sys.argv[1:2] == ["claim"] and ticket:
         return _claim(Path(project), wt, b, ticket, sys.argv[2:])
     if sys.argv[1:]:
-        print("不认识的参数：不带参数是自测，另有 delete、move、claim、number、lookup，评审最终核对时有 run")
+        print("不认识的参数：不带参数是自测，另有 delete、move、claim、number、lookup，评审核对时有 run")
         return 2
     notes = ""
     try:
@@ -745,6 +673,7 @@ def main() -> int:
         if ok:
             # 架构接手时（没有工单号）可以补漏掉的路径和旧测试：越界的只提醒它写进回复，照样把测试跑完；引擎提交前按它补的再查
             mine, tests = allowed(b, ticket or "") + made, allowed(b, ticket or "", "assertions")
+            mine += [b["contract"]] if not ticket and b.get("contract") else []
             cfg = config.load(wt)
             if ticket:      # 目录里头一次写这一类文件的，开工时没给过它的规则：现在给，评审会按它查
                 had = next(t for t in b["tickets"] if t["id"] == ticket)["allowed_paths"]

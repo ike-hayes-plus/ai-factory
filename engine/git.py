@@ -26,14 +26,6 @@ def changed(wt: Path) -> dict[str, bool]:
     return {e[3:]: e[:2] == "??" for e in out.split("\0") if len(e) > 3}
 
 
-def only_adds(wt: Path, files: set[str]) -> bool:
-    """没提交的改动是不是只新增：没删、没改已有的一行。二进制文件看不出，不算。"""
-    old = [f for f, new in changed(wt).items() if f in files and not new]
-    look = lambda how: sh(wt, "diff", how, "--no-renames", "HEAD", "--", *old)[1].splitlines() if old else []
-    # 只改了可执行位的没有增删行，要另看
-    return all(row.split("\t")[1] == "0" for row in look("--numstat")) and all(row[1:].split()[0] == row.split()[1] for row in look("--raw"))
-
-
 def batch_files(wt: Path, main: str) -> set[str]:
     """本批相对主分支改到的文件。改名的新旧两个路径都算：只算新的，原来所在的模块就漏验了。"""
     return {f for f in sh(wt, "diff", "--name-only", "--no-renames", f"{main}...HEAD")[1].splitlines() if f.strip()}

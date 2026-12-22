@@ -15,7 +15,7 @@ command -v mvn >/dev/null || { echo "这台机器上没有 mvn"; exit 75; }
 ## Maven 多模块
 
 ```toml
-runtime = "java -version 2>&1; mvn -v | head -1"
+runtime = "java -version 2>&1; mvn -v | sed -n 1p"
 # 每个工作间用自己的本地仓库，几个一起构建不会互相覆盖；第三方依赖仍从共用的 ~/.m2 读（要 Maven 3.9 以上）。.m2/ 加进 .gitignore
 setup = 'export MAVEN_ARGS="-Dmaven.repo.local=$FACTORY_ROOT/.m2 -Dmaven.repo.local.tail=$HOME/.m2/repository"'
 prebuild = true                 # 下游从本机仓库拿上游的构件：上游要先装好
@@ -104,7 +104,7 @@ sync_files = ["uv.lock"]
 ```toml
 runtime = "go version"
 prebuild = false                # go 自己会编依赖的包
-affected = "bash tools/affected.sh"   # 按包引用，文件名搜不准：用 go list -deps 算出下游哪些要测
+affected = "bash tools/affected.sh"   # 可选：按包算，比搜名字准。用 go list -deps 算出下游哪些要测
 
 [modules.api]
 path = "api"

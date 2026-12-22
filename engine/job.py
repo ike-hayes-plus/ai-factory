@@ -59,7 +59,7 @@ class Job:
 
 
 def service(**changes) -> dict:
-    """全机的服务设置：暂停了没有（paused）、有事等用户时运行的通知命令（notify）。给了就改，返回改后的。"""
+    """全机的服务设置：暂停了没有（paused）、有事等用户、或整个停下时运行的通知命令（notify）。给了就改，返回改后的。"""
     now = {**(store.read_json(store.HOME / "service.json") or {}), **changes}
     if changes:
         store.write_json(store.HOME / "service.json", now)
@@ -91,9 +91,6 @@ def _on_batch(job: Job, stage) -> tuple[bool, str]:
         job.cfg = config.load(job.wt)
         git.sh(job.wt, "rebase", "--abort")         # 上次变基到一半断的，退回去重来
         return True, stage() or ""
-    except develop.Inherited as old:        # 不是这一批的问题，不问用户：调度等主分支修好再派，接着做之前先跟上主分支
-        store.change(project, "batches", key, {"state": "ready", "note": str(old), "behind": True})
-        return True, str(old)
     except Exception as error:      # noqa: BLE001
         stuck = _unexpected(job, error)
         # 先搁置再提问：反过来的话，问题在搁置之前就被答掉，这一批会一直停在搁置
@@ -147,8 +144,8 @@ def _batch(job: Job) -> tuple[bool, str]:
             if laps > LAPS:
                 raise questions.Stuck(f"评审、整批门禁、合入来回了 {LAPS} 遍还没交付：看一下 .factory/logs/{job.id}.log 里每一遍为什么退回，处理好再重试")
             fixing = review.pending(job)
-            early = None if fixing else deliver.start(job, bool(store.load(job.project, "batches", job.target).get("final")))
-            # 上次评出的问题还没修的先去修。不同时跑的（额度紧、最后一批要跑项目）：先门禁，没过的修好、再验过了才评审，省下评审没过的代码那一轮。
+            early = None if fixing else deliver.start(job)
+            # 上次评出的问题还没修的先去修。不同时跑的（额度紧、要跑项目核对的）：先门禁，没过的修好、再验过了才评审，省下评审没过的代码那一轮。
             # 修不过的由修复规则抛出；过了的，交付时再验内容没变，直接跳过
             while not early and not fixing and not deliver.verified(job, "整批门禁"):
                 pass
@@ -252,8 +249,8 @@ def _daily(job: Job) -> tuple[bool, str]:
         questions.hold(project, stuck)
         return False, stuck.why
     if not ok:
-        requirement.mend(project, bad, "".join(_traced(job, n, last.get("ok_at", "")) for n in bad[:10]) + f"每日检查查出来的。各模块的报错：\n\n{gate.clip(text)}")
-    notes = [n for n in (_drift(job), _idle(job), _long_rules(job), records.late(project)) if n]
+        requirement.mend(project, bad, "".join(_traced(job, n, last.get("ok_at", "")) for n in bad[:10]) + f"每日检查查出来的。各模块的报错：\n\n{gate.clip(text)}", again=True)
+    notes = [n for n in (_drift(job), _idle(job), _long_rules(job), _stale_notes(job), records.late(project)) if n]
     used = {u["name"]: u["stamp"] for u in config.used(project, job.cfg)}
 
     def edit(d: dict) -> None:
@@ -293,6 +290,14 @@ def _idle(job: Job) -> str:
     return f"factory.toml 里这些路径在主分支上对不上任何文件，多半写错了：{'；'.join(found[:10])}" if found else ""
 
 
+def _stale_notes(job: Job) -> str:
+    """模块笔记越写越长的、模块已经没了的，提醒清理：后面每个需求的设计都要读它。"""
+    folder = job.wt / design.NOTES
+    bad = [f"{f.stem}（{'没有这个模块了' if f.stem not in job.cfg['modules'] else f'{n} 行'}）" for f in sorted(folder.glob("*.md"))
+           if (n := len(f.read_text(encoding="utf-8", errors="replace").splitlines())) > design.NOTES_LONG or f.stem not in job.cfg["modules"]] if folder.is_dir() else []
+    return f"{design.NOTES} 里这些笔记该清理了：{'、'.join(bad)}" if bad else ""
+
+
 def _long_rules(job: Job) -> str:
     """规则文件越写越长的，提醒精简。"""
     size = {f: len((job.wt / f).read_text(encoding="utf-8", errors="replace")) for f in dict.fromkeys(v["file"] for v in job.cfg["rules"]) if (job.wt / f).is_file()}
@@ -326,9 +331,9 @@ KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply
 def main() -> int:
     project, key = Path(sys.argv[1]).resolve(), sys.argv[2]
     job = Job(project, key)
-    store.change(project, "jobs", key, {"state": "running", "pid": os.getpid(), "started": time.time(), "children": []})
+    store.change(project, "jobs", key, {"state": "running", "pid": os.getpid(), "children": []})
     job.beat("开工")
-    if sys.platform == "darwin" and shutil.which("caffeinate"):     # 有作业在跑时不让电脑空闲休眠；作业结束它跟着退出
+    if shutil.which("caffeinate"):     # 有作业在跑时不让电脑空闲休眠；作业结束它跟着退出
         subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         job.cfg = config.committed(project)

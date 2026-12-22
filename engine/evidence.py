@@ -6,6 +6,7 @@ from pathlib import Path
 
 import config
 import git
+import store
 
 LEAST = 6       # 引用的原文去掉空白后至少几个字：再短的到处都对得上，证明不了什么
 OURS = (*config.PAPERS, "factory.toml", ".factory/")       # 工厂自己的会话写的文档、项目配置：不能拿来证明代码做到了
@@ -121,6 +122,13 @@ def unproved(wt: Path, proof, base: str, output: str = "") -> str:
     return ""
 
 
+def _replaced(project: Path, rid: str) -> bool:
+    """这条需求后来被别的需求回头改过，或改过它的批次：它的文档只说明当时要什么，不是现在的规则。"""
+    later = store.every(project, "requirements")
+    mine = {b["id"] for b in store.every(project, "batches") if b.get("requirement") == rid}
+    return any(r["state"] != "withdrawn" and (r.get("redo") == rid or r["id"] != rid and mine & set(r.get("follows") or [])) for r in later)
+
+
 def documented(project: Path, source) -> bool:
     """依据说是“项目已有文档”的，主分支上（或项目声明的外部资料里）真有这段原文。设计文档是会话自己写的，不算；用户确认过的需求文档算。"""
     if not isinstance(source, dict) or not str(source.get("file") or "").strip():
@@ -136,6 +144,8 @@ def documented(project: Path, source) -> bool:
         return within(source.get("quote"), _text(real))
     rel = posixpath.normpath(re.sub(r"^.*/\.factory/worktrees/[^/]+/", "", file))
     if rel.startswith("factory/design/"):
+        return False
+    if (old := re.fullmatch(r"factory/requirements/(R-\d+)\.md", rel)) and _replaced(project, old[1]):
         return False
     code, text = git.sh(project, "show", f"{cfg['main']}:{rel}")
     return code == 0 and within(source.get("quote"), text)

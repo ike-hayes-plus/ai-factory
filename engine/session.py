@@ -190,7 +190,7 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
            "--allowedTools", ",".join(tools), "--tools", ",".join(dict.fromkeys(t.split("(")[0] for t in tools))]
     cmd += ["--resume", resume] if resume else []
     cmd += ["--model", model] if model else []
-    started = time.time()
+    started = time.monotonic()      # 电脑睡着的时间不算进时限
     # 这个会话的记号：它自测起的构建记着它，会话结束只停自己起的，不停同一个作业里别处（和评审同时跑的整批门禁）在跑的
     env = {**env, "FACTORY_SESSION": f"{os.getpid()}-{started}"}
     p = subprocess.Popen(cmd, cwd=wt, env={**os.environ, **env}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -231,7 +231,7 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
             if line:
                 trace.write(line + "\n")
                 s.feed(line)
-            if time.time() - started - (waited() - base) > limit:      # 每行都比一次：一直有输出的也会超时。排队等构建的时间不算
+            if time.monotonic() - started - (waited() - base) > limit:      # 每行都比一次：一直有输出的也会超时。排队等构建的时间不算
                 timed_out = True
                 break
     finally:
@@ -249,7 +249,7 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
     elif s.rc is not None:
         rc = s.rc
     return rc, out, {"model": model, "turns": s.turns, "tools": s.tools, "session": s.session,
-                     "seconds": round(time.time() - started - (waited() - base)), **_fresh(env, s, bool(resume))}
+                     "seconds": round(time.monotonic() - started - (waited() - base)), **_fresh(env, s, bool(resume))}
 
 
 SPENT = ("input_tokens", "output_tokens", "cost")
