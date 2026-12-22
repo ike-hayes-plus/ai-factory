@@ -200,7 +200,32 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     return _verify(project, wt, cfg, plan, job, whole, files, allow=assertions)[:2]
 
 
-SCOPE_SECONDS = 300     # 范围命令、下游命令最长跑多久
+SCOPE_SECONDS = 300     # 范围命令、下游命令、整理命令最长跑多久
+
+
+def sync(project: Path, wt: Path, files: set[str], job: str = "") -> tuple[bool, set[str], list[str], str]:
+    """工单的改动过门禁之前，先跑改到的模块的整理命令（sync：更新锁文件、自动格式化、代码生成）。开发会话只有改文件的工具，
+    这些事做不了；放进构建命令里顺带做，又会被判越界、记成白跑。返回 (成没成, 整理后的改动, 整理命令写出、算工单份内的文件, 没成时的输出)。
+    整理命令写出的文件在模块目录里、或模块的 sync_files 里列了的（根目录的锁文件这类），算工单份内的；别处的照常按白名单查。"""
+    cfg = config.load(wt)
+    todo = [n for n in config.ordered(cfg, {n for f in files for n in config.users(cfg, f)}) if cfg["modules"][n]["sync"]]
+    if not todo:
+        return True, files, [], ""
+    for name in todo:
+        m = cfg["modules"][name]
+        log = store.state(project) / "logs" / f"sync-{name}-{job or wt.name}.log"
+        listing = log.with_suffix(".changed")
+        store.write_text(listing, "".join(f"{f}\n" for f in sorted(files)))
+        with channels.reading(project, job):
+            code, _, timed_out = build.execute(project, job, m["sync"], wt / m["path"], {**os.environ, "FACTORY_CHANGED": str(listing),
+                                               "FACTORY_MODULE": name, "FACTORY_ROOT": str(wt)}, SCOPE_SECONDS, log, own=wt)
+        build.forget(wt)
+        if code != 0 or timed_out:
+            return False, files, [], f"[{name} 整理]没过：\n{log.read_text(encoding='utf-8', errors='replace')[-3000:]}"
+    after = set(git.changed(wt))
+    mine = sorted(f for f in after - files if any((not cfg["modules"][n]["path"] or git.within(f, [cfg["modules"][n]["path"]]))
+                                                  or config.matches(f, cfg["modules"][n]["sync_files"]) for n in todo))
+    return True, after, mine, ""
 
 
 def _ask(project: Path, wt: Path, cfg: dict, command: str, files: list[str], job: str, kind: str) -> set[str] | None:
@@ -263,7 +288,9 @@ def main() -> int:
         return code
     b = store.load(Path(project), "batches", batch)
     try:
-        ok, text = check(Path(project), wt, set(git.changed(wt)), allowed=allowed(b, ticket or ""), assertions=allowed(b, ticket or "", "assertions"), job=job)
+        ok, files, made, text = sync(Path(project), wt, set(git.changed(wt)), job)
+        if ok:
+            ok, text = check(Path(project), wt, files, allowed=allowed(b, ticket or "") + made, assertions=allowed(b, ticket or "", "assertions"), job=job)
     except questions.Stuck as stuck:
         ok, text, broken = False, f"{stuck.why}\n\n这不是代码的问题，不要为它改代码，现在就结束。", stuck.why
     if job:     # 留给引擎：会话结束后由它停下来等用户处理

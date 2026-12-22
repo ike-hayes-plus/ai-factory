@@ -693,6 +693,20 @@ class FactoryTest(unittest.TestCase):
         b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
         self.assertEqual((b["state"], self.lines("runs")), ("delivered", ["run", "mail"]))
 
+    def test_sync_before_gate(self):
+        """改到的模块配了整理命令（sync）的，过门禁前先跑：它写出的锁文件、格式化结果在模块目录里或 sync_files 里的，算工单份内的、一起提交；
+        写到别处的照常按白名单拦。"""
+        self.configure(TOML + 'sync = \'echo 锁 > ../app.lock; echo 格式化 > src/fmt.txt\'\nsync_files = ["app.lock"]\n')
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
+        self.assertEqual(b["state"], "delivered")
+        self.assertEqual(sorted(git(self.repo, "show", "--name-only", "--format=", "main").split()), ["app.lock", "app/src/a.txt", "app/src/fmt.txt"])
+        self.configure(TOML + 'sync = "echo 别处 > ../other.txt"\n')
+        engine_git.hide_state(self.repo)
+        (self.repo / "app/src/b.txt").write_text("好\n")
+        ok, files, made, _ = gate.sync(self.repo, self.repo, {"app/src/b.txt"})
+        self.assertEqual((ok, made), (True, []))
+        self.assertFalse(gate.check(self.repo, self.repo, files, allowed=["app/"] + made)[0])
+
     def test_module_files(self):
         """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""
         cfg = config.parse('main = "main"\n[modules.p]\npath = "p"\ntest = "x"\n[modules.c]\npath = "p/c"\ntest = "x"\n')

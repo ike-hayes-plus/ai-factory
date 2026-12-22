@@ -10,7 +10,7 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
        "ignore", "affected", "common_names"}
-MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs"}
+MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files"}
 
 
 def committed(project: Path) -> dict:
@@ -46,7 +46,8 @@ def parse(text: str) -> dict:
                       "test": m.get("test", ""), "quick": m.get("quick", ""), "lint": m.get("lint", ""),
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
                       "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
-                      "inputs": [str(p) for p in m.get("inputs", [])]}
+                      "inputs": [str(p) for p in m.get("inputs", [])], "sync": str(m.get("sync", "")),
+                      "sync_files": [str(p) for p in m.get("sync_files", [])]}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]
@@ -105,9 +106,14 @@ def _glob(parts: list[str], pattern: list[str]) -> bool:
 
 
 def users(cfg: dict, path: str) -> set[str]:
-    """改了这个文件要验的模块：它所在的模块；不在模块里的，声明了把它当输入（inputs）的模块。"""
+    """改了这个文件要验的模块：它所在的模块；不在模块里的，把它当输入的模块（inputs、sync_files）。"""
     n = owner(cfg, path)
-    return {n} if n else {m for m, v in cfg["modules"].items() if v["inputs"] and matches(path, v["inputs"])}
+    return {n} if n else {m for m, v in cfg["modules"].items() if _inputs(v) and matches(path, _inputs(v))}
+
+
+def _inputs(m: dict) -> list[str]:
+    """模块目录以外、算这个模块输入的文件：声明的 inputs，加它的整理命令写的 sync_files（根目录的锁文件这类）。"""
+    return m["inputs"] + m.get("sync_files", [])
 
 
 def shared(cfg: dict, path: str, owned: bool = True) -> bool:
@@ -117,7 +123,7 @@ def shared(cfg: dict, path: str, owned: bool = True) -> bool:
     name = path.rsplit("/", 1)[-1]
     return ((not owned or owner(cfg, path) is None) and not path.lower().endswith(DOCS) and not path.startswith("factory/")
             and path not in OWN and not name.upper().startswith("LICENSE") and not matches(path, cfg.get("ignore", []))
-            and not any(m["inputs"] and matches(path, m["inputs"]) for m in cfg["modules"].values()))
+            and not any(_inputs(m) and matches(path, _inputs(m)) for m in cfg["modules"].values()))
 
 
 def _index(cfg: dict) -> dict[str, str]:

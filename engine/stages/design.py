@@ -48,7 +48,9 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
     git.discard(job.wt, {f for f, new in git.changed(job.wt).items() if new and not git.within(f, paths)})
     files = set(git.changed(job.wt))
     if files and not draft:
-        ok, text = gate.check(job.project, job.wt, files, allowed=paths, assertions=gate.allowed(batch, key="assertions"), job=job.id)
+        ok, files, made, text = gate.sync(job.project, job.wt, files, job.id)
+        if ok:
+            ok, text = gate.check(job.project, job.wt, files, allowed=paths + made, assertions=gate.allowed(batch, key="assertions"), job=job.id)
         if ok:
             done, why = git.commit(job.wt, message, files)
             if done:
