@@ -18,6 +18,7 @@ main = "main"            # 主分支
 #                                         # 批次号在 FACTORY_BATCH，本批改到的文件清单在 FACTORY_CHANGED、模块在 FACTORY_MODULES（按依赖排好，空格隔开），
 #                                         # 只装改到的就行；两个都没给的（中途断过、不知道改了什么）照全量装。跑的时候别的构建都停着，不会读到装了一半的构件。没成只提醒你，不撤回合入
 
+# rules_files = ["AGENTS.md"]   # 可选：除了 CLAUDE.md，每个会话还要读的规范文件。子目录里的 CLAUDE.md 开发会照工单的路径自动带上
 # docs_index = "docs/README.md"   # 可选：文档的索引。会话先读它，只读相关章节，大仓库不用先把文档扫一遍
 
 # prebuild = false   # 可选：要验的模块依赖的模块不用先构建（Cargo、Go 这类自己会编依赖的）。默认先构建
@@ -67,7 +68,7 @@ main = "main"            # 主分支
 # 模块的 path 写 "." 就是整个仓库（单模块项目）。
 [modules.backend]
 path = "backend"
-role = "backend"         # backend 或 frontend：决定用哪个开发职责
+role = "backend"         # 用哪个开发职责：backend、frontend，或项目自带的（主分支上的 factory/skills/<职责>/SKILL.md，接在通用开发要求后面）
 deps = []
 build = ""               # 没有单独的构建步骤就留空
 test = "mvn -q test"

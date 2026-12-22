@@ -11,7 +11,6 @@ import session
 import store
 
 TOOLS = session.READ_ONLY + session.EDIT
-ROLES = ("backend", "frontend")
 CODING, WHOLE = 3 * 3600, 4 * 3600      # 一批的上限：预计写代码多久、整批多久，秒
 
 
@@ -95,11 +94,12 @@ def _ticket_flaws(job, t, where: str, rid: str) -> list[str]:
     if not isinstance(t, dict):
         return [f"{where} 不是对象"]
     strings = lambda v: isinstance(v, list) and all(isinstance(s, str) and s.strip() for s in v)
+    roles = session.roles(job.project)
     locked = gate.unauthorized(t["allowed_paths"], job.cfg, store.load(job.project, "requirements", rid)) if strings(t.get("allowed_paths")) else []
     return [f"{where} {why}" for bad, why in (
         (locked, f"的 allowed_paths 碰到了受保护的路径，用户没有授权：{' '.join(locked)}。绕开它；绕不开就问用户，同意的那个选项带上 grant"),
         (not t.get("title"), "缺 title"),
-        (t.get("role") not in ROLES, f"的 role 只能是 {' 或 '.join(ROLES)}"),
+        (t.get("role") not in roles, f"的 role 只能是 {'、'.join(sorted(roles))}"),
         (not strings(t.get("acceptance")) or not t.get("acceptance"), "至少一条 acceptance"),
         (not strings(t.get("allowed_paths")) or not t.get("allowed_paths"), "至少一个 allowed_paths"),
         (strings(t.get("allowed_paths")) and any(p.startswith(gate.FROZEN) for p in t["allowed_paths"]), "的 allowed_paths 不能包含需求、设计文档和项目配置"),
@@ -163,7 +163,7 @@ def plan(job, document: str) -> bool:
                                     for b in unfinished) if unfinished else ""] if p)
     fresh = "\n\n".join(p for p in [
         f"给需求 {rid} 做设计、拆任务、分批。需求文档（{doc}）的内容：\n{document}",
-        config.overview(job.cfg, roles=True), news] if p)
+        config.overview(job.cfg, roles=True), f"开发职责（工单的 role 从这里选）：{'、'.join(sorted(session.roles(job.project)))}", news] if p)
     data = None
     # 用户答完问题、整体检查交回来的，接着原来的设计会话做；接不上（会话没了）就从头来
     for prompt, resume in ([(f"接着做 {rid} 的设计。\n\n{news}", r["design_session"])] if r.get("design_session") else []) + [(fresh, "")]:

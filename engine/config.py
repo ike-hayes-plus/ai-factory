@@ -9,7 +9,7 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
-       "ignore", "affected", "common_names", "together", "prebuild", "uses", "limits"}
+       "ignore", "affected", "common_names", "together", "prebuild", "uses", "limits", "rules_files"}
 USES = {"project", "version", "modules"}
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
 MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files"}
@@ -78,6 +78,7 @@ def parse(text: str) -> dict:
             "uses": [{"project": str(u["project"]), "version": str(u.get("version", "")), "modules": [str(m) for m in u.get("modules", [])]}
                      for u in raw.get("uses", []) if isinstance(u, dict) and u.get("project")],
             "limits": {k: int(v) for k, v in raw.get("limits", {}).items()},
+            "rules_files": [str(p) for p in raw.get("rules_files", [])],
             "not_secret": [str(p) for p in raw.get("not_secret", [])]}
 
 

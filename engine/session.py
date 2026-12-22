@@ -19,8 +19,8 @@ import watchdog
 
 FACTORY = Path(__file__).resolve().parent.parent
 GATE = FACTORY / "engine/gate.py"
-STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong",
-            "backend": "cheap", "frontend": "cheap"}       # 各职责默认用强模型还是省的（规格第 3 节）
+STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong"}     # 各职责默认用强模型还是省的（规格第 3 节）；
+                                                                                                     # 开发职责（后端、前端、项目自带的）用省的
 EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责：只能通过工厂的入口跑测试
 READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)"]
 BEAT_SECONDS = 30       # 在做的事没变时，隔多久报一次还活着
@@ -93,29 +93,62 @@ class _Stream:
                 "output_tokens": pick("output_tokens"), "cost": 0.0}
 
 
-def _rules(project: str) -> str:
+def _rules(project: str, near=()) -> str:
     """项目的规矩（CLAUDE.md）：会话不加载设置（--setting-sources ""）时命令行也不读它们，由这里放进提示。
-    读用户全局的、项目所在的上级目录的，和项目主分支上提交的那一份：工作间里开发改过的不算。"""
+    读用户全局的、项目所在的上级目录的，和项目主分支上提交的：根目录的、项目声明的规范文件（rules_files，比如 AGENTS.md），
+    再加 near（开发工单允许改的路径）沿途各级目录里的 CLAUDE.md（web/CLAUDE.md 这类只管那个目录的）。工作间里开发改过的不算。"""
     if not project:
         return ""
     root, out = Path(project).resolve(), []
     files = [Path.home() / ".claude/CLAUDE.md"] + [d / "CLAUDE.md" for d in reversed(root.parents) if Path.home() in (d, *d.parents)]
     out += [f"## {f}\n\n{f.read_text(encoding='utf-8')}" for f in files if f.is_file()]
     try:
-        code, text = git.sh(root, "show", f"{config.committed(root)['main']}:CLAUDE.md")
+        cfg = config.committed(root)
     except ValueError:
-        code, text = 1, ""
-    out += [f"## {root / 'CLAUDE.md'}（主分支上的）\n\n{text}"] if code == 0 else []
+        return "\n\n# 项目的规矩\n\n" + "\n\n".join(out) if out else ""
+    dirs = sorted({"/".join(p.strip("/").split("/")[:i]) for p in near for i in range(1, len(p.strip("/").split("/")) + 1)})
+    wanted = ["CLAUDE.md", *cfg["rules_files"], *(f"{d}/CLAUDE.md" for d in dirs)]
+    for rel in dict.fromkeys(wanted):
+        code, text = git.sh(root, "show", f"{cfg['main']}:{rel}")
+        out += [f"## {root / rel}（主分支上的）\n\n{text}"] if code == 0 else []
     return "\n\n# 项目的规矩\n\n" + "\n\n".join(out) if out else ""
 
 
-def _system(skill: str, project: str = "") -> str:
-    return ((FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + (FACTORY / f"skills/{skill}/SKILL.md").read_text(encoding="utf-8")
-            + _rules(project))
+def roles(project: Path | str = "") -> set[str]:
+    """开发职责有哪些：工厂自带的（skills/ 里除了需求、架构、评审、挑漏和通用开发的），加项目主分支上的 factory/skills/<职责>/SKILL.md。"""
+    mine = {d.name for d in (FACTORY / "skills").iterdir() if (d / "SKILL.md").is_file()} - set(STRENGTH) - {"developer"}
+    if project:
+        try:
+            main = config.committed(Path(project))["main"]
+        except (OSError, ValueError):
+            return mine
+        listed = git.sh(Path(project), "ls-tree", "-d", "--name-only", f"{main}:factory/skills")[1].split()
+        mine |= {r for r in listed if git.sh(Path(project), "cat-file", "-e", f"{main}:factory/skills/{r}/SKILL.md")[0] == 0}
+    return mine
+
+
+def _skill(skill: str, project: str) -> str:
+    """职责的技能。开发职责是通用开发技能加它自己的补充；项目带了同名技能的（主分支上提交的）接在后面。"""
+    if skill in STRENGTH:
+        return (FACTORY / f"skills/{skill}/SKILL.md").read_text(encoding="utf-8")
+    parts = [(FACTORY / "skills/developer/SKILL.md").read_text(encoding="utf-8")]
+    if (FACTORY / f"skills/{skill}/SKILL.md").is_file():
+        parts.append((FACTORY / f"skills/{skill}/SKILL.md").read_text(encoding="utf-8"))
+    if project:
+        try:
+            code, text = git.sh(Path(project), "show", f"{config.committed(Path(project))['main']}:factory/skills/{skill}/SKILL.md")
+        except ValueError:
+            code, text = 1, ""
+        parts += [text] if code == 0 else []
+    return "\n\n".join(parts)
+
+
+def _system(skill: str, project: str = "", near=()) -> str:
+    return (FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + _skill(skill, project) + _rules(project, near)
 
 
 def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit: int, env: dict, resume: str, beat, waited,
-          trace) -> tuple[int, str, dict]:
+          trace, near=()) -> tuple[int, str, dict]:
     """跑一次命令行。每行原样写进 trace，中途被停掉也留得下对话。"""
     if not shutil.which("claude"):
         return 127, "找不到 claude 命令，先安装并登录 Claude Code 命令行", {}
@@ -126,7 +159,7 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
            # 不带用户、项目、本地的设置：里面的放行规则、钩子会混进来（本地设置在工作间里，开发还写得了），只用工厂给的
            "--setting-sources", "",
            "--disable-slash-commands",     # 用户装的技能一概不带：要用的那一个由工厂放进提示
-           "--append-system-prompt", _system(skill, env.get("FACTORY_PROJECT", "")), "--settings", json.dumps(guard),
+           "--append-system-prompt", _system(skill, env.get("FACTORY_PROJECT", ""), near), "--settings", json.dumps(guard),
            # 只带用得到的工具：别的工具光说明就占很多额度
            "--allowedTools", ",".join(tools), "--tools", ",".join(dict.fromkeys(t.split("(")[0] for t in tools))]
     cmd += ["--resume", resume] if resume else []
@@ -218,14 +251,14 @@ def _stop_builds(env: dict) -> None:
 
 
 def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], limit: int, log: Path, beat, waited=lambda: 0.0,
-        env: dict | None = None, resume: str = "") -> tuple[int, str, dict]:
+        env: dict | None = None, resume: str = "", near=()) -> tuple[int, str, dict]:
     """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做。超时是 124，没装命令行是 127。
     连不上或额度用完时原地等恢复（页面顶部会显示）；连不上的等到上限还不恢复抛出 Stuck。"""
-    model, offline, since, spent = str(models.get(STRENGTH[skill]) or ""), False, 0.0, []
+    model, offline, since, spent = str(models.get(STRENGTH.get(skill, "cheap")) or ""), False, 0.0, []
     log.parent.mkdir(parents=True, exist_ok=True)
     trace = open(log, "w", encoding="utf-8")
     while True:
-        rc, out, use = _once(wt, prompt, skill, model, tools, limit, env or {}, resume, beat, waited, trace)
+        rc, out, use = _once(wt, prompt, skill, model, tools, limit, env or {}, resume, beat, waited, trace, near)
         spent.append(use)
         used_up = bool(USED_UP.search(out.strip()))
         waiting = used_up or bool(UNREACHABLE.search(out.strip()))

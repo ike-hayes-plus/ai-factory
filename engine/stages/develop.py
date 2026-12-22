@@ -58,6 +58,7 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
                   else _prompt(batch, t, bool(git.changed(job.wt))) + (f"\n\n要解决的问题：\n{problem[-8000:]}" if problem else ""))
         try:
             rc, out, use = session.run(job.wt, prompt, skill=t["role"], models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, "ticket"),
+                                       near=t["allowed_paths"],
                                        env=env, resume=resume, log=store.state(job.project) / "logs" / f"{tid}-{job.id}-{attempt}.log",
                                        beat=lambda doing, **more: job.beat(f"{tid} {doing}", **more), waited=job.waited)
         except questions.Stuck:     # 命令行用不了、断网太久：半截改动存起来，恢复后接着做

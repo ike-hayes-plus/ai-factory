@@ -27,7 +27,7 @@ description: 架构职责：设计、定接口契约、拆任务分批；接手�
 ```json
 {"design_doc": "factory/design/文件名.md",
  "batches": [{"title": "这一批做什么", "depends": [0, "B-003"],
-   "tickets": [{"title": "", "role": "backend | frontend", "acceptance": ["验收标准"], "out_of_scope": ["不做什么"],
+   "tickets": [{"title": "", "role": "提示里列的开发职责之一", "acceptance": ["验收标准"], "out_of_scope": ["不做什么"],
                 "allowed_paths": ["只许改的路径"], "assertions": ["旧行为本来就要变、允许改断言的已有测试文件"], "depends_on": [0]}]}],
  "revise": [{"batch": "还没开工的批次号", "tickets": []}],
  "stop": ["要停下重拆的批次号"],

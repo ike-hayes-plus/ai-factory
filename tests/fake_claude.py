@@ -15,7 +15,7 @@ resumed = "--resume" in sys.argv
 role = re.search(r"^name: (\w+)", sys.argv[sys.argv.index("--append-system-prompt") + 1], re.M)[1]
 kind, key = ("batches", os.environ["FACTORY_BATCH"]) if os.environ.get("FACTORY_BATCH") else ("requirements", os.environ["FACTORY_REQUIREMENT"])
 batch = json.loads((Path(os.environ["FACTORY_PROJECT"]) / ".factory" / kind / f"{key}.json").read_text())      # 批次，或需求
-who = os.environ.get("FACTORY_TICKET") if role in ("backend", "frontend") else role
+who = os.environ.get("FACTORY_TICKET") if role in ("developer", "backend", "frontend") else role
 # 工单的剧本在工单上；别的职责的在批次或需求上（<职责>_script），没写就是：评审通过、架构解决不了
 if who != role:     # 设计拆出来的工单没有剧本：在允许的路径里写一个文件，自测
     mine = next(t for t in batch["tickets"] if t["id"] == who)
