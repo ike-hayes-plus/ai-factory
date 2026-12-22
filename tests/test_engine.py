@@ -395,10 +395,10 @@ class EngineTest(unittest.TestCase):
         self.finish(p, wt)
 
     def test_auto_answer(self):
-        """到点前不问人：按推荐项定；撤不回的、要全量的、建议放着的、合入前确认的留着；同一批最多几次；关了就不动。"""
+        """到点前不问人：按推荐项定；撤不回的、要全量的、建议放着的、合入前确认的留着；同一批同一个问题最多几次，换了问题照样定；关了就不动。"""
         _, wt = self.project("A")
         ask = lambda detail, action="": [{"question": "？", "options": [{"label": "甲", "detail": detail, "recommended": True, "action": action}, {"label": "乙"}]}]
-        add = lambda b, detail="可撤回，不用跑全量", kind="decision", action="": qs.create(wt, b, "plan", kind, b, ask(detail, action))
+        add = lambda b, detail="可撤回，不用跑全量", kind="decision", action="", title="": qs.create(wt, b, "plan", kind, title or b, ask(detail, action))
         for b, detail in (("OK", "可撤回，不用跑全量"), ("Undo", "撤不回"), ("Full", "要跑一次全量")):
             add(b, detail)
         add("Hold", action="hold")
@@ -412,6 +412,9 @@ class EngineTest(unittest.TestCase):
             add("OK")
             hub.auto_answer(wt)
         self.assertIn("OK", {q["batch"] for q in qs.waiting(wt)})
+        add("OK", title="另一个问题")
+        self.assertEqual(len(hub.auto_answer(wt)), 1)
+        self.assertEqual([q["title"] for q in qs.waiting(wt) if q["batch"] == "OK"], ["OK"])
 
     def test_holding_batch_first(self):
         """重启时有做了一半的批次，先做完它，再开排在它前面的。"""

@@ -53,7 +53,8 @@ WAIT_MINUTES = {"quick": 5, "full": 20}    # 排队超过这么久算慢；整�
 REPEAT_SECONDS = 30                        # 一次门禁里白跑超过这么久才列
 SCAN_SECONDS = 5
 REVIVE_PER_DAY = 3
-AUTO_PER_BATCH = 2        # 自动按推荐定，同一批最多几次；还停在那里就留给人
+AUTO_PER_BATCH = 2        # 自动按推荐定，同一批同一个问题（标题相同）最多几次；还停在那里就留给人。
+                          # 原来按批算：一批先后停在四个不同的问题上，第三个起没人答，白等了一夜
 NOT_AUTO = re.compile(r"(撤不回|不能撤回|无法撤回|不可撤|不能恢复|删库|删除数据|付费|花钱|收费|推送|作废|(?<!不跑)(?<!不用跑)(?<!不用)全量)")
 LABEL = "com.ai-factory.hub"
 PLIST = Path.home() / f"Library/LaunchAgents/{LABEL}.plist"
@@ -313,7 +314,7 @@ def auto_answer(wt: Path) -> list[str]:
         return []
     done = []
     for q in qs.waiting(wt):
-        used = sum(1 for x in qs.load_all(wt) if x["batch"] == q["batch"] and (x["answer"] or {}).get("via", "").startswith("自动") and x["answer"]["at"] >= auto["at"])
+        used = sum(1 for x in qs.load_all(wt) if x["batch"] == q["batch"] and x["title"] == q["title"] and (x["answer"] or {}).get("via", "").startswith("自动") and x["answer"]["at"] >= auto["at"])
         wait = 300 * used if q["kind"] == "line" or q.get("env") else 0       # 环境问题隔一阵再试
         if q["kind"] == "approval" or used >= AUTO_PER_BATCH or time.time() - _dt.datetime.fromisoformat(q["created"]).timestamp() < wait:
             continue
