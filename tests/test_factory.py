@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
@@ -38,7 +39,7 @@ import session  # noqa: E402
 import store  # noqa: E402
 import watchdog  # noqa: E402
 import web  # noqa: E402
-from stages import deliver, design, requirement  # noqa: E402
+from stages import deliver, design, requirement, review  # noqa: E402
 
 TOML = '''main = "main"
 push = true
@@ -769,12 +770,26 @@ class FactoryTest(unittest.TestCase):
         self.assertIn("[modules.web]", git(self.repo, "show", "main:factory.toml"))
         self.assertIn("web", self.lines("runs"))
         self.assertIn("新加模块 web", git(self.repo, "log", "--format=%s", "main"))
-        from types import SimpleNamespace
-        from stages import requirement
         fake = SimpleNamespace(project=self.repo, cfg=config.committed(self.repo))
         self.assertEqual([bool(requirement._new_modules(fake, t)) for t in
                           ('[modules.api]\npath = "api"\ntest = "x"\ndeps = ["app"]\n', '[modules.app]\npath = "x"\n', 'push = false\n',
                            '[modules.api]\npath = "api"\ntest = "x"\ndeps = ["nope"]\n')], [False, True, True, True])
+
+    def test_discover_compare(self):
+        """构建工具说的模块和依赖跟 factory.toml 对不上的报出来：多了、少了、依赖不同；名字可以不同，按目录对。"""
+        cfg = config.parse('main = "main"\n[modules.app]\npath = "app"\ntest = "x"\ndeps = ["lib"]\n[modules.lib]\npath = "lib"\ntest = "x"\n')
+        same = {"a": {"path": "app", "deps": ["l"]}, "l": {"path": "lib/", "deps": []}}
+        self.assertEqual(config.compare(cfg, same), [])
+        self.assertEqual(config.compare(cfg, {"a": {"path": "app", "deps": []}, "l": {"path": "lib"}, "w": {"path": "web"}}),
+                         ["构建工具有模块 w（web），factory.toml 里没有", "模块 app 的依赖：factory.toml 写的是 ['lib']，构建工具说的是 []"])
+
+    def test_review_after_gate_fix_only_delta(self):
+        """评审通过后整批门禁没过、架构修过：复审只看修的那部分。"""
+        rv = {"passed_head": "abc", "round": 1, "head": "abc"}
+        with mock.patch.object(review, "_verdict", return_value=({"blocking": []}, "s", "")) as v:
+            review._review(SimpleNamespace(wt=self.repo, cfg=config.committed(self.repo), beat=lambda *a, **k: None,
+                                           project=self.repo), {"id": "B1", "tickets": []}, rv)
+        self.assertIn("git diff abc..HEAD", v.call_args[0][1])
 
     def test_module_files(self):
         """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""

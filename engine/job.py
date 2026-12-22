@@ -3,6 +3,7 @@
 
 用法：python3 engine/job.py <项目目录> <作业编号>
 """
+import json
 import os
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import time
 import traceback
 from pathlib import Path
 
+import build
 import config
 import gate
 import git
@@ -210,10 +212,27 @@ def _daily(job: Job) -> tuple[bool, str]:
     if not ok and not fixing:
         found = _traced(job, name, last.get("ok_at", ""))
         rid = requirement.submit(project, f"主分支的每日检查没过，把它修好。没过的是模块 {name}。{found}输出的最后一段：\n\n{text[-3000:]}")
+    drift = _drift(job)
     used = {u["name"]: u["stamp"] for u in config.used(project, job.cfg)}
     store.write_json(f, {**last, "head": head, "ok": ok, "requirement": rid, "used": used,
                          **({"ok_at": store.now(), "ok_head": head, "ok_used": used} if ok else {})})
-    return True, "" if ok else f"模块 {name} 没过"
+    return True, "；".join(p for p in ["" if ok else f"模块 {name} 没过", drift] if p)
+
+
+def _drift(job: Job) -> str:
+    """项目配了 discover 的：构建工具说的模块和依赖跟 factory.toml 对不上的，记在每日检查的结果里提醒用户，不停下、不自动改。"""
+    command = job.cfg.get("discover")
+    if not command:
+        return ""
+    log = store.state(job.project) / "logs" / f"discover-{job.id}.log"
+    code, _, timed_out = build.execute(job.project, job.id, command, job.wt, {**os.environ}, gate.SCOPE_SECONDS, log, own=job.wt)
+    text = log.read_text(encoding="utf-8", errors="replace")
+    try:
+        found = json.loads(text[text.index("{"):]) if code == 0 and not timed_out else None
+    except ValueError:
+        found = None
+    problems = config.compare(job.cfg, found) if found is not None else [f"discover 命令没跑成：{text[-300:]}"]
+    return ("factory.toml 和构建工具对不上：" + "；".join(problems[:10])) if problems else ""
 
 
 def _traced(job: Job, name: str, since: str) -> str:

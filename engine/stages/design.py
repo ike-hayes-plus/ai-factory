@@ -163,7 +163,7 @@ def plan(job, document: str) -> bool:
                                     for b in unfinished) if unfinished else ""] if p)
     fresh = "\n\n".join(p for p in [
         f"给需求 {rid} 做设计、拆任务、分批。需求文档（{doc}）的内容：\n{document}",
-        config.overview(job.cfg, roles=True),
+        config.overview(job.cfg, roles=True, focus=[m for m in r.get("modules", []) if m in job.cfg["modules"]]),
         f"这个需求新加的模块（用户已同意；目录由工单建出来，建全后引擎写进 factory.toml，工单不用改它）：\n{r['new_modules']}" if r.get("new_modules") else "",
         f"开发职责（工单的 role 从这里选）：{'、'.join(sorted(session.roles(job.project)))}", news] if p)
     data = None

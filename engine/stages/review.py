@@ -61,11 +61,14 @@ def _review(job, batch: dict, rv: dict) -> dict:
     head, runs = git.sh(job.wt, "rev-parse", "HEAD")[1], bool(batch.get("final") and job.cfg["run"])
     job.beat(f"评审第 {rv.get('round', 0) + 1} 轮")
     data, why = None, ""
+    # 上次已经通过、整批门禁没过由架构修过的：只看修的这部分，别的上次评过
+    fixed = (f"上次评审已经通过（到 {rv['passed_head']}），之后整批门禁没过、由架构修了，修的改动是 `git diff {rv['passed_head']}..HEAD`。"
+             "只核对这些修改对不对、有没有带来新的阻断项，别的上次已经评过，不重新通读。") if rv.get("passed_head") and not rv.get("blocking") else ""
     if rv.get("session"):
-        data, sid, why = _verdict(job, f"开发改完了，改动是 `git diff {rv.get('head')}..HEAD`。只核对上一轮的问题改好没有、修改有没有带来新的阻断项，"
-                                  "不重新通读。按同样的格式给结论。", rv["session"], "review", batch["id"], runs)
+        data, sid, why = _verdict(job, (fixed or f"开发改完了，改动是 `git diff {rv.get('head')}..HEAD`。只核对上一轮的问题改好没有、修改有没有带来新的阻断项，"
+                                  "不重新通读。") + "按同样的格式给结论。", rv["session"], "review", batch["id"], runs)
     if data is None:
-        data, sid, why = _verdict(job, _prompt(job, batch), "", "review", batch["id"], runs)
+        data, sid, why = _verdict(job, _prompt(job, batch) + (f"\n\n{fixed}" if fixed else ""), "", "review", batch["id"], runs)
     if data is None:
         raise questions.Stuck(f"评审没有给出能读的结论：{why}")
     return {**rv, **data, "round": rv.get("round", 0) + 1, "session": sid, "head": head}
@@ -118,7 +121,9 @@ def run(job, before_change=lambda: None) -> None:
             rv = store.change(job.project, "batches", job.target, {"review": {**rv, "blocking": []}})["review"]
         rv = _review(job, batch, rv)
         if not rv["blocking"]:
-            rv["passed"] = True
+            rv["passed"], rv["passed_head"] = True, rv["head"]
+        else:       # 又有了阻断项：下一轮照常核对上一轮的问题
+            rv.pop("passed_head", None)
         store.change(job.project, "batches", job.target, {"review": rv})
 
 

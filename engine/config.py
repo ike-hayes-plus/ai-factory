@@ -10,7 +10,7 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
        "ignore", "affected", "common_names", "together", "prebuild", "uses", "limits", "rules_files",
-       "remote", "env", "setup"}
+       "remote", "env", "setup", "discover"}
 USES = {"project", "version", "modules"}
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
 MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
@@ -90,7 +90,7 @@ def parse(text: str) -> dict:
             "limits": {k: int(v) for k, v in raw.get("limits", {}).items()},
             "rules_files": [str(p) for p in raw.get("rules_files", [])],
             "remote": str(raw.get("remote", "origin")), "env": {str(k): str(v) for k, v in raw.get("env", {}).items()},
-            "setup": str(raw.get("setup", "")),
+            "setup": str(raw.get("setup", "")), "discover": str(raw.get("discover", "")),
             "not_secret": [str(p) for p in raw.get("not_secret", [])]}
 
 
@@ -164,6 +164,23 @@ def _index(cfg: dict) -> dict[str, str]:
     return cached
 
 
+def compare(cfg: dict, found) -> list[str]:
+    """构建工具说的模块和依赖（discover 命令的输出：{"模块名": {"path": "目录", "deps": [...]}}）和 factory.toml 对不上的地方。
+    只按目录对：名字可以不同。只报不改：抄错了指纹和上下游跟着错，改不改由用户定。"""
+    if not isinstance(found, dict) or not all(isinstance(v, dict) for v in found.values()):
+        return ["discover 的输出不是 {模块名: {path, deps}}"]
+    whole = lambda p: "" if str(p).strip("/") in ("", ".") else str(p).strip("/")
+    mine = {m["path"]: n for n, m in cfg["modules"].items()}
+    theirs = {whole(v.get("path", "")): k for k, v in found.items()}
+    out = [f"构建工具有模块 {theirs[p]}（{p or '.'}），factory.toml 里没有" for p in sorted(set(theirs) - set(mine))]
+    out += [f"factory.toml 的模块 {mine[p]}（{p or '.'}），构建工具里没有" for p in sorted(set(mine) - set(theirs))]
+    for p in sorted(set(mine) & set(theirs)):
+        said = {mine.get(whole(found[d].get("path", "")), d) for d in found[theirs[p]].get("deps", []) if d in found}
+        if said != set(cfg["modules"][mine[p]]["deps"]):
+            out.append(f"模块 {mine[p]} 的依赖：factory.toml 写的是 {sorted(cfg['modules'][mine[p]]['deps'])}，构建工具说的是 {sorted(said)}")
+    return out
+
+
 def producers(project: Path, cfg: dict | None = None) -> list[Path]:
     """这个项目读得到谁装进本机仓库的构件：它自己，加 [[uses]] 里的项目（相对本项目目录写的按本项目目录算）。"""
     try:
@@ -186,10 +203,17 @@ def used(project: Path, cfg: dict) -> list[dict]:
     return out
 
 
-def overview(cfg: dict, roles: bool = False) -> str:
-    """交给会话的项目地图：模块、目录、一句话说明，文档索引在哪。会话照它按需去读，不用先把仓库扫一遍。"""
+MAP_LIMIT = 30      # 模块比这多的，地图只细列这次涉及的模块和它们的上下游，别的只列名字
+
+
+def overview(cfg: dict, roles: bool = False, focus=()) -> str:
+    """交给会话的项目地图：模块、目录、一句话说明，文档索引在哪。会话照它按需去读，不用先把仓库扫一遍。
+    focus 是这次涉及的模块：模块很多时只细列它们和上下游，提示不随模块数涨。"""
+    near = set(focus) | upstream(cfg, set(focus)) | downstream(cfg, set(focus)) if focus and len(cfg["modules"]) > MAP_LIMIT else set(cfg["modules"])
     lines = [f"- {n}：{m['path'] or '.'}" + (f"（{m['role']}）" if roles else "") + (f" —— {m['desc']}" if m["desc"] else "")
-             for n, m in cfg["modules"].items()]
+             for n, m in cfg["modules"].items() if n in near]
+    if rest := [n for n in cfg["modules"] if n not in near]:
+        lines.append(f"- 其余 {len(rest)} 个模块（和这次的需求不相邻，要看再查 factory.toml）：{'、'.join(rest)}")
     index = cfg.get("docs_index")
     return "项目的模块：\n" + "\n".join(lines) + (f"\n\n文档索引在 {index}：先读它，只读和这次有关的章节，不通读文档" if index else "")
 

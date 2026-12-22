@@ -172,7 +172,14 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     queued = any(j.get("waiting_since") for j in jobs)
     # 构建在排队：先派不用马上构建的；和在做的批次改同样文件的往后放；做到一半（占着工作间）的批次先做完，再开新的
     begun = lambda w: w[0] == "batch" and bool((store.load(project, "batches", w[1]) or {}).get("worktree"))
-    wanted.sort(key=lambda w: (queued and w[0] in BUILDS, w[0] == "batch" and _overlaps(project, w[1], running), not begun(w)))
+    # 同样条件下，等着它的批次多的先派（被依赖的先做）
+    waiting_on: dict[str, int] = {}
+    for b in store.every(project, "batches"):
+        if b["state"] not in ("delivered", "withdrawn"):
+            for d in b.get("depends", []):
+                waiting_on[d] = waiting_on.get(d, 0) + 1
+    wanted.sort(key=lambda w: (queued and w[0] in BUILDS, w[0] == "batch" and _overlaps(project, w[1], running), not begun(w),
+                               -waiting_on.get(w[1], 0) if w[0] == "batch" else 0))
     # 等通道的作业不占名额；它一等到就接着做，不用再排，所以这里只管新派的
     started = []
     for kind, target in wanted[:max(0, capacity - sum(1 for j in jobs if j.get("holds_slot", True)))]:
