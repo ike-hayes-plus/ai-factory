@@ -8,7 +8,7 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret"}
-MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit"}
+MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks"}
 
 
 def committed(project: Path) -> dict:
@@ -42,7 +42,7 @@ def parse(text: str) -> dict:
     whole = lambda path: "" if path.strip("/") in ("", ".") else path.strip("/")       # "." 是整个仓库
     modules = {name: {"path": whole(m["path"]), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
                       "test": m.get("test", ""), "quick": m.get("quick", ""), "lint": m.get("lint", ""),
-                      "role": m.get("role", "backend"), "limit": int(m.get("limit", 0))}
+                      "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False))}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]

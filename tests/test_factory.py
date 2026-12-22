@@ -621,6 +621,42 @@ class FactoryTest(unittest.TestCase):
         b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"]), ticket("T2", ["put app/src/b.txt 好", "selftest"])))
         self.assertEqual((b["state"], self.lines("builds"), self.lines("runs")), ("delivered", ["lib"], ["run", "run"]))
 
+    def test_ticket_gate_compiles_dependents(self):
+        """工单改到被依赖的模块：工单门禁把直接依赖它的模块编译一遍（接口改坏了当场拦住），不跑它们的测试。"""
+        (self.repo / "lib").mkdir()
+        (self.repo / "lib/a.txt").write_text("库\n")
+        self.configure(TOML + 'build = \'echo app >> "$BOX/builds"\'\ndeps = ["lib"]\n\n[modules.lib]\npath = "lib"\n'
+                       'build = \'echo lib >> "$BOX/builds"\'\ntest = \'echo lib >> "$BOX/runs"\'\n')
+        (self.repo / "lib/a.txt").write_text("库改了\n")
+        self.assertTrue(gate.check(self.repo, self.repo, {"lib/a.txt"})[0])
+        self.assertEqual((self.lines("builds"), self.lines("runs")), (["lib", "app"], ["lib"]))
+
+    def test_checks_module_follows_what_it_checks(self):
+        """检查别的模块的模块（checks）：它检查的模块改了就跟着跑快测，快测拿得到改动清单、只挑相关的检查。"""
+        (self.repo / "rules").mkdir()
+        (self.repo / "rules/r.txt").write_text("规则\n")
+        self.configure(TOML + '\n[modules.rules]\npath = "rules"\ndeps = ["app"]\nchecks = true\ntest = "true"\n'
+                       'quick = \'echo rules >> "$BOX/runs"; cat "$FACTORY_CHANGED" >> "$BOX/seen"\'\n')
+        (self.repo / "app/src/a.txt").write_text("好\n")
+        self.assertTrue(gate.check(self.repo, self.repo, {"app/src/a.txt"})[0])
+        self.assertEqual((self.lines("runs"), self.lines("seen")), (["run", "rules"], ["app/src/a.txt"]))
+
+    def test_module_files(self):
+        """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""
+        cfg = config.parse('main = "main"\n[modules.p]\npath = "p"\ntest = "x"\n[modules.c]\npath = "p/c"\ntest = "x"\n')
+        self.assertEqual(build._own({"p/a.java": 1, "p/c/b.java": 1, "factory/d.md": 1}, cfg, "p"), ["p/a.java"])
+        cfg = config.parse('main = "main"\n[modules.all]\npath = "."\ntest = "x"\n')
+        self.assertEqual(build._own({"README.md": 1, "LICENSE": 1, "src/a.py": 1, "src/data.txt": 1, "factory/d.md": 1}, cfg, "all"),
+                         ["src/a.py", "src/data.txt"])
+
+    def test_missing_command_vs_code(self):
+        """退出码 126、127：命令本身找不到才算环境坏了；找得到、是它里面调错了的，交给开发改。"""
+        env = dict(os.environ)
+        self.assertTrue(build._missing("no-such-tool-xyz test", self.repo, env))
+        self.assertTrue(build._missing("./run.sh", self.repo, env))
+        self.assertFalse(build._missing("bash -c 'no-such-tool-xyz'", self.repo, env))
+        self.assertFalse(build._missing("FOO=1 true", self.repo, env))
+
     def test_broken_environment_stops_everything(self):
         """测试命令报告环境坏了：不让开发改代码、不交给架构，全部停下等用户；修好后接着做，改到一半的还在。"""
         self.configure('main = "main"\n\n[modules.app]\npath = "app"\ntest = \'test ! -e "$BOX/broken" || exit 75\'\n')

@@ -175,13 +175,16 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     common = sorted(f for f in files if config.shared(cfg, f))
     if whole and common:
         names |= _scope(project, wt, cfg, common, wide, job)
-    compiled = set()        # 只构建、不跑测试的下游
+    # 检查别的模块的模块（架构规则、接口兼容、登记核对这类，checks）：它依赖的模块改了就跟着验，它的快测按改动挑要跑的检查
+    names |= {n for n, m in cfg["modules"].items() if m["checks"] and config.upstream(cfg, {n}) & names}
+    # 只构建、不跑测试的下游。工单门禁编译直接依赖改动模块的：接口、签名改坏了当场拦住，不等整批
+    compiled = {n for n, m in cfg["modules"].items() if set(m["deps"]) & names} - names
     if whole:
         old = {Path(f).stem for f in git.sh(wt, "diff", "--name-only", "--no-renames", "--diff-filter=MD", f"{cfg['main']}...HEAD")[1].splitlines()}
         below = config.downstream(cfg, names) - names
         tested = {n for n in below if _mentioned(wt, cfg, n, old)}
         names |= tested
-        compiled = below - tested
+        compiled = below - names
     # 静态检查不用构建、不排队，几分钟就能报出格式和规范问题：先把要验的模块都查完、一次报全，没过就不进构建排队
     ok, text, _ = _verify(project, wt, cfg, [(n, "lint") for n in config.ordered(cfg, names)], job, whole, files, every=True)
     if not ok:

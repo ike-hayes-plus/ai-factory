@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -81,8 +82,13 @@ def _snapshot(wt: Path) -> dict:
     return snap
 
 
-def _own(files: dict, path: str) -> list[str]:
-    return [f for f in files if not path or f == path or f.startswith(path + "/")]
+def _own(files: dict, cfg: dict, name: str) -> list[str]:
+    """归这个模块的文件：嵌套的子模块的不算（子模块改了父模块不用重来）；工厂写的需求和设计文档（factory/）不算；
+    整个仓库是一个模块（path 为空）时，根目录的说明文档、许可证也不算。模块里的 .txt、图片这类可能是测试资源，照算。"""
+    path = cfg["modules"][name]["path"]
+    mine = [f for f in files if (not path or f == path or f.startswith(path + "/")) and config.owner(cfg, f) == name
+            and not f.startswith("factory/")]
+    return [f for f in mine if "/" in f or not (f.lower().endswith(config.DOCS) or f.upper().startswith("LICENSE"))] if not path else mine
 
 
 def content(wt: Path, cfg: dict, name: str) -> str:
@@ -96,7 +102,7 @@ def _content(snap: dict, cfg: dict, name: str) -> str:
         files, m = snap["files"], cfg["modules"][name]
         if "shared" not in snap:
             snap["shared"] = {f for f in files if config.shared(cfg, f)}
-        mine = sorted(set(_own(files, m["path"])) | snap["shared"])
+        mine = sorted(set(_own(files, cfg, name)) | snap["shared"])
         h = hashlib.sha256("".join(f"{f}\0{files[f]}\n" for f in mine).encode())
         for dep in sorted(m["deps"]):
             h.update(_content(snap, cfg, dep).encode())
@@ -193,6 +199,25 @@ RUNTIME_SECONDS = 60
 _RUNTIMES: dict[str, str] = {}      # 运行环境命令 → 它的输出；一个进程里只问一次
 
 
+def _missing(command: str, cwd: Path, env: dict) -> bool:
+    """命令本身（第一个词）找不到或不能执行：多半是服务的环境里缺东西，改代码没用。
+    命令找得到、是它里面调的东西找不到的（开发写的脚本调错了命令），退出码一样是 126、127，那是代码的问题。"""
+    try:
+        words = [w for w in shlex.split(command) if "=" not in w.split("/")[0]]
+    except ValueError:
+        return False
+    if not words:
+        return False
+    first = words[0]
+    if "/" in first:
+        target = Path(first) if first.startswith("/") else cwd / first
+        return not (target.is_file() and os.access(target, os.X_OK))
+    return shutil.which(first, path=env.get("PATH")) is None and first not in BUILTINS
+
+
+BUILTINS = {"cd", "exec", "eval", "source", ".", "test", "[", "true", "false", "exit", "export", "set", "command"}
+
+
 def runtime(cfg: dict) -> str:
     """项目配的运行环境命令（runtime，比如 java -version; node -v）的输出。换了 JDK、Node 的，以前的通过记录不能再沿用。"""
     command = cfg.get("runtime") or ""
@@ -265,6 +290,6 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     elif ok:
         store.write_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json",
                          {"ok": True, "at": store.now(), "job": job, "seconds": seconds})
-    if code in (BROKEN, 126, 127):      # 126、127 是命令找不到、不能执行：多半是服务的环境里缺东西，改代码没用
+    if code == BROKEN or code in (126, 127) and _missing(cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env):
         raise questions.Stuck(f"模块 {name} 的{LABEL[kind]}命令报告环境坏了，不是代码的问题：\n{text[-1500:]}", scope="global")
     return ok, text, False, timed_out
