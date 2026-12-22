@@ -106,7 +106,7 @@ def per_requirement(project: Path) -> dict[str, dict]:
     """每个需求：花了多少额度（它自己的分析，加上它出的批次的全部步骤）、从确认到交付用了多久、问了用户几次、被返工了几次。"""
     reqs = store.every(project, "requirements")
     owner = {b["id"]: b.get("requirement", "") for b in store.every(project, "batches")}
-    owner |= {j["id"]: owner.get(j["target"], j["target"] if j["target"].startswith("R") else "") for j in store.every(project, "jobs")}
+    owner |= {j["id"]: owner.get(j["target"], j["target"] if j["target"].startswith("R") else "") for j in store.every(project, "jobs", archived=True)}
     out = {r["id"]: {"cost": 0.0, "asked": 0, "redone": 0,
                      "lead": round(_seconds(r["delivered"]) - _seconds(r["confirmed"])) if r.get("delivered") and r.get("confirmed") else 0}
            for r in reqs}
@@ -189,7 +189,7 @@ def report(project: Path) -> str:
 
 def summary(project: Path) -> list[dict]:
     """每批的用时、排队时间占比、额度、一次通过率。"""
-    jobs = {j["id"]: j["target"] for j in store.every(project, "jobs")}
+    jobs = {j["id"]: j["target"] for j in store.every(project, "jobs", archived=True)}
     out: dict[str, dict] = {}
     for r in rows(project):
         key = r.get("batch") or r.get("target") or jobs.get(r.get("job", ""), "")

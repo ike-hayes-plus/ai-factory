@@ -661,6 +661,19 @@ class FactoryTest(unittest.TestCase):
         (self.repo / "app/src/a.txt").write_text("又改了\n")
         self.assertFalse(build.run(self.repo, self.repo, cfg, "app", "quick", changed={"app/src/a.txt"})[0])
 
+    def test_tidy_state(self):
+        """一天收拾一次：结束了一周的作业挪进归档，调度只读在用的；报表照样找得到；编号不撞。旧日志删掉。"""
+        old, now = job.new(self.repo, "batch", "B1"), job.new(self.repo, "batch", "B2")
+        store.change(self.repo, "jobs", old, {"state": "done", "ended": time.time() - 8 * 86400})
+        log = store.state(self.repo) / "logs" / "old.log"
+        store.write_text(log, "x")
+        os.utime(log, (time.time() - 31 * 86400,) * 2)
+        store.tidy(self.repo)
+        self.assertEqual(([j["id"] for j in store.every(self.repo, "jobs")], len(store.every(self.repo, "jobs", archived=True)), log.exists()),
+                         ([now], 2, False))
+        (store.state(self.repo) / "jobs" / ".next-J").unlink()
+        self.assertEqual(job.new(self.repo, "batch", "B3"), "J-003")
+
     def test_module_files(self):
         """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""
         cfg = config.parse('main = "main"\n[modules.p]\npath = "p"\ntest = "x"\n[modules.c]\npath = "p/c"\ntest = "x"\n')

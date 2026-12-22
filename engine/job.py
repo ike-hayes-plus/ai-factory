@@ -216,7 +216,7 @@ def _traced(job: Job, name: str, since: str) -> str:
     记一笔，报表里看得出哪些模块的判断范围老是漏。"""
     project, cfg = job.project, config.load(job.wt)
     paths = [cfg["modules"][m]["path"] for m in {name} | config.upstream(cfg, {name}) if m in cfg["modules"]]
-    owner = {j["id"]: j["target"] for j in store.every(project, "jobs")}
+    owner = {j["id"]: j["target"] for j in store.every(project, "jobs", archived=True)}
     tested = {owner.get(r.get("job", "")) for r in records.rows(project) if r.get("module") == name and r.get("step") in ("test", "quick")}
     suspects = [b["id"] for b in store.every(project, "batches") if b["state"] == "delivered" and b.get("delivered", "") >= since
                 and any(git.within(a.rstrip("/"), paths) or config.shared(cfg, a.rstrip("/")) or any(git.within(p, [a]) for p in paths)

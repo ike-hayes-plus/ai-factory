@@ -142,6 +142,10 @@ def busy(project: Path) -> int:
 def tick(project: Path, capacity: int) -> list[str]:
     """过一遍一个项目。capacity 是这个项目能用的名额（含它自己占着的）。返回这次派了哪些作业。"""
     watchdog.sweep(project)
+    tidied = store.state(project) / "tidied"
+    if not tidied.is_file() or tidied.read_text().strip() != time.strftime("%Y-%m-%d"):
+        store.tidy(project)
+        store.write_text(tidied, time.strftime("%Y-%m-%d"))
     if not job.paused():        # 暂停时不替用户答问题：答完的批次会在恢复前就被放开
         questions.auto(project)
     _notify(project)

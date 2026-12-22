@@ -84,13 +84,25 @@ def _snapshot(wt: Path) -> dict:
     return snap
 
 
-def _own(files: dict, cfg: dict, name: str) -> list[str]:
-    """归这个模块的文件：嵌套的子模块的不算（子模块改了父模块不用重来）；工厂写的需求和设计文档（factory/）不算；
+def _groups(files, cfg: dict) -> tuple[dict[str, list[str]], set[str]]:
+    """一次把全部文件分到模块里：每个模块的文件、不属于模块的非文档文件（config.shared）。
+    归这个模块的文件：嵌套的子模块的不算（子模块改了父模块不用重来）；工厂写的需求和设计文档（factory/）不算；
     整个仓库是一个模块（path 为空）时，根目录的说明文档、许可证也不算。模块里的 .txt、图片这类可能是测试资源，照算。"""
-    path = cfg["modules"][name]["path"]
-    mine = [f for f in files if (not path or f == path or f.startswith(path + "/")) and config.owner(cfg, f) == name
-            and not f.startswith("factory/")]
-    return [f for f in mine if "/" in f or not (f.lower().endswith(config.DOCS) or f.upper().startswith("LICENSE"))] if not path else mine
+    mine: dict[str, list[str]] = {n: [] for n in cfg["modules"]}
+    shared = set()
+    for f in files:
+        n = config.owner(cfg, f)
+        if n is None:
+            if config.shared(cfg, f, owned=False):
+                shared.add(f)
+        elif not f.startswith("factory/") and (cfg["modules"][n]["path"] or "/" in f
+                                               or not (f.lower().endswith(config.DOCS) or f.upper().startswith("LICENSE"))):
+            mine[n].append(f)
+    return mine, shared
+
+
+def _own(files, cfg: dict, name: str) -> list[str]:
+    return _groups(files, cfg)[0][name]
 
 
 def content(wt: Path, cfg: dict, name: str) -> str:
@@ -102,9 +114,9 @@ def content(wt: Path, cfg: dict, name: str) -> str:
 def _content(snap: dict, cfg: dict, name: str) -> str:
     if name not in snap["content"]:
         files, m = snap["files"], cfg["modules"][name]
-        if "shared" not in snap:
-            snap["shared"] = {f for f in files if config.shared(cfg, f)}
-        mine = sorted(set(_own(files, cfg, name)) | snap["shared"])
+        if "groups" not in snap:
+            snap["groups"] = _groups(files, cfg)
+        mine = sorted(set(snap["groups"][0][name]) | snap["groups"][1])
         h = hashlib.sha256("".join(f"{f}\0{files[f]}\n" for f in mine).encode())
         for dep in sorted(m["deps"]):
             h.update(_content(snap, cfg, dep).encode())

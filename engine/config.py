@@ -86,18 +86,32 @@ DOCS = (".md", ".txt", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg")
 OWN = ("factory.toml", ".gitignore")       # 工厂自己的配置（命令变了指纹本来就变）、忽略规则（只影响哪些文件算进来）
 
 
-def shared(cfg: dict, path: str) -> bool:
+def shared(cfg: dict, path: str, owned: bool = True) -> bool:
     """不属于任何模块、又不是文档的文件（根构建配置、共用的质量规则这类）：可能影响全部模块，影响到哪些程序判断不了。
     默认从严：没声明成模块的都算，免得改坏了没人验。工厂写的需求和设计文档（factory/）不算。"""
     name = path.rsplit("/", 1)[-1]
-    return (owner(cfg, path) is None and not path.lower().endswith(DOCS) and not path.startswith("factory/")
+    return ((not owned or owner(cfg, path) is None) and not path.lower().endswith(DOCS) and not path.startswith("factory/")
             and path not in OWN and not name.upper().startswith("LICENSE"))
 
 
+def _index(cfg: dict) -> dict[str, str]:
+    """模块目录 → 模块名。同一份配置只建一次。"""
+    cached = cfg.get("_paths")
+    if cached is None or len(cached) != len(cfg["modules"]):
+        cached = cfg["_paths"] = {m["path"]: n for n, m in cfg["modules"].items()}
+    return cached
+
+
 def owner(cfg: dict, path: str) -> str | None:
-    """文件属于哪个模块；模块目录有嵌套时取最深的。不属于任何模块的（文档、根目录文件）返回 None。"""
-    hits = [n for n, m in cfg["modules"].items() if not m["path"] or path == m["path"] or path.startswith(m["path"] + "/")]
-    return max(hits, key=lambda n: len(cfg["modules"][n]["path"])) if hits else None
+    """文件属于哪个模块；模块目录有嵌套时取最深的。不属于任何模块的（文档、根目录文件）返回 None。
+    从文件往上逐级查目录：耗时只和目录深度有关，和模块多少无关（大仓库每个文件都要问一次）。"""
+    index, p = _index(cfg), path
+    while True:
+        if p in index:
+            return index[p]
+        if not p:
+            return None
+        p = p.rsplit("/", 1)[0] if "/" in p else ""
 
 
 def downstream(cfg: dict, names: set[str]) -> set[str]:

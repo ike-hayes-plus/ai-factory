@@ -86,7 +86,8 @@ def next_number(folder: Path, prefix: str) -> int:
     try:
         n = int(counter.read_text())
     except (OSError, ValueError):
-        taken = [int(f.stem.rsplit("-", 1)[-1]) for f in folder.glob(f"{prefix}-*") if f.stem.rsplit("-", 1)[-1].isdigit()]
+        taken = [int(f.stem.rsplit("-", 1)[-1]) for f in [*folder.glob(f"{prefix}-*"), *folder.glob(f"archive/*/{prefix}-*")]
+                 if f.stem.rsplit("-", 1)[-1].isdigit()]
         taken += [int(f.name[len(prefix):]) for f in folder.glob(f"{prefix}*") if f.name[len(prefix):].isdigit()]
         n = max(taken, default=0) + 1
     write_text(counter, str(n + 1))
@@ -99,10 +100,31 @@ def order(key: str) -> tuple:
     return (head, int(n)) if n.isdigit() else (key, 0)
 
 
-def every(project: Path, kind: str) -> list[dict]:
-    """这一类的全部记录；读不出来的不在里面，由 broken 报出来。"""
-    rows = [read_json(f) for f in sorted((state(project) / kind).glob("*.json"), key=lambda f: order(f.stem))]
+def every(project: Path, kind: str, archived: bool = False) -> list[dict]:
+    """这一类的全部记录；读不出来的不在里面，由 broken 报出来。archived 连归档了的一起（报表按作业找需求用）。"""
+    folder = state(project) / kind
+    files = list(folder.glob("*.json")) + (list(folder.glob("archive/*/*.json")) if archived else [])
+    rows = [read_json(f) for f in sorted(files, key=lambda f: order(f.stem))]
     return [r for r in rows if isinstance(r, dict)]
+
+
+KEEP_DAYS = {"jobs": 7, "logs": 30, "build": 30}     # 结束了的作业留几天再归档；日志、通过记录留几天
+
+
+def tidy(project: Path) -> None:
+    """一天收拾一次：结束了的作业挪进按月的归档（调度每 3 秒读一遍在用的，越积越慢）；旧日志、旧的通过记录删掉
+    （通过记录没了只是同样的内容要重跑一次）。测试用例的比较依据（build/cases）不删。"""
+    now = time.time()
+    for f in (state(project) / "jobs").glob("*.json"):
+        j = read_json(f)
+        if isinstance(j, dict) and j.get("state") in ("done", "failed") and now - (j.get("ended") or now) > KEEP_DAYS["jobs"] * 86400:
+            month = time.strftime("%Y-%m", time.localtime(j["ended"]))
+            (f.parent / "archive" / month).mkdir(parents=True, exist_ok=True)
+            os.replace(f, f.parent / "archive" / month / f.name)
+    for kind in ("logs", "build"):
+        for f in (state(project) / kind).glob("*"):
+            if f.is_file() and now - f.stat().st_mtime > KEEP_DAYS[kind] * 86400:
+                f.unlink(missing_ok=True)
 
 
 KINDS = ("requirements", "batches", "jobs", "questions")
