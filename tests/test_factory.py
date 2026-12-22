@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent
@@ -1165,6 +1166,37 @@ class FactoryTest(unittest.TestCase):
                               (f"touch {wt}/app/y && cat {given} && git status -s", 0)):
             got = build.execute(self.repo, "", command, wt, {**os.environ, "FACTORY_CHANGED": str(given)}, 60, log, own=wt)[0]
             self.assertEqual(got != 0, bool(code), (command, log.read_text()))
+
+    def test_no_sandbox_stops_unless_agreed(self):
+        """机器上没有沙箱：项目命令不悄悄不隔离跑，停下等用户；用户在这台机器上明说同意了才跑。"""
+        wt = self.repo / ".factory/worktrees/W1"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(wt), "main")
+        log = self.repo / ".factory/logs/x.log"
+        with mock.patch.object(build, "SANDBOX", None):
+            with self.assertRaises(questions.Stuck) as stuck:
+                build.execute(self.repo, "", "true", wt, dict(os.environ), 60, log, own=wt)
+            self.assertEqual(stuck.exception.scope, "global")
+            self.assertIn("不隔离", cli.unsandboxed(["on"]))
+            self.assertEqual(build.execute(self.repo, "", "true", wt, dict(os.environ), 60, log, own=wt)[0], 0)
+            cli.unsandboxed(["off"])
+            self.assertRaises(questions.Stuck, build.execute, self.repo, "", "true", wt, dict(os.environ), 60, log, own=wt)
+
+    def test_committed_plain_files_readable(self):
+        """看着像密钥、其实提交在仓库里的：测试目录里的、配置里 not_secret 列出的放行；没提交的、没列的照旧拦。"""
+        self.configure('not_secret = ["web/.env.development"]\n' + TOML)
+        for f in ("app/src/test/certs/a.pem", "web/.env.development", ".env"):
+            (self.repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / f).write_text("x\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "文件")
+        wt = self.repo / ".factory/worktrees/W1"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(wt), "main")
+        (wt / "app/src/test/certs/new.pem").write_text("x\n")
+
+        def read(path: str) -> int:
+            return subprocess.run([sys.executable, str(SRC / "hooks/guard.py")], text=True, stderr=subprocess.DEVNULL,
+                                  input=json.dumps({"cwd": str(wt), "tool_name": "Read", "tool_input": {"file_path": path}})).returncode
+        self.assertEqual([read(f) for f in ("app/src/test/certs/a.pem", "web/.env.development", ".env", "app/src/test/certs/new.pem")], [0, 0, 2, 2])
 
     def test_review_runs_project_through_factory(self):
         """评审做最终核对时由工厂的入口把项目运行起来：输出交给评审，命令留下的后台进程（起的服务）跟着收掉。"""

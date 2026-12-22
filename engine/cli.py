@@ -9,6 +9,7 @@
     factory pause | resume     暂停：不派新活，在跑的做完手上这一步停下
     factory budget <上限> <起算时刻>   每周花费上限，折合美元；起算时刻是周额度哪天几点重置，如 "2026-12-21 12:00"。到了上限停下，重置后自动接着做
     factory budget off         不设上限
+    factory unsandboxed on|off 没有沙箱的机器上，同意（或撤回同意）不隔离跑项目命令
     factory notify <命令> | off   有新的事等你时运行这条命令（要说的话在环境变量 FACTORY_MESSAGE 里）；不配就不通知
     factory status
     factory submit <需求> [--redo <已交付的需求编号>]   提一条需求；--redo 表示它是回头改那个已交付的需求
@@ -109,6 +110,18 @@ def uninstall() -> str:
     PLIST.unlink(missing_ok=True)
     LAUNCHER.unlink(missing_ok=True)
     return "后台服务已卸载。在跑的作业会做完手上的会话；项目里的状态都还在"
+
+
+def unsandboxed(args: list[str]) -> str:
+    """没有沙箱的机器上，用户明说同意不隔离跑项目命令（规格 5 节）。"""
+    f = store.HOME / "unsandboxed"
+    if args == ["on"]:
+        store.write_text(f, time.strftime("%Y-%m-%d %H:%M") + " 用户同意不隔离跑项目命令\n")
+        return "这台机器上项目命令不隔离跑了：开发写的测试能读到验收场景和主目录下的凭据"
+    if args == ["off"]:
+        f.unlink(missing_ok=True)
+        return "恢复成没有沙箱就停下"
+    return __doc__
 
 
 def budget(args: list[str]) -> str:
@@ -217,6 +230,8 @@ def main(argv: list[str]) -> int:
         print(records.report(_here()) if _here() else "先登记项目：factory add <项目目录>")
     elif cmd == "budget" and args:
         print(budget(args))
+    elif cmd == "unsandboxed" and args:
+        print(unsandboxed(args))
     elif cmd == "status":
         print(status())
     else:

@@ -118,8 +118,11 @@ def jail(project: Path, own: Path, readable=()) -> list[str]:
     工厂的状态目录（验收场景、别的会话的日志）和工厂自己的代码不许碰，项目主目录和别的工作间不许写，主目录下的凭据不许读；
     own 是它自己的工作间（都在状态目录里），连同它的 git 目录随便读写；readable 是工厂交给它读的文件。
     依赖仓库要联网、~/.m2 这类缓存要写，网络和其余位置不限。"""
-    if not SANDBOX:
-        return []
+    if not SANDBOX:     # 这台机器没有沙箱：用户在这台机器上明说同意了才不隔离跑（factory unsandboxed on），不悄悄降级
+        if (store.HOME / "unsandboxed").is_file():
+            return []
+        raise questions.Stuck("这台机器上没有 sandbox-exec，项目命令（开发写的代码）没法隔离：不隔离的话，测试能读到验收场景和主目录下的凭据。"
+                              "确认要不隔离跑，运行 factory unsandboxed on", scope="global")
     real = lambda p: os.path.realpath(str(p))
     state, own = real(store.state(project)), real(own)
     params = {"P": real(project), "S": state, "F": real(FACTORY), "O": own}

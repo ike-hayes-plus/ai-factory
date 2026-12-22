@@ -7,7 +7,7 @@ from pathlib import Path
 MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构、评审、挑漏用强的，开发用省的（规格第 3 节）
 
 
-TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime"}
+TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret"}
 MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit"}
 
 
@@ -53,7 +53,8 @@ def parse(text: str) -> dict:
         raise ValueError(f"factory.toml：模块依赖成环：{' → '.join(loop)}")
     return {"main": raw.get("main", "main"), "modules": modules, "models": {**MODELS, **raw.get("models", {})},
             "run": raw.get("run", ""), "push": bool(raw.get("push", False)), "after_merge": raw.get("after_merge", ""),
-            "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", ""), "runtime": raw.get("runtime", "")}
+            "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", ""), "runtime": raw.get("runtime", ""),
+            "not_secret": [str(p) for p in raw.get("not_secret", [])]}
 
 
 def _cycle(modules: dict) -> list[str]:

@@ -7,6 +7,28 @@ import shlex
 import sys
 
 
+TEST_DIR = re.compile(r"(^|/)(tests?|__tests__|spec|fixtures?|testdata|src/test)/")
+
+
+def committed_plain(path: str, home: str, project: str, worktree: str) -> bool:
+    """看着像密钥、其实是提交在仓库里的普通文件：主分支上有它，并且在测试目录里或项目配置列在 not_secret 里。
+    只认自己工作间里的路径；配置看项目主分支上提交的那份，工作间里开发改过的不算。"""
+    real = os.path.realpath(os.path.join(home, os.path.expanduser(path)))
+    if not worktree or not real.startswith(worktree + os.sep):
+        return False
+    rel = real[len(worktree) + 1:]
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "engine"))
+    import subprocess
+    from pathlib import Path
+    import config
+    try:
+        cfg = config.committed(Path(project))
+    except (OSError, ValueError):
+        return False
+    shown = subprocess.run(["git", "-C", project, "cat-file", "-e", f"{cfg['main']}:{rel}"], stderr=subprocess.DEVNULL)
+    return shown.returncode == 0 and (bool(TEST_DIR.search(rel)) or rel in cfg["not_secret"])
+
+
 def main() -> None:
     raw = sys.stdin.read()
     payload = None
@@ -43,9 +65,10 @@ def main() -> None:
         print("不许读工厂的状态目录（验收场景、别的会话的日志都在里面）", file=sys.stderr)
         sys.exit(2)
 
-    # 密钥文件谁都不许读：示例、模板文件除外
+    # 密钥文件谁都不许读：示例、模板文件除外。已经提交进仓库的不是本机的密钥（有仓库的人都看得到）：
+    # 在测试目录里的（测试证书、.env.test 这类）和项目配置里 not_secret 列出的放行，要改它们照样过白名单
     SECRET_FILE = re.compile(r"(^|/)(\.env(\.[\w.-]+)?|[^/]+\.(pem|key|p12|pfx|jks|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?)$")
-    if any(SECRET_FILE.search(p) and not re.search(r"\.(example|sample|template)$", p) for p in paths):
+    if any(SECRET_FILE.search(p) and not re.search(r"\.(example|sample|template)$", p) and not committed_plain(p, home, root, base if inner else '') for p in paths):
         print("不许读写密钥文件（.env、*.pem、*.key、id_rsa 这类）", file=sys.stderr)
         sys.exit(2)
 
