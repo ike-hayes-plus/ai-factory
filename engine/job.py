@@ -106,6 +106,10 @@ def _batch(job: Job) -> tuple[bool, str]:
                 notice = "被新需求取代，没有留下的工单"
                 break
             early = deliver.start(job, bool(store.load(job.project, "batches", job.target).get("final")))
+            # 不同时跑的（额度紧、最后一批要跑项目）：先门禁，没过的修好、再验过了才评审，省下评审没过的代码那一轮。
+            # 修不过的由修复规则抛出；过了的，交付时再验内容没变，直接跳过
+            while not early and not deliver.verified(job, "整批门禁"):
+                pass
             try:
                 review.run(job, early.wait if early else lambda: None)
             except BaseException:
@@ -120,7 +124,12 @@ def _batch(job: Job) -> tuple[bool, str]:
             questions.hold(job.project, questions.Stuck(pushing, scope="global"))
         return note
 
-    store.change(job.project, "batches", job.target, {"state": "running", "note": ""})
+    # 和设计占批次（design.plan 的 reserve）在同一把锁里比：先被占住的不开工，等新工单；先开工的设计占不到
+    def begin(b: dict) -> None:
+        if not b.get("revising"):
+            b.update(state="running", note="")
+    if store.change(job.project, "batches", job.target, begin).get("revising"):
+        return True, "新设计要改它的工单，等放出来再派"
     return _on_batch(job, stage)
 
 
@@ -179,23 +188,26 @@ def _check(job: Job) -> tuple[bool, str]:
 def _daily(job: Job) -> tuple[bool, str]:
     """每日检查（规格 5.3）：没过的替用户提一条需求去修，进待确认池，用户确认了才做。上一条还没修完的不重复提。"""
     project = job.project
-    job.wt = git.daily(project, job.cfg["main"])
+    job.wt = git.pinned(project, "daily", job.cfg["main"])
     head = git.sh(job.wt, "rev-parse", "HEAD")[1]
     job.beat("每日检查")
-    try:
-        ok, text, name = gate.everything(project, job.wt, job.id)
-    except Exception as error:      # noqa: BLE001
-        stuck = _unexpected(job, error)
-        questions.hold(project, stuck)
-        return False, stuck.why
     f = store.state(project) / "daily.json"
     last = store.read_json(f) or {}
+    try:
+        ok, text, name = gate.everything(project, job.wt, last.get("ok_head") or last["head"], last.get("wide"), job.id)
+    except Exception as error:      # noqa: BLE001
+        stuck = _unexpected(job, error)
+        if stuck.draft:     # 要不要验全部模块：答案记进 daily.json，下回检查按它定
+            stuck.draft["daily"] = True
+        questions.hold(project, stuck)
+        return False, stuck.why
+    last.pop("wide", None)      # 用户的决定只管这一回
     fixing = (store.load(project, "requirements", last.get("requirement", "")) or {}).get("state", "delivered") != "delivered"
     rid = last.get("requirement", "")
     if not ok and not fixing:
         found = _traced(job, name, last.get("ok_at", ""))
         rid = requirement.submit(project, f"主分支的每日检查没过，把它修好。没过的是模块 {name}。{found}输出的最后一段：\n\n{text[-3000:]}")
-    store.write_json(f, {**last, "head": head, "ok": ok, "requirement": rid, **({"ok_at": store.now()} if ok else {})})
+    store.write_json(f, {**last, "head": head, "ok": ok, "requirement": rid, **({"ok_at": store.now(), "ok_head": head} if ok else {})})
     return True, "" if ok else f"模块 {name} 没过"
 
 

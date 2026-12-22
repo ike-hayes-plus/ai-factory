@@ -73,7 +73,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("先登记项目：factory add <项目目录>")
         return found
 
+    def _local(self) -> bool:
+        """只认本机地址访问：别的网站把自己的域名解析到 127.0.0.1（DNS 重绑定）也读不到状态。"""
+        return self.headers.get("Host") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+
     def do_GET(self) -> None:
+        if not self._local():
+            return self._send(403, b"{}")
         try:
             if self.path == "/":
                 return self._send(200, Path(__file__).with_name("page.html").read_bytes(), "text/html")
@@ -87,7 +93,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         # 只接受页面自己发来的请求：别的网站不能借浏览器替用户点确认
-        if self.headers.get("Origin") not in (None, f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}") or self.headers.get("Content-Type") != "application/json":
+        if (not self._local() or self.headers.get("Origin") not in (None, f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}")
+                or self.headers.get("Content-Type") != "application/json"):
             return self._send(403, b"{}")
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))

@@ -59,11 +59,17 @@ def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user
     if option.get("grant"):     # 用户同意改受保护的路径：记到需求的授权里
         rid = q["requirement"] or (store.load(project, "batches", q["batch"]) or {}).get("requirement", "")
         store.change(project, "requirements", rid, lambda r: r.setdefault("grants", []).append({"what": q["title"], "why": "用户的决定", "paths": option["grant"]}))
+    if q.get("daily") and "wide" in option:      # 每日检查要不要验全部模块：下回检查按它定
+        daily = store.state(project) / "daily.json"
+        store.write_json(daily, {**(store.read_json(daily) or {}), "wide": option["wide"], "date": ""})
     if q["batch"]:
         def edit(b: dict) -> None:
             b.setdefault("decisions", []).append(decision)
-            # 升级的次数重新算。答案要改东西的，以前的评审意见是照旧内容提的，作废，落实后带着决定重新评
-            b["review"] = {k: v for k, v in (b.get("review") or {}).items() if k in (("head",) if option.get("change") else ("blocking", "head"))}
+            # 升级的次数重新算。答案要改东西的，以前的评审意见是照旧内容提的，作废，落实后带着决定重新评；
+            # 不改东西的，评审结论照旧算数（通过了的不再评）；卡在评审上的留下意见，带着用户的决定重新评
+            rv = b.get("review") or {}
+            b["review"] = ({k: v for k, v in rv.items() if k == "head"} if option.get("change")
+                           else {k: v for k, v in rv.items() if k in ("blocking", "head")} if rv.get("blocking") else rv)
             b.pop("gate_fixes", None)
             b.pop("rebase_fixes", None)
             if option.get("change"):
@@ -91,7 +97,7 @@ def waiting(project: Path) -> list[dict]:
 
 
 def auto(project: Path) -> list[str]:
-    """开关打开时按推荐定。撤不回的、要花钱的、要授权改受保护路径的、要不要跑全量的、环境和额度的问题不自动；同一批有次数上限。返回这次定了哪些。"""
+    """开关打开时按推荐定。撤不回的、要花钱的、要授权改受保护路径的、要不要跑全量的、修不过时提的、环境和额度的问题不自动；同一批有次数上限。返回这次定了哪些。"""
     if not (store.read_json(store.state(project) / "settings.json") or {}).get("auto_recommend"):
         return []
     done, every = [], store.every(project, "questions")
@@ -101,8 +107,9 @@ def auto(project: Path) -> list[str]:
         used = used_by[owner(q)]
         # 依据是“没有依据”的（工厂自己兜底的“处理好了重试”）不自动：没有新信息的重试只是原样再错一遍
         # 要不要跑全量也不自动：全量只在用户同意时跑（规格 1.3 第 3 条）
+        # 修不过时提的（repair）也不自动：自动答完多半接着撞同类错
         if (q["reversible"] and not q["costs_money"] and not q["options"][q["recommend"]].get("grant") and owner(q) and q["scope"] != "global"
-                and q["basis"] != "没有依据" and not any("wide" in o for o in q["options"]) and used < AUTO_PER_BATCH):
+                and q["basis"] != "没有依据" and not any("wide" in o for o in q["options"]) and not q.get("repair") and used < AUTO_PER_BATCH):
             answer(project, q["id"], q["recommend"], by="auto")
             used_by[owner(q)] += 1
             done.append(q["id"])

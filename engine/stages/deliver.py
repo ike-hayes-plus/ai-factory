@@ -67,7 +67,7 @@ def wide(job) -> bool | None:
     return said[-1] if said else None
 
 
-def _verified(job, doing: str, early: Early | None = None) -> bool:
+def verified(job, doing: str, early: Early | None = None) -> bool:
     """整批门禁：本批改到的模块和依赖它们的模块，指纹没变的都会跳过。
     没过的交给架构修，它改过代码就返回 False：要重新评审。和开发修错一样（结构 7.10）最多 develop.FIXES 次，
     同一个错连续出现的不等次数用完就进待决策池；一次没过就找用户的话，整批门禁一批常要过好几轮，批次会一直搁着等人。"""
@@ -115,16 +115,18 @@ def _rebased(job, base: str) -> bool:
 
 
 def _after_merge(job) -> str:
-    """项目配了合入后命令的（比如把新构件装给依赖本项目的别的项目用），占着合入通道在主目录里跑，一批接一批按顺序。
+    """项目配了合入后命令的（比如把新构件装给依赖本项目的别的项目用），占着合入通道、在停在主分支上的专用工作间里跑，一批接一批按顺序；
+    和全机的构建互斥（channels.exclusive），别的项目读不到装了一半的构件。
     没成只告诉用户，不撤回合入：代码已经评审、验过了。返回要用户留意的事。"""
     command = job.cfg["after_merge"]
     if not command or job.kind != "batch":       # 设计作业合入的只是文档
         return ""
-    job.beat("合入后命令")
     log = store.state(job.project) / "logs" / f"after_merge-{job.id}.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    code, seconds, timed_out = build.execute(job.project, job.id, command, job.project, {**os.environ, "FACTORY_BATCH": job.target},
-                                             AFTER_MERGE_SECONDS, log)
+    wt = git.pinned(job.project, "after_merge", job.cfg["main"])      # 刚合入的内容，不是主目录里用户正在改的
+    with channels.exclusive(job.project, job.id, lambda: job.beat("合入后命令等在跑的构建结束")):
+        job.beat("合入后命令")
+        code, seconds, timed_out = build.execute(job.project, job.id, command, wt, {**os.environ, "FACTORY_BATCH": job.target},
+                                                 AFTER_MERGE_SECONDS, log, own=wt)
     ok, out = code == 0, log.read_text(encoding="utf-8", errors="replace")
     records.add(job.project, step="after_merge", batch=job.target, ok=ok, seconds=seconds, timed_out=timed_out)
     return "" if ok else f"合入后命令没成：{str(out)[-1000:]}"
@@ -133,7 +135,7 @@ def _after_merge(job) -> str:
 def run(job, early: Early | None = None) -> tuple[bool, str, str]:
     """返回 (交付了没有, 推送的问题, 别的要用户留意的事)。没交付是因为代码又改过，要重新评审；交付不了抛出 Stuck。
     early 是和评审同时跑的整批门禁，代码没再动过就用它的结果。"""
-    if not _verified(job, "整批门禁", early):
+    if not verified(job, "整批门禁", early):
         return False, "", ""
     return land(job, lambda base: _rebased(job, base))
 
@@ -147,12 +149,17 @@ def land(job, verified=lambda base: True) -> tuple[bool, str, str]:
     with channels.merge(job.project, job.id):
         for _ in range(PUSHES):
             why = git.sync_main(job.project, main)
+            if why and not why.startswith("拉取远程失败") and git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", f"origin/{main}")[0] == 0:
+                # 本批已经推上远程，推完的那几秒里有人往本地主分支提交了：只卡这一批，说清楚怎么理
+                raise questions.Stuck(f"本批已推到远程 {main}，但本地 {main} 上有推送前后新提交的内容，合不进来：{why}。"
+                                      f"把本地 {main} 上新提交的内容变基到 origin/{main} 上，然后重试")
             if why:
                 raise questions.Stuck(why, scope="global")
             if git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", main)[0] == 0:
                 return True, "", _after_merge(job)      # 上次合入后、记账前断的：主分支上已经有了，合入后命令补跑一次
             job.beat("变基")
             base = git.sh(job.wt, "merge-base", "HEAD", main)[1].strip()
+            onto = git.sh(job.project, "rev-parse", main)[1]
             why = git.rebase(job.wt, main, lambda files: design.resolve(job, files))
             if why:
                 raise questions.Stuck(f"变基到 {main} 没成：{why}")
@@ -162,6 +169,9 @@ def land(job, verified=lambda base: True) -> tuple[bool, str, str]:
             if clash := git.blocking(job.project, main, mine):
                 raise questions.Stuck(f"项目主目录停在 {main} 上，有没提交的改动碰到本批要改的文件：{' '.join(clash[:20])}。"
                                       "提交或挪开这些改动后重试；不先处理，推送后本地合不进来，远程和本地会分叉")
+            if git.sh(job.project, "rev-parse", main)[1] != onto:       # 再验的这几分钟里主分支动过：推上去本地会合不进来，重来
+                problem = f"再验期间 {main} 一直有新提交"
+                continue
             job.beat("推送")
             state, out = git.push(job.project, main, branch)
             if state == "rejected":

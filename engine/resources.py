@@ -40,24 +40,25 @@ def limited() -> None:
     (store.HOME / "limited").touch()
 
 
-def decide(lines: int, since_change: float, load: float, free: int, since_limited: float, cores: int) -> int:
-    """三条都宽裕加 1；负载过高、内存过紧或刚被限流减 1；夹在中间的不变。上限是核数的一半，下限是 1。"""
+def decide(lines: int, since_change: float, load: float, free: int, since_limited: float, cores: int, full: bool = True) -> int:
+    """线都占满了（有活等着）且三条都宽裕加 1；负载过高、内存过紧或刚被限流减 1；夹在中间的不变。上限是核数的一半，下限是 1。
+    空着线时不加：不然机器闲着时一路涨到上限，来活时一次派满。"""
     if since_change < OBSERVE:
         return lines
-    roomy = load < LOAD_BELOW and free > FREE_ABOVE and since_limited > QUIET
+    roomy = full and load < LOAD_BELOW and free > FREE_ABOVE and since_limited > QUIET
     tight = load > LOAD_ABOVE or free < FREE_BELOW or since_limited <= QUIET
     return max(1, min(cores // 2, lines + (1 if roomy else -1 if tight else 0)))
 
 
-def capacity() -> int:
-    """现在同时能跑几条线。减线不中断在跑的，只是结束后不补。"""
+def capacity(busy: int = 0) -> int:
+    """现在同时能跑几条线；busy 是已经占着的。减线不中断在跑的，只是结束后不补。"""
     f, now, cores = store.HOME / "lines.json", time.time(), os.cpu_count() or 2
     saved = store.read_json(f) or {"lines": START, "changed": now}
     if not f.exists():
         store.write_json(f, saved)
     flag = store.HOME / "limited"
     lines = decide(saved["lines"], now - saved["changed"], load_percent(), free_percent(),
-                   now - flag.stat().st_mtime if flag.exists() else QUIET + 1, cores)
+                   now - flag.stat().st_mtime if flag.exists() else QUIET + 1, cores, busy >= saved["lines"])
     if lines != saved["lines"]:
         store.write_json(f, {"lines": lines, "changed": now})
     return lines

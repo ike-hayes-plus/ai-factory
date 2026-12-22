@@ -43,6 +43,8 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
     if isinstance(draft, dict) and questions.flaws(draft) and use.get("session"):      # 问题不合格：退回补一次
         _, out, _ = _session(job, f"你提的问题不合格：{'；'.join(questions.flaws(draft))}。补全后按同样的格式重新给出。", "rescue", use["session"])
         draft = (session.reply_json(out) or {}).get("question")
+    # 白名单外新建、架构也没补进白名单的文件：开发和架构都只有改和写的工具，删不掉，由引擎撤掉
+    git.discard(job.wt, {f for f, new in git.changed(job.wt).items() if new and not git.within(f, paths)})
     files = set(git.changed(job.wt))
     if files and not draft:
         ok, text = gate.check(job.project, job.wt, files, allowed=paths, assertions=gate.allowed(batch, key="assertions"), job=job.id)
@@ -58,7 +60,8 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
             text = f"提交失败：{why[-300:]}"
         problem = f"{problem}\n\n架构接手后门禁仍没过：\n{text[-1500:]}"
     git.save_patch(job.wt, patch or store.state(job.project) / "patches" / f"{batch['id']}-rescue.patch")
-    raise questions.Stuck(problem, draft if isinstance(draft, dict) else None)
+    # 修不过时提的问题不自动按推荐定：旧工厂实测过，自动答完接着撞同类错，整批门禁一连没过十一次
+    raise questions.Stuck(problem, {**draft, "repair": True} if isinstance(draft, dict) else None)
 
 
 def resolve(job, files: list[str]) -> str:
@@ -80,7 +83,8 @@ def resolve(job, files: list[str]) -> str:
     left = [f for f in files if rc != 0 or marked(read(f)) or read(f) == before[f]]
     if left:
         return f"和主分支的改动合不到一起：{'、'.join(left)}"
-    return git.sh(job.wt, "add", "--", *files)[1]
+    rc, out = git.sh(job.wt, "add", "--", *files)
+    return "" if rc == 0 else f"暂存合好的文件失败：{out[-300:]}"      # 成功时的警告（换行符之类）不算没合好
 
 
 # ---------- 设计、拆任务、分批 ----------
@@ -125,7 +129,7 @@ def _plan_flaws(job, plan: dict) -> list[str]:
                        "拆成有先后依赖的几批")
     for rv in plan.get("revise") or []:
         b = known.get(rv.get("batch")) if isinstance(rv, dict) else None
-        if not b or b["state"] not in ("waiting", "ready") or any(t["status"] != "todo" for t in b["tickets"]):
+        if not b or b["state"] not in ("waiting", "ready") or any(t["status"] != "todo" for t in b["tickets"]) or b.get("revising", job.target) != job.target:
             out.append(f"revise 只能改还没开工的批次：{rv.get('batch') if isinstance(rv, dict) else rv}")
         else:
             out += [f for n, t in enumerate(rv.get("tickets") or [None]) for f in _ticket_flaws(job, t, f"{b['id']} 改后的第 {n} 张工单", job.target)]
@@ -175,11 +179,31 @@ def plan(job, document: str) -> bool:
         for q in data["questions"]:
             questions.ask(project, q, requirement=rid)
         store.change(project, "requirements", rid, {"design_session": sid, "state": "held", "resume_as": "confirmed", "note": "等你回答设计里的问题"})
+        unreserve(project, rid)         # 上一版占着的放开：等回答期间照常派，回答后重新设计再占
         return False
+    # 要改的批次先占住、不让调度派出去：校验到放出新工单之间要等合入，这期间开了工的，工单会被整个换掉。
+    # 上一版设计占着、这一版不改的先放开；有一个占不到的，这次占的全放开
+    wanted = [rv["batch"] for rv in data.get("revise") or []]
+    unreserve(project, rid, keep=wanted)
+
+    def reserve(b: dict) -> None:
+        if b["state"] in ("waiting", "ready") and all(t["status"] == "todo" for t in b["tickets"]) and b.get("revising", rid) == rid:
+            b["revising"] = rid
+    for bid in wanted:
+        if store.change(project, "batches", bid, reserve).get("revising") != rid:
+            unreserve(project, rid)
+            raise questions.Stuck(f"{rid} 的设计要改的批次 {bid} 刚刚开工了：重试会重新设计")
     if git.changed(job.wt):
         git.commit(job.wt, f"{rid}: 设计", set(git.changed(job.wt)))
     store.change(project, "requirements", rid, {"design_session": sid, "plan": {**data, "stamp": store.now()}, "findings": []})
     return True
+
+
+def unreserve(project: Path, rid: str, keep=()) -> None:
+    """放开这个需求的设计占着的批次（keep 里的留着）：需求撤回、重新设计后不再改它、占用没成时。"""
+    for b in store.every(project, "batches"):
+        if b.get("revising") == rid and b["id"] not in keep:
+            store.change(project, "batches", b["id"], lambda x: x.pop("revising", None))
 
 
 def release(job) -> None:
@@ -198,7 +222,8 @@ def release(job) -> None:
         if store.load(project, "batches", ids[-1])["state"] == "building":      # 填上工单才算建好，才会被调度看到
             store.change(project, "batches", ids[-1], {"tickets": _tickets(ids[-1], b["tickets"], 0), "state": "waiting"})
     for rv in data.get("revise") or []:
-        store.change(project, "batches", rv["batch"], {"tickets": _tickets(rv["batch"], rv["tickets"], 0), "contract": data["design_doc"]})
+        store.change(project, "batches", rv["batch"], lambda b: (b.update(tickets=_tickets(rv["batch"], rv["tickets"], 0), contract=data["design_doc"]),
+                                                                 b.pop("revising", None)))
     for bid in data.get("stop") or []:      # 做完手上这张工单就停，没开始的不做了
         store.change(project, "batches", bid, {"stop": rid})
     store.change(project, "requirements", rid, {"plan": None, "state": "running", "note": "",

@@ -124,8 +124,23 @@ def per_requirement(project: Path) -> dict[str, dict]:
     return out
 
 
+def _waste(records: list[dict]) -> dict[tuple, tuple[int, int]]:
+    """同一指纹又跑了一遍的：上回通过了还重跑（跳过判断漏了），上回没过、内容没变又跑（原样重试，只会再错一遍）。"""
+    last: dict[tuple, bool] = {}
+    out: dict[tuple, list[int]] = {}
+    for r in records:
+        if r.get("step") not in ("build", "test", "quick", "lint") or r.get("skipped") or not r.get("fingerprint"):
+            continue
+        key = (r["module"], r["step"], r["fingerprint"])
+        # 构建产物只认本工作间：别的工作间再构建同样的内容不算白跑
+        if key in last and not r.get("retry") and not (last[key] and r["step"] == "build"):
+            out.setdefault(key[:2], [0, 0])[0 if last[key] else 1] += 1
+        last[key] = r["ok"]
+    return {k: tuple(v) for k, v in out.items()}
+
+
 def report(project: Path) -> str:
-    """给用户看的报表：哪个模块的构建和测试慢、排了多久，哪些命令会让同样的代码白跑；钱花在哪一步；评审最常指出违反哪一处。"""
+    """给用户看的报表：哪个模块的构建和测试慢、排了多久，哪些命令会让同样的代码白跑、哪些测试不稳定，白跑了几次；钱花在哪一步；评审最常指出违反哪一处。"""
     runs: dict[tuple, dict] = {}
     cost: Counter = Counter()
     found: Counter = Counter()
@@ -149,6 +164,13 @@ def report(project: Path) -> str:
     slow = [f"  {m} {k} {s['timed_out']} 次" for (m, k), s in sorted(runs.items()) if s["timed_out"]]
     if slow:
         lines += ["超时（第一次超时会原样再跑一次，不交给模型）："] + slow
+    flaky = Counter(r["module"] for r in rows(project) if r.get("step") == "flaky")
+    if flaky:
+        lines += ["不稳定的测试（整批门禁、每日检查里第一次没过、原样重跑通过；修好或隔离，不然迟早误报）："] + [f"  {m} {n} 次" for m, n in flaky.most_common()]
+    waste = _waste(rows(project))
+    if waste:
+        lines += ["白跑（同样的内容、同一条命令又跑了一遍；不算超时和不稳定的有意重跑）：模块 步骤 上回通过还重跑 没过后原样重跑"]
+        lines += [f"  {m} {k} {a} {b}" for (m, k), (a, b) in sorted(waste.items())]
     misses = [r for r in rows(project) if r.get("step") == "backstop_miss"]
     if misses:
         lines += ["兜底查出、当时没拦住的：模块 可能引入的批次（其中整批门禁没跑它测试的）"]

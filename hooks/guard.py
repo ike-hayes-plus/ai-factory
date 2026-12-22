@@ -37,7 +37,7 @@ def main() -> None:
         words = shlex.split(command)
     except ValueError:
         words = command.split()
-    paths = [str(args.get(k)) for k in ("file_path", "path", "notebook_path") if args.get(k)] + [w.partition("=")[2] or w for w in words if "/" in w or w.startswith(".")]
+    paths = [str(args.get(k)) for k in ("file_path", "path", "notebook_path") if args.get(k)] + [w.partition("=")[2] or w for w in words if "/" in w or w.startswith((".", "~"))]
     # 只看路径和命令：写文件时内容里出现这几个字不算
     if any(".factory/scenarios" in str(args.get(k) or "") for k in ("file_path", "path", "pattern", "command")) or any(reaches_state(p) for p in paths):
         print("不许读工厂的状态目录（验收场景、别的会话的日志都在里面）", file=sys.stderr)
@@ -49,12 +49,52 @@ def main() -> None:
         print("不许读写密钥文件（.env、*.pem、*.key、id_rsa 这类）", file=sys.stderr)
         sys.exit(2)
 
+    payload_tool = (payload.get("tool_name") or "") if isinstance(payload, dict) else ""
+    # 读也只许读自己的工作间（需求会话是项目目录）：主目录下的 ~/.aws、~/.netrc、~/.docker 这类凭据，工厂和别的项目的文件都不许看
+    if payload_tool in ("Read", "Grep", "Glob"):
+        own = base if inner else home
+        targets = [str(args[k]) for k in ("file_path", "path", "notebook_path") if args.get(k)]
+        if payload_tool == "Glob" and ".." in str(args.get("pattern", "")):       # 花括号里藏的 ../ 按前缀看不出来
+            print("Glob 的模式里不许有 ..", file=sys.stderr)
+            sys.exit(2)
+        if payload_tool == "Glob" and args.get("pattern"):     # 模式里带的目录也算（绝对路径）
+            targets.append(os.path.join(str(args.get("path") or "."), re.split(r"[*?\[{]", str(args["pattern"]))[0]))
+        for target in targets:
+            if target:
+                real = os.path.realpath(os.path.join(home, os.path.expanduser(target)))
+                if not (real == own or real.startswith(own.rstrip(os.sep) + os.sep)):
+                    print(f"只能读自己工作间里的文件：{real} 不在 {own} 里", file=sys.stderr)
+                    sys.exit(2)
+
     # 写文件只许写进自己的工作间：工厂的代码、项目主目录、别的工作间都不许碰
-    if payload_tool := (payload.get("tool_name") if isinstance(payload, dict) else ""):
+    if payload_tool:
         if payload_tool in ("Edit", "Write", "MultiEdit", "NotebookEdit") and inner:
             target = os.path.realpath(os.path.join(home, os.path.expanduser(str(args.get("file_path") or args.get("notebook_path") or ""))))
+            if ".git" in target[len(base):].split(os.sep):       # 工作间的 .git 指向、git 目录：改了引擎跑 git 时会照着执行命令
+                print("不许改 .git", file=sys.stderr)
+                sys.exit(2)
             if not (target == base or target.startswith(base + os.sep)):
                 print(f"只能改自己工作间里的文件：{target} 不在 {base} 里", file=sys.stderr)
+                sys.exit(2)
+
+    # 会话的 Bash 只许跑白名单里的几条只读 git 命令、ls 和工厂的自测入口：不许拼命令、重定向、展开变量和通配符（护栏按字面查路径，
+    # 展开以后才指向哪里它看不到）；git 不许用写文件（--output）、读仓库外的文件（--no-index）、改配置跑命令（-c）、换仓库（-C）的选项；
+    # 路径不许出自己的工作间（需求会话是项目目录）
+    if command:
+        if re.search(r"[$`;&|<>*?\n]", command) or (words and "=" in words[0]):
+            print("命令里不许有管道、重定向、;、&、变量、通配符、环境变量前缀：直接运行，输出由工厂截好给你", file=sys.stderr)
+            sys.exit(2)
+        own = base if inner else home
+        gate = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "engine", "gate.py")
+        for w in words:
+            if w in ("--no-index", "--ext-diff", "-c", "-C", "--config-env", "--exec-path", "--git-dir", "--work-tree") or w.startswith(
+                    ("--output", "--config-env=", "--exec-path=", "--git-dir=", "--work-tree=", "--upload-pack", "--receive-pack")):
+                print(f"不许用 {w}：会写文件、读仓库外的文件或换掉 git 的配置", file=sys.stderr)
+                sys.exit(2)
+        for p in paths:
+            real = os.path.realpath(os.path.join(home, os.path.expanduser(p)))
+            if real != gate and not (real == own or real.startswith(own.rstrip(os.sep) + os.sep)):
+                print(f"命令里的路径出了自己的工作间：{real} 不在 {own} 里", file=sys.stderr)
                 sys.exit(2)
 
     START = r"(?:^|[;&|\n`])\s*"

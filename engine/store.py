@@ -100,8 +100,17 @@ def order(key: str) -> tuple:
 
 
 def every(project: Path, kind: str) -> list[dict]:
+    """这一类的全部记录；读不出来的不在里面，由 broken 报出来。"""
     rows = [read_json(f) for f in sorted((state(project) / kind).glob("*.json"), key=lambda f: order(f.stem))]
     return [r for r in rows if isinstance(r, dict)]
+
+
+KINDS = ("requirements", "batches", "jobs", "questions")
+
+
+def broken(project: Path) -> list[Path]:
+    """读不出来的状态文件。调度看到就停下这个项目：不然那一批、那个需求从调度和页面上悄悄消失。"""
+    return [f for kind in KINDS for f in sorted((state(project) / kind).glob("*.json")) if not isinstance(read_json(f), dict)]
 
 
 def append(path: Path, row: dict) -> None:

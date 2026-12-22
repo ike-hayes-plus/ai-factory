@@ -104,17 +104,66 @@ def _content(snap: dict, cfg: dict, name: str) -> str:
     return snap["content"][name]
 
 
-def execute(project: Path, job: str, command: str, cwd: Path, env: dict, limit: int, log: Path, *, heavy: bool = False) -> tuple[int, int, bool]:
-    """在自己的进程组里跑一条项目命令，输出写进 log。返回 (退出码, 用了几秒, 是不是超时停掉的)。
+FACTORY = Path(__file__).resolve().parent.parent
+SANDBOX = shutil.which("sandbox-exec")      # macOS 自带；别的系统上没有，命令不隔离（规格 5.6）
+# 主目录下不许读的：凭据、登录信息、浏览器数据。~/.m2/settings.xml、~/.npmrc、~/.docker 构建要用，不在里面（规格 5 节写着剩下的口子）
+SECRETS = (".ssh", ".aws", ".gnupg", ".azure", ".kube", ".config/gh", ".config/gcloud", ".claude", ".netrc", ".git-credentials",
+           "Library/Keychains", "Library/Cookies", "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
+           "Library/Safari")
+UNSANDBOXABLE = 71      # sandbox-exec 套不上（已经在别的沙箱里）时的退出码
+
+
+def jail(project: Path, own: Path, readable=()) -> list[str]:
+    """项目命令（构建、测试、范围命令、合入后命令）放进沙箱跑的前缀。命令跑的是开发写的代码，不能比开发会话的权限大：
+    工厂的状态目录（验收场景、别的会话的日志）和工厂自己的代码不许碰，项目主目录和别的工作间不许写，主目录下的凭据不许读；
+    own 是它自己的工作间（都在状态目录里），连同它的 git 目录随便读写；readable 是工厂交给它读的文件。
+    依赖仓库要联网、~/.m2 这类缓存要写，网络和其余位置不限。"""
+    if not SANDBOX:
+        return []
+    real = lambda p: os.path.realpath(str(p))
+    state, own = real(store.state(project)), real(own)
+    params = {"P": real(project), "S": state, "F": real(FACTORY), "O": own}
+    params["H"] = real(store.HOME)      # 全机的排队记录、线数、花费上限：伪造一条排队记录就能让全机构建一直等着
+    rules = ['(deny file-write* (subpath (param "P")))', '(deny file-read* file-write* (subpath (param "S")))',
+             '(deny file-write* (subpath (param "F")))', '(deny file-write* (subpath (param "H")))']
+    for i, other in enumerate(store.read_json(store.HOME / "projects.json") or []):      # 别的已登记项目：不许写，状态目录不许读
+        params[f"Q{i}"], params[f"T{i}"] = real(other), real(Path(other) / ".factory")
+        rules += [f'(deny file-write* (subpath (param "Q{i}")))', f'(deny file-read* file-write* (subpath (param "T{i}")))']
+    for i, name in enumerate(SECRETS):
+        params[f"K{i}"] = real(Path.home() / name)
+        rules.append(f'(deny file-read* file-write* (subpath (param "K{i}")))')
+    # 自己的工作间，和它在项目 .git 里的 git 目录（命令里跑 git 要写它）
+    params["G"] = real(_git(Path(own), "rev-parse", "--path-format=absolute", "--git-dir").strip())
+    rules += ['(allow file-read* file-write* (subpath (param "O")))', '(allow file-read* file-write* (subpath (param "G")))',
+              '(allow file-read-metadata)']     # 看得到路径在不在（git 找工作间要逐级看上面的目录），看不到内容
+    # 工作间指向 git 目录的文件和 git 目录里的指向、配置不许改：改了，引擎在沙箱外跑 git 时会照伪造的配置执行命令
+    for i, f in enumerate([Path(own) / ".git"] + [Path(params["G"]) / n for n in ("commondir", "gitdir", "config", "config.worktree")]):
+        params[f"L{i}"] = str(f)
+        rules.append(f'(deny file-write* (literal (param "L{i}")))')
+    # 钥匙串服务：文件拦住了，命令（security find-generic-password）还能经服务取出登录凭据
+    rules.append('(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))')
+    for i, f in enumerate(readable):
+        params[f"R{i}"] = real(f)
+        rules.append(f'(allow file-read* (literal (param "R{i}")))')
+    profile = "(version 1)\n(allow default)\n" + "\n".join(rules)
+    return [SANDBOX, "-p", profile, *(x for k, v in params.items() for x in ("-D", f"{k}={v}"))]
+
+
+def execute(project: Path, job: str, command: str, cwd: Path, env: dict, limit: int, log: Path, *, own: Path,
+            heavy: bool = False) -> tuple[int, int, bool]:
+    """在自己的进程组里、套着沙箱（jail，own 是它能写的目录）跑一条项目命令，输出写进 log。返回 (退出码, 用了几秒, 是不是超时停掉的)。
     跑的期间作业没有别的动静：告诉看门狗最晚什么时候该有，进程记进作业的子进程；这段时间不算进会话的时限。
-    超时连它起的进程一起停掉。"""
+    超时连它起的进程一起停掉。沙箱套不上的抛出 Stuck：不能悄悄不隔离就跑。"""
     started = time.time()
+    readable = [env[k] for k in ("FACTORY_CHANGED", "FACTORY_LAST_FAILURE") if env.get(k)]
+    prefix = jail(project, own, readable)
+    log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "w") as out:
-        p = subprocess.Popen(["bash", "-c", command], cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
+        p = subprocess.Popen([*prefix, "bash", "-c", command], cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT,
                              start_new_session=True, preexec_fn=(lambda: os.nice(10)) if heavy else None)
         if job:
             store.change(project, "jobs", job, lambda j: j.update(
-                deadline=time.time() + limit + 60, building={"since": started, "pid": p.pid},
+                deadline=time.time() + limit + 60, building={"since": started, "pid": p.pid, "session": env.get("FACTORY_SESSION", "")},
                 children=watchdog.living(j.get("children", [])) + [p.pid]))
         timed_out = False
         try:
@@ -122,22 +171,42 @@ def execute(project: Path, job: str, command: str, cwd: Path, env: dict, limit: 
         except subprocess.TimeoutExpired:
             code, timed_out = None, True
             out.write(f"\n{TIMED_OUT} {limit} 秒，已停掉\n")
-        finally:        # 超时，或调用它的进程被停掉（会话超时时自测收到 SIGTERM）：连它起的进程一起停，不留没人管的构建
-            if p.poll() is None or timed_out:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                p.wait()
+        finally:        # 超时、调用它的进程被停掉（会话超时时自测收到 SIGTERM），或命令自己结束了但留下后台进程（起的服务）：
+            try:            # 整个进程组一起停，不留没人管的进程
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.wait()
         code = p.returncode if code is None else code
     seconds = round(time.time() - started)
     if job:
         store.change(project, "jobs", job, lambda j: j.update(building=None, waited=j.get("waited", 0) + seconds))
+    if prefix and code == UNSANDBOXABLE and "sandbox_apply" in log.read_text(encoding="utf-8", errors="replace")[:2000]:
+        raise questions.Stuck("项目命令套不上沙箱（工厂是不是跑在别的沙箱里？），不能不隔离就跑开发写的代码：换个不在沙箱里的终端装服务", scope="global")
     return code, seconds, timed_out
 
 
-def fingerprint(wt: Path, cfg: dict, name: str, kind: str) -> str:
-    return hashlib.sha256(f"{content(wt, cfg, name)}\n{cfg['modules'][name][kind]}".encode()).hexdigest()[:32]
+RUNTIME_SECONDS = 60
+_RUNTIMES: dict[str, str] = {}      # 运行环境命令 → 它的输出；一个进程里只问一次
+
+
+def runtime(cfg: dict) -> str:
+    """项目配的运行环境命令（runtime，比如 java -version; node -v）的输出。换了 JDK、Node 的，以前的通过记录不能再沿用。"""
+    command = cfg.get("runtime") or ""
+    if command and command not in _RUNTIMES:
+        try:
+            done = subprocess.run(["bash", "-c", command], cwd=FACTORY, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  timeout=RUNTIME_SECONDS, errors="replace")
+            _RUNTIMES[command] = f"{done.returncode}\n{done.stdout}"
+        except subprocess.TimeoutExpired:
+            _RUNTIMES[command] = "超时"
+    return _RUNTIMES.get(command, "")
+
+
+def fingerprint(wt: Path, cfg: dict, name: str, kind: str, changed=()) -> str:
+    """模块内容、这条命令和运行环境；快测按改动挑着跑，要验的改动也算进去：同样的内容换了一批改动要验，不能拿上一批的结果跳过。"""
+    picked = "".join(f"{f}\n" for f in sorted(changed)) if kind == "quick" else ""
+    return hashlib.sha256(f"{content(wt, cfg, name)}\n{cfg['modules'][name][kind]}\n{picked}\n{runtime(cfg)}".encode()).hexdigest()[:32]
 
 
 def _products(wt: Path) -> Path:
@@ -145,20 +214,24 @@ def _products(wt: Path) -> Path:
     return Path(_git(wt, "rev-parse", "--path-format=absolute", "--git-dir").strip()) / "factory-built.json"
 
 
-def _passed(project: Path, wt: Path, cfg: dict, name: str, kind: str) -> bool:
+def _passed(project: Path, wt: Path, cfg: dict, name: str, kind: str, changed) -> bool:
     if kind == "build":
         return (store.read_json(_products(wt)) or {}).get(name) == fingerprint(wt, cfg, name, kind)
-    done = lambda k: bool((store.read_json(store.state(project) / "build" / f"{name}-{k}-{fingerprint(wt, cfg, name, k)}.json") or {}).get("ok"))
+    done = lambda k: bool((store.read_json(store.state(project) / "build" / f"{name}-{k}-{fingerprint(wt, cfg, name, k, changed)}.json") or {}).get("ok"))
     return done(kind) or kind == "quick" and done("test")       # 整套测试过了的内容，快测不用再跑
 
 
-def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "", *, heavy: bool = False, changed=()) -> tuple[bool, str, bool]:
-    """跑一个模块的构建（build）、整套测试（test）、工单用的快测（quick）或静态检查（lint）。返回 (通过, 输出, 是不是跳过的)。
+def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "", *, heavy: bool = False, changed=(),
+        retry: bool = False) -> tuple[bool, str, bool, bool]:
+    """跑一个模块的构建（build）、整套测试（test）、工单用的快测（quick）或静态检查（lint）。返回 (通过, 输出, 是不是跳过的, 是不是超时停掉的)。
     FACTORY_FINGERPRINT 是这个模块连同上游内容和这条命令的指纹：别的工作间构建过同样内容的，构建命令可以按它取回产物，不用重编。
     heavy 是整批的：只用一部分构建通道、降低优先级，给工单的让路。changed 是这次要验的改动，命令从 FACTORY_CHANGED 指的文件里读得到；
-    同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。"""
-    fp = fingerprint(wt, cfg, name, kind)
-    if _passed(project, wt, cfg, name, kind):
+    同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。retry 是有意原样再跑（超时、不稳定），报表不算白跑。命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。"""
+    if kind == "quick":     # 只留这个模块看得到的改动（它自己的、上游的、不属于模块的）：别的模块的改动不该让它重跑
+        seen = {name} | config.upstream(cfg, {name})
+        changed = {f for f in changed if config.owner(cfg, f) in seen or config.shared(cfg, f)}
+    fp = fingerprint(wt, cfg, name, kind, changed)
+    if _passed(project, wt, cfg, name, kind, changed):
         records.add(project, step=kind, module=name, job=job, ok=True, skipped=True, seconds=0, wait_seconds=0)
         return True, "", True, False
     queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
@@ -171,18 +244,19 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
            **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
     if kind == "build":     # 构建到一半没过，产物可能半新半旧：先作废记录，成功了再记
         store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k != name})
-    with channels.build(project, job, heavy) if kind != "lint" else contextlib.nullcontext() as lane:     # 静态检查不构建，不排队
-        env["FACTORY_LANE"] = str(lane or 0)        # 同时跑的构建各自一个号：测试拿它错开端口和库名
+    with channels.build(project, job, heavy) if kind != "lint" else channels.reading(project, job) as lane:     # 静态检查不构建，不排队
+        env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)       # 同时跑的构建各自一个号，测试拿它错开端口和库名；不排队的静态检查另一个号
         started = time.time()
-        code, seconds, timed_out = execute(project, job, cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env, limit, log, heavy=heavy)
+        code, seconds, timed_out = execute(project, job, cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env, limit, log,
+                                           own=wt, heavy=heavy)
         forget(wt)
     ok = code == 0
     text = log.read_text(encoding="utf-8", errors="replace")
     failed.unlink(missing_ok=True) if ok else shutil.copy(log, failed)
     # 命令自己往模块里写了 git 不忽略的文件：下次指纹对不上，同样的代码每次都白跑。记下来，报表里提示项目把生成物加进 .gitignore
-    dirtied = fingerprint(wt, cfg, name, kind) != fp
+    dirtied = fingerprint(wt, cfg, name, kind, changed) != fp
     records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=round(started - queued),
-                dirtied=dirtied, timed_out=timed_out)
+                dirtied=dirtied, timed_out=timed_out, fingerprint=fp, retry=retry)
     if ok and kind == "build":
         store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp})
     elif ok:

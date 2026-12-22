@@ -10,6 +10,8 @@ import threading
 import time
 from pathlib import Path
 
+import config
+import git
 import questions
 import resources
 import store
@@ -91,8 +93,25 @@ class _Stream:
                 "output_tokens": pick("output_tokens"), "cost": 0.0}
 
 
-def _system(skill: str) -> str:
-    return (FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + (FACTORY / f"skills/{skill}/SKILL.md").read_text(encoding="utf-8")
+def _rules(project: str) -> str:
+    """项目的规矩（CLAUDE.md）：会话不加载设置（--setting-sources ""）时命令行也不读它们，由这里放进提示。
+    读用户全局的、项目所在的上级目录的，和项目主分支上提交的那一份：工作间里开发改过的不算。"""
+    if not project:
+        return ""
+    root, out = Path(project).resolve(), []
+    files = [Path.home() / ".claude/CLAUDE.md"] + [d / "CLAUDE.md" for d in reversed(root.parents) if Path.home() in (d, *d.parents)]
+    out += [f"## {f}\n\n{f.read_text(encoding='utf-8')}" for f in files if f.is_file()]
+    try:
+        code, text = git.sh(root, "show", f"{config.committed(root)['main']}:CLAUDE.md")
+    except ValueError:
+        code, text = 1, ""
+    out += [f"## {root / 'CLAUDE.md'}（主分支上的）\n\n{text}"] if code == 0 else []
+    return "\n\n# 项目的规矩\n\n" + "\n\n".join(out) if out else ""
+
+
+def _system(skill: str, project: str = "") -> str:
+    return ((FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + (FACTORY / f"skills/{skill}/SKILL.md").read_text(encoding="utf-8")
+            + _rules(project))
 
 
 def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit: int, env: dict, resume: str, beat, waited,
@@ -101,17 +120,30 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
     if not shutil.which("claude"):
         return 127, "找不到 claude 命令，先安装并登录 Claude Code 命令行", {}
     guard = {"hooks": {"PreToolUse": [{"matcher": "|".join(GUARDED), "hooks": [{"type": "command", "command": f"python3 {FACTORY / 'hooks/guard.py'}"}]}]}}
-    cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
+    # 提示从标准输入给：放在命令行参数里，同一个用户的别的进程（开发写的测试）用 pgrep -fl 就读得到评审提示里的验收场景
+    cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
            "--strict-mcp-config",      # 无人值守时不连外部连接器
+           # 不带用户、项目、本地的设置：里面的放行规则、钩子会混进来（本地设置在工作间里，开发还写得了），只用工厂给的
+           "--setting-sources", "",
            "--disable-slash-commands",     # 用户装的技能一概不带：要用的那一个由工厂放进提示
-           "--append-system-prompt", _system(skill), "--settings", json.dumps(guard),
+           "--append-system-prompt", _system(skill, env.get("FACTORY_PROJECT", "")), "--settings", json.dumps(guard),
            # 只带用得到的工具：别的工具光说明就占很多额度
            "--allowedTools", ",".join(tools), "--tools", ",".join(dict.fromkeys(t.split("(")[0] for t in tools))]
     cmd += ["--resume", resume] if resume else []
     cmd += ["--model", model] if model else []
     started = time.time()
-    p = subprocess.Popen(cmd, cwd=wt, env={**os.environ, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, errors="replace", start_new_session=True)
+    # 这个会话的记号：它自测起的构建记着它，会话结束只停自己起的，不停同一个作业里别处（和评审同时跑的整批门禁）在跑的
+    env = {**env, "FACTORY_SESSION": f"{os.getpid()}-{started}"}
+    p = subprocess.Popen(cmd, cwd=wt, env={**os.environ, **env}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, encoding="utf-8", errors="replace", start_new_session=True)
+
+    def feed() -> None:
+        try:
+            with p.stdin:
+                p.stdin.write(prompt)
+        except (BrokenPipeError, OSError):
+            pass
+    threading.Thread(target=feed, daemon=True).start()
     lines: queue.Queue = queue.Queue()
 
     def pump() -> None:
@@ -171,15 +203,17 @@ def _fresh(env: dict, s: "_Stream", resumed: bool) -> dict:
         return use
     f = store.state(Path(env["FACTORY_PROJECT"])) / "sessions" / f"{s.session}.json"
     before = (store.read_json(f) or {}) if resumed else {}
+    if any(use[k] < before.get(k, 0) for k in SPENT):
+        before = {}         # 比记过的还少：这次报的不是累计（命令行没接上原来的累计），整个算这一次的，不减成 0
     store.write_json(f, {k: use[k] for k in SPENT})
-    return {**use, **{k: max(0, round(use[k] - before.get(k, 0), 4)) for k in SPENT}}
+    return {**use, **{k: round(use[k] - before.get(k, 0), 4) for k in SPENT}}
 
 
 def _stop_builds(env: dict) -> None:
     """会话里自测起的构建在自己的进程组里，会话停了它不会跟着停：停掉，免得它接着往工作间里写、占着构建通道。"""
     project, job = env.get("FACTORY_PROJECT"), env.get("FACTORY_JOB")
     building = ((store.load(Path(project), "jobs", job) or {}).get("building") or {}) if project and job else {}
-    if watchdog.alive(building.get("pid")):
+    if building.get("session") == env.get("FACTORY_SESSION") and watchdog.alive(building.get("pid")):
         watchdog.stop([building["pid"]])
 
 
@@ -195,7 +229,7 @@ def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], li
         spent.append(use)
         used_up = bool(USED_UP.search(out.strip()))
         waiting = used_up or bool(UNREACHABLE.search(out.strip()))
-        if unusable(rc, use) and not resume and not waiting:     # 没登录、参数不对：哪个职责来都一样，整个工厂停一次，不一个个地问
+        if unusable(rc, use, out) and not resume and not waiting:     # 没登录、参数不对：哪个职责来都一样，整个工厂停一次，不一个个地问
             trace.write(f"\n退出码 {rc}\n\n{out}\n")
             trace.close()
             raise questions.Stuck(f"Claude 命令行用不了：{out.strip()[-300:]}", scope="global")
@@ -246,6 +280,10 @@ def ask(wt: Path, prompt: str, *, check, record, resume: str = "", retries: int 
     return None, sid, why
 
 
-def unusable(rc: int, use: dict) -> bool:
+# 报错和这次的内容有关（提示太长、内容被拒）：只卡这一件事，不是命令行用不了
+THIS_TASK = re.compile(r"prompt is too long|too many tokens|context (?:length|window)|maximum context|input is too long", re.I)
+
+
+def unusable(rc: int, use: dict, out: str = "") -> bool:
     """命令行一上来就报错、什么都没做（没登录、参数不对）：重试没用，也不是这张工单的问题。"""
-    return rc not in (0, 124) and not use.get("tools")
+    return rc not in (0, 124) and not use.get("tools") and not THIS_TASK.search(out)

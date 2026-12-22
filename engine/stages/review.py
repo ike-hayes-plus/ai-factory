@@ -1,5 +1,6 @@
 """整批评审和需求整体检查（规格 5.2、5.3）：一批的工单全做完后评一次，只提阻断项，问题交回开发修，复审接着原会话；
 需求有多个批次的，全部合入后按验收场景整体检查一次。"""
+import gate
 import git
 import questions
 import records
@@ -29,7 +30,9 @@ def _prompt(job, batch: dict) -> str:
         f"这一批的内容后来被需求 {'、'.join(others)} 改过，也要符合它的验收场景；两边冲突的以它为准：\n" + "\n".join(texts) if texts else "",
         f"这一批被需求 {batch['stop']} 叫停了，只留下做完的工单。验收场景里属于没做的那部分已经由 {batch['stop']} 接手，不算这一批的问题。" if batch.get("stop") else "",
         questions.decided(batch),
-        f"这是这个需求的最终核对。用 `{job.cfg['run']}` 把项目运行起来，照验收场景实际核对。" if batch.get("final") and job.cfg["run"] else "",
+        f"这是这个需求的最终核对。用 `python3 {session.GATE} run` 把项目运行起来（跑的是项目配的 `{job.cfg['run']}`，最长 {gate.RUN_SECONDS // 60} 分钟，"
+        "调用时把 Bash 的超时设成 600000 毫秒），照它的输出和验收场景核对。"
+        if batch.get("final") and job.cfg["run"] else "",
     ] if p)
 
 
@@ -37,8 +40,9 @@ def _verdict(job, prompt: str, resume: str, step: str, name: str, runs: bool) ->
     """开一次评审会话要结论。指不出违反了哪一处的不算阻断项，挪进建议。"""
     data, sid, why = session.ask(
         job.wt, prompt, resume=resume, check=lambda d: [] if isinstance(d.get("blocking"), list) else ["blocking 是列表，没有阻断项就给空列表"],
-        skill="review", models=job.cfg["models"], tools=session.READ_ONLY + ([f"Bash({job.cfg['run']}:*)"] if runs else []),
-        limit=records.limit(job.project, step), env={"FACTORY_PROJECT": str(job.project), "FACTORY_BATCH" if step == "review" else "FACTORY_REQUIREMENT": name},
+        skill="review", models=job.cfg["models"], tools=session.READ_ONLY + ([f"Bash(python3 {session.GATE} run:*)"] if runs else []),
+        limit=records.limit(job.project, step), env={"FACTORY_PROJECT": str(job.project), "FACTORY_JOB": job.id,
+                                                     "FACTORY_BATCH" if step == "review" else "FACTORY_REQUIREMENT": name},
         log=store.state(job.project) / "logs" / f"{name}-{step}-{job.id}.log", beat=lambda doing, **more: job.beat(f"评审 {doing}", **more),
         # 和整批门禁同时跑时，那边构建、排队的时间不是这个会话在等，不从它的时限里扣
         waited=(lambda: 0.0) if (store.load(job.project, "jobs", job.id) or {}).get("concurrent") else job.waited,

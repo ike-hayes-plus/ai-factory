@@ -14,14 +14,16 @@ BUILD_LANES = 2     # 同时能跑几个构建
 TIGHT = 15          # 空闲内存不到这个百分比时，一次只跑一个构建
 OVERLOADED = 200    # 处理器负载超过核数的这么多倍（百分比）时，也一次只跑一个构建
 POLL = 0.5
-STALLED = "等内存"     # 排队记录里的记号：排在前面的这位占得到通道，只是在等机器腾出内存
+STALLED = "等着"       # 排队记录里的记号：排在前面的这位占得到通道，只是在等机器腾出内存、或等换构件的命令跑完
+ARTIFACTS = store.HOME / "channels" / "artifacts.lock"       # 构建拿共享锁，换构件的命令（合入后命令）拿独占锁
+GATE = store.HOME / "channels" / "artifacts-gate.lock"       # 换构件的占着它等：新来的构建排在它后面，它不会一直等不到
 
 
-def _grab(path: Path):
+def _grab(path: Path, mode: int = fcntl.LOCK_EX):
     path.parent.mkdir(parents=True, exist_ok=True)
     f = open(path, "a")
     try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(f, mode | fcntl.LOCK_NB)
         return f
     except BlockingIOError:
         f.close()
@@ -55,13 +57,13 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, que
         while held is None:
             taken = _ahead(waiting, me)
             held = next(filter(None, map(_grab, (p for p in paths if p.name not in taken))), None)
-            if held and not ready():        # 占到了但现在不该开始：放开接着等，排在后面的也不许趁这时进去
+            if held and STALLED in taken:       # 排在前面的在等内存或等换构件的：它没进去，后来的也不进
+                held.close()
+                held = None
+            elif held and not ready():        # 占到了但现在不该开始：放开接着等，排在后面的也不许趁这时进去
                 held.close()
                 held = None
                 store.write_json(me, [p.name for p in paths] + [STALLED])
-            elif STALLED in taken and held:     # 排在前面的在等机器腾出内存：它没进去，后来的也不进
-                held.close()
-                held = None
             if held is None:
                 if not since and job and not (store.load(project, "jobs", job) or {}).get("concurrent"):
                     # 开始排队：让出名额。和评审同时跑的整批门禁不让：评审会话还在用这个名额
@@ -79,9 +81,12 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, que
         held.close()
 
 
+@contextmanager
 def build(project: Path, job: str = "", heavy: bool = False):
-    """heavy 是整批的构建和测试，又长又重：留一条通道不给它用，工单的不用排在它后面。"""
+    """heavy 是整批的构建和测试，又长又重：留一条通道不给它用，工单的不用排在它后面。
+    跑的期间拿着构件的共享锁：合入后命令换装到本机仓库（~/.m2 这类）的构件时，别的项目不会读到装了一半的。"""
     lanes = [store.HOME / f"channels/build-{i}.lock" for i in range(BUILD_LANES)]
+    shared: list = []
 
     def roomy() -> bool:
         """内存够、机器不过载，或者没有别的构建在跑。吃紧时再挤一个进去，两个都会慢，还会把测试拖到超时。"""
@@ -91,7 +96,63 @@ def build(project: Path, job: str = "", heavy: bool = False):
         for f in others:
             f.close()
         return len(others) == len(lanes) - 1
-    return _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, roomy, "build")
+
+    def ready() -> bool:
+        if not roomy():
+            return False
+        f = _share()
+        shared.extend([f] if f else [])
+        return bool(f)
+    try:
+        with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build") as lane:
+            yield lane
+    finally:
+        for f in shared:
+            f.close()
+
+
+def _share():
+    """拿构件的共享锁；有换构件的在等或在跑（占着闸门）就拿不到。"""
+    gate = _grab(GATE)
+    if not gate:
+        return None
+    try:
+        return _grab(ARTIFACTS, fcntl.LOCK_SH)
+    finally:
+        gate.close()
+
+
+@contextmanager
+def reading(project: Path, job: str = ""):
+    """不排构建通道、但也要读本机仓库里构件的命令（静态检查、范围命令、评审运行项目）：等换构件的跑完再开始。"""
+    told, since = 0.0, time.time()
+    while not (f := _share()):
+        if job and time.time() - told > 30:       # 等的时候报动静，不被看门狗当成失联；等的时间不算进会话的时限
+            store.change(project, "jobs", job, {"deadline": time.time() + 300, "waiting_since": since})
+            told = time.time()
+        time.sleep(POLL * 4)
+    if job and told:
+        store.change(project, "jobs", job, lambda j: j.update(waiting_since=0, waited=j.get("waited", 0) + time.time() - since))
+    try:
+        yield
+    finally:
+        f.close()
+
+
+@contextmanager
+def exclusive(project: Path, job: str, beat):
+    """换构件的命令：先占闸门（新来的构建进不去），再等在跑的构建都结束，独占着跑。"""
+    with _channel([GATE], project, job, queue="artifacts"):
+        told = 0.0
+        while not (f := _grab(ARTIFACTS)):
+            if time.time() - told > 30:
+                beat()
+                told = time.time()
+            time.sleep(POLL * 4)
+        try:
+            yield
+        finally:
+            f.close()
 
 
 def merge(project: Path, job: str = ""):

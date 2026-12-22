@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 box = Path(os.environ["BOX"])
-prompt = sys.argv[sys.argv.index("-p") + 1]
+prompt = sys.stdin.read()      # 工厂从标准输入给提示
 resumed = "--resume" in sys.argv
 role = re.search(r"^name: (\w+)", sys.argv[sys.argv.index("--append-system-prompt") + 1], re.M)[1]
 kind, key = ("batches", os.environ["FACTORY_BATCH"]) if os.environ.get("FACTORY_BATCH") else ("requirements", os.environ["FACTORY_REQUIREMENT"])

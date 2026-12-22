@@ -57,7 +57,7 @@ def _wanted(project: Path) -> list[tuple[str, str]]:
         if b.get("pending_change"):
             if b["id"] not in asked:        # 落实没成、又问了用户的，等答完再试
                 out.append(("apply", b["id"]))
-        elif b["state"] == "ready":
+        elif b["state"] == "ready" and not b.get("revising"):        # 新设计要改它的工单，放出来之前不派
             out.append(("batch", b["id"]))
     return out
 
@@ -91,11 +91,11 @@ def _daily_due(project: Path) -> str:
     """今天该不该做每日检查：一天最多一次，主分支比上次检查时变过才做。该做返回今天的日期。"""
     f, today = store.state(project) / "daily.json", time.strftime("%Y-%m-%d")
     last = store.read_json(f)
-    if last and last["date"] == today:
+    if last and last["date"] == today or any(q.get("daily") for q in questions.waiting(project)):      # 等用户定范围的，答了再查
         return ""
     head = git.sh(project, "rev-parse", config.committed(project)["main"])[1]
     git.hide_state(project)
-    store.write_json(f, {**(last or {"head": head}), "date": today})        # 头一回只记下现在的样子，从明天起检查
+    store.write_json(f, {**(last or {"head": head, "ok_head": head}), "date": today})        # 头一回只记下现在的样子，算通过过，从明天起检查
     return today if last and head != last.get("head") else ""
 
 
@@ -123,13 +123,14 @@ def _overlaps(project: Path, target: str, running: set[str]) -> bool:
 
 
 def ready(project: Path) -> str:
-    """项目能不能派活：factory.toml 要已经提交到主分支、读得通。不能的返回原因。"""
+    """项目能不能派活：factory.toml 要已经提交到主分支、读得通，状态文件都读得出来。不能的返回原因。"""
     try:
-        main = config.committed(project)["main"]
+        config.committed(project)
     except (OSError, ValueError) as e:
-        return f"factory.toml 读不通（看的是已提交的）：{e}"
-    if git.sh(project, "cat-file", "-e", f"{main}:factory.toml")[0] != 0:
-        return f"factory.toml 还没提交到 {main}：工作间从 {main} 拉，里面没有它就开不了工。改好后提交"
+        return f"factory.toml 读不通（看的是主分支上提交的；工作间从主分支拉，里面没有它就开不了工）：{e}"
+    bad = store.broken(project)
+    if bad:
+        return f"状态文件读不出来：{'、'.join(str(f) for f in bad)}。看一下里面的内容，修好或删掉；修好之前这个项目不派新活"
     return ""
 
 
@@ -141,7 +142,8 @@ def busy(project: Path) -> int:
 def tick(project: Path, capacity: int) -> list[str]:
     """过一遍一个项目。capacity 是这个项目能用的名额（含它自己占着的）。返回这次派了哪些作业。"""
     watchdog.sweep(project)
-    questions.auto(project)
+    if not job.paused():        # 暂停时不替用户答问题：答完的批次会在恢复前就被放开
+        questions.auto(project)
     _notify(project)
     _push_again(project)
     jobs = [j for j in store.every(project, "jobs") if j["state"] in ("queued", "running")]
@@ -151,8 +153,9 @@ def tick(project: Path, capacity: int) -> list[str]:
     wanted = [w for w in _wanted(project) if w not in busy]
     running = {j["target"] for j in jobs if j["kind"] == "batch"}
     queued = any(j.get("waiting_since") for j in jobs)
-    # 构建在排队：先派不用马上构建的；和在做的批次改同样文件的往后放
-    wanted.sort(key=lambda w: (queued and w[0] in BUILDS, w[0] == "batch" and _overlaps(project, w[1], running)))
+    # 构建在排队：先派不用马上构建的；和在做的批次改同样文件的往后放；做到一半（占着工作间）的批次先做完，再开新的
+    begun = lambda w: w[0] == "batch" and bool((store.load(project, "batches", w[1]) or {}).get("worktree"))
+    wanted.sort(key=lambda w: (queued and w[0] in BUILDS, w[0] == "batch" and _overlaps(project, w[1], running), not begun(w)))
     # 等通道的作业不占名额；它一等到就接着做，不用再排，所以这里只管新派的
     started = []
     for kind, target in wanted[:max(0, capacity - sum(1 for j in jobs if j.get("holds_slot", True)))]:
@@ -199,7 +202,8 @@ def _one_round() -> None:
     _turn %= len(listed)
     order = listed[_turn:] + listed[:_turn]
     _turn += 1
-    left = resources.capacity() - sum(busy(p) for p in listed)
+    taken = sum(busy(p) for p in listed)
+    left = resources.capacity(taken) - taken
     for project in order:
         try:
             why = ready(project)

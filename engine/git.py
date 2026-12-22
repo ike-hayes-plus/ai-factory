@@ -101,15 +101,16 @@ def hide_state(project: Path) -> None:
             f.write(".factory/\n")
 
 
-def daily(project: Path, main: str) -> Path:
-    """每日检查专用的工作间，停在主分支最新的提交上；里面的构建产物留着，下次只构建变过的。"""
-    wt = store.state(project) / "worktrees" / "daily"
+def pinned(project: Path, name: str, main: str) -> Path:
+    """专用的工作间（每日检查的 daily、合入后命令的 after_merge），停在主分支最新的提交上，干干净净：
+    验的、装出去的就是主分支上的内容，不是项目主目录里用户正在改的。里面的构建产物留着，下次只构建变过的。"""
+    wt = store.state(project) / "worktrees" / name
     if not wt.is_dir():
         sh(project, "worktree", "add", "-q", "--detach", str(wt), main)
     clean(wt)       # 上次构建留下的、git 不忽略的文件：不清掉切不过去，也会混进这次的指纹
     rc, out = sh(wt, "checkout", "-q", "--detach", main)
     if rc != 0:
-        raise RuntimeError(f"每日检查的工作间切不到 {main}：{out}")
+        raise RuntimeError(f"工作间 {name} 切不到 {main}：{out}")
     return wt
 
 

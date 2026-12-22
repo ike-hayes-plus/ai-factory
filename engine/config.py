@@ -7,15 +7,18 @@ from pathlib import Path
 MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构、评审、挑漏用强的，开发用省的（规格第 3 节）
 
 
-TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope"}
+TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime"}
 MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit"}
 
 
 def committed(project: Path) -> dict:
-    """项目主目录里已经提交的配置。用户改到一半、还没提交的不算：工作间从提交的拉，派活也按提交的。"""
-    p = subprocess.run(["git", "show", "HEAD:factory.toml"], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    """主分支上已经提交的配置。用户改到一半、还没提交的不算，主目录停在别的分支上时那个分支的也不算：工作间从主分支拉，派活也按它。
+    主分支叫什么写在配置里：先按主目录当前的读出名字，再读主分支上的。"""
+    show = lambda rev: subprocess.run(["git", "show", f"{rev}:factory.toml"], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = show("HEAD")
+    p = show(parse(p.stdout)["main"] if p.returncode == 0 else "main")      # 主目录停在没有配置的分支上：按默认的主分支名找
     if p.returncode != 0:
-        raise ValueError(f"factory.toml 还没提交：{p.stderr.strip()[-200:]}")
+        raise ValueError(f"factory.toml 还没提交到主分支：{p.stderr.strip()[-200:]}")
     return parse(p.stdout)
 
 
@@ -50,7 +53,7 @@ def parse(text: str) -> dict:
         raise ValueError(f"factory.toml：模块依赖成环：{' → '.join(loop)}")
     return {"main": raw.get("main", "main"), "modules": modules, "models": {**MODELS, **raw.get("models", {})},
             "run": raw.get("run", ""), "push": bool(raw.get("push", False)), "after_merge": raw.get("after_merge", ""),
-            "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", "")}
+            "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", ""), "runtime": raw.get("runtime", "")}
 
 
 def _cycle(modules: dict) -> list[str]:

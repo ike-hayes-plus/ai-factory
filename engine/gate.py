@@ -6,14 +6,15 @@
 import os
 import re
 import signal
-import subprocess
 import sys
 from pathlib import Path
 
 import build
+import channels
 import config
 import git
 import questions
+import records
 import store
 
 SECRET = re.compile(rb"(AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY"
@@ -23,12 +24,34 @@ TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|(Test|Te
 ASSERTION = re.compile(r"\b(assert\w*|expect|verify|should\w*|check(That)?)\b")
 
 
-def _weakened(wt: Path, main: str, f: str) -> bool:
-    """主分支上已有的这个测试文件里，有断言行被删掉或改掉了。本批前面的工单新加的断言不算已有的。"""
-    if not TEST_FILE.search(f) or git.sh(wt, "cat-file", "-e", f"{main}:{f}")[0] != 0:
-        return False
-    diff = git.sh(wt, "diff", "--no-renames", "-U0", main, "--", f)[1]
-    return any(line.startswith("-") and not line.startswith("---") and ASSERTION.search(line) for line in diff.splitlines())
+SKIP = re.compile(r"@Disabled\b|@Ignore\b|\b(it|describe|test)\.(skip|todo)\(|\bx(it|describe|test)\(|@pytest\.mark\.skip|@unittest\.skip|\bpytest\.skip\(|\bt\.Skip\(")
+BUILD_CONFIG = re.compile(r"(^|/)(pom\.xml|build\.gradle(\.kts)?|package\.json|(jest|vitest|karma|playwright)\.config\.[^/]+|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini)$")
+
+
+def _weakened(wt: Path, main: str, f: str) -> str:
+    """这张工单（没提交的改动）有没有为了过门禁削弱已有的测试：删改拉出工作间时主分支上已有的断言行、给已有测试加跳过标记、
+    在构建配置里跳过或排除测试。返回原因，没有是空串。
+    已有的按分叉点算：别的批次后来往主分支加的、本批前面的工单新加或合法改过的，都不算这张工单删的。"""
+    if not (TEST_FILE.search(f) or BUILD_CONFIG.search(f)):
+        return ""
+    code, base = git.sh(wt, "merge-base", main, "HEAD")
+    base = base if code == 0 else main
+    code, before = git.sh(wt, "show", f"{base}:{f}")
+    if code != 0:
+        return ""
+    old = set(line.strip() for line in before.splitlines())
+    diff = git.sh(wt, "diff", "--no-renames", "-U0", "HEAD", "--", f)[1].splitlines()
+    removed = [line[1:].strip() for line in diff if line.startswith("-") and not line.startswith("---")]
+    added = [line[1:] for line in diff if line.startswith("+") and not line.startswith("+++")]
+    if TEST_FILE.search(f):
+        if any(ASSERTION.search(line) and line in old for line in removed):
+            return "删掉或改了已有的测试断言"
+        if any(SKIP.search(line) for line in added):
+            return "给已有的测试加了跳过标记"
+        return ""
+    if any(re.search(r"test|spec", line, re.I) and re.search(r"skip|exclude|ignore", line, re.I) for line in added):
+        return "在构建配置里跳过或排除了测试"
+    return ""
 
 
 def violations(wt: Path, files: set[str], allowed: list[str], main: str = "main", assertions: list[str] = ()) -> list[str]:
@@ -42,8 +65,8 @@ def violations(wt: Path, files: set[str], allowed: list[str], main: str = "main"
             out.append(f"{f} 是已确认的文档或项目配置，不许改")
         elif not git.within(f, allowed):
             out.append(f"{f} 超出本工单允许修改的范围：{' '.join(allowed)}")
-        elif not git.within(f, list(assertions)) and _weakened(wt, main, f):
-            out.append(f"{f} 删掉或改了已有的测试断言：工单没写明这条旧行为要变，不许为了过门禁改断言，改代码让它通过")
+        elif not git.within(f, list(assertions)) and (why := _weakened(wt, main, f)):
+            out.append(f"{f} {why}：工单没写明这条旧行为要变，不许为了过门禁削弱已有的测试，改代码让它通过")
     return out
 
 
@@ -90,11 +113,20 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
             lines.append(f"[{name} {build.LABEL[kind]}] {'、'.join(sorted(stopped))} 没构建出来，没跑")
             continue
         ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed)
+        flaky = False
         if timed_out:
             # 超时多半是机器忙，不是代码错：再跑一次，还超时才算没过，交给接手的人时说明是超时
-            ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed)
+            ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, retry=True)
             out += "\n（连续两次超时：先看是不是测试本身太慢或卡住，不一定是代码逻辑错）" if timed_out else ""
-        lines.append(f"[{name} {build.LABEL[kind]}] " + ("内容没变，上次已通过，跳过" if skipped else "通过" if ok else "没过"))
+        elif not ok and heavy and kind in ("test", "quick"):
+            # 整批门禁和每日检查的测试没过：原样再跑一次，过了的是不稳定的测试，不让模型白修一轮、不替用户提修复需求，记进报表。
+            # 自测和工单门禁不重跑：开发要拿到真报错
+            ok, again, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, retry=True)
+            flaky, out = ok, out if ok else again
+            if flaky:
+                records.add(project, step="flaky", module=name, kind=kind, job=job)
+        lines.append(f"[{name} {build.LABEL[kind]}] " + ("内容没变，上次已通过，跳过" if skipped else
+                                                        "第一次没过、原样重跑通过：测试不稳定，报表里列着" if flaky else "通过" if ok else "没过"))
         if not ok:
             failures.append((name, kind, out))
             if kind == "build":
@@ -107,11 +139,23 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
     return False, "\n".join(lines) + "".join(f"\n\n[{n} {build.LABEL[k]}]\n{out[-share:]}" for n, k, out in failures), failures[0][0]
 
 
-def everything(project: Path, wt: Path, job: str = "") -> tuple[bool, str, str]:
-    """每日检查：主分支上全部模块静态检查、构建并跑整套测试，内容没变、上次通过的跳过。返回 (通过, 说明, 没过的模块)。"""
+def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str = "") -> tuple[bool, str, str]:
+    """每日检查（全局兜底）：上次通过以后（since）主分支改到的模块和依赖它们的全部模块，静态检查、构建并跑整套测试，
+    内容没变、上次通过的跳过。改到不属于模块的文件的，和整批门禁一样按范围命令或用户的决定（wide）定范围，说不清就停下问：
+    兜底也不自己跑全量。返回 (通过, 说明, 没过的模块)。"""
     build.forget(wt)
     cfg = config.load(wt)
-    return _verify(project, wt, cfg, [(n, k) for n in config.ordered(cfg, set(cfg["modules"])) for k in ("lint", "build", "test")], job, True, set())
+    code, out = git.sh(wt, "diff", "--name-only", "--no-renames", f"{since}..HEAD")
+    if code != 0:       # 上次通过的提交不在了（主分支被改写过）：改了什么说不清，按改到全部根文件处理
+        out = "\n".join(f for f in git.sh(wt, "ls-files")[1].splitlines() if config.shared(cfg, f)) or "factory.toml"
+    files = set(out.splitlines())
+    names = {n for n in (config.owner(cfg, f) for f in files) if n}
+    common = sorted(f for f in files if config.shared(cfg, f) or code != 0)
+    if common:
+        names |= _scope(project, wt, cfg, common, wide, job, daily=True)
+    names |= config.downstream(cfg, names)
+    plan = [(n, k) for n in config.ordered(cfg, names | config.upstream(cfg, names)) for k in (("lint", "build", "test") if n in names else ("build",))]
+    return _verify(project, wt, cfg, plan, job, True, set())
 
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, assertions: list[str] = (),
@@ -130,7 +174,7 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     names = {n for n in (config.owner(cfg, f) for f in files) if n}
     common = sorted(f for f in files if config.shared(cfg, f))
     if whole and common:
-        names |= _scope(project, wt, cfg, common, wide)
+        names |= _scope(project, wt, cfg, common, wide, job)
     compiled = set()        # 只构建、不跑测试的下游
     if whole:
         old = {Path(f).stem for f in git.sh(wt, "diff", "--name-only", "--no-renames", "--diff-filter=MD", f"{cfg['main']}...HEAD")[1].splitlines()}
@@ -151,17 +195,15 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
 SCOPE_SECONDS = 300     # 范围命令最长跑多久
 
 
-def _scope(project: Path, wt: Path, cfg: dict, common: list[str], wide: bool | None) -> set[str]:
+def _scope(project: Path, wt: Path, cfg: dict, common: list[str], wide: bool | None, job: str = "", daily: bool = False) -> set[str]:
     """改到的非模块文件影响到哪些模块。真正的全量要用户同意（规格 1.3 第 3 条），所以说不清时不自己铺开。"""
     if cfg["scope"]:
-        listing = store.state(project) / "logs" / f"scope-{abs(hash(str(wt)))}.changed"
+        log = store.state(project) / "logs" / f"scope-{job or wt.name}.log"
+        listing = log.with_suffix(".changed")
         store.write_text(listing, "".join(f"{f}\n" for f in common))
-        try:
-            done = subprocess.run(["bash", "-c", cfg["scope"]], cwd=wt, env={**os.environ, "FACTORY_CHANGED": str(listing)}, text=True,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=SCOPE_SECONDS)
-            said = {w for w in done.stdout.split()} if done.returncode == 0 else {"all"}
-        except subprocess.TimeoutExpired:
-            said = {"all"}
+        with channels.reading(project, job):
+            code, _, timed_out = build.execute(project, job, cfg["scope"], wt, {**os.environ, "FACTORY_CHANGED": str(listing)}, SCOPE_SECONDS, log, own=wt)
+        said = set(log.read_text(encoding="utf-8", errors="replace").split()) if code == 0 and not timed_out else {"all"}
         if "all" not in said:
             unknown = said - set(cfg["modules"])
             if unknown:
@@ -169,19 +211,26 @@ def _scope(project: Path, wt: Path, cfg: dict, common: list[str], wide: bool | N
             return said
     if wide is None:
         n = len(cfg["modules"])
-        raise questions.Stuck(f"本批改到了不属于任何模块的文件：{'、'.join(common)}", draft={
-            "title": "本批改了影响全部模块的文件，要不要验全部模块",
+        who = "主分支上次每日检查通过以后" if daily else "本批"
+        rest = ("其余模块这回不验，下回每日检查只看再改到的；它们要是被弄坏了，要等后续批次的门禁或你自己发现" if daily
+                else "其余模块交给每日检查兜底，有问题自动提修复需求")
+        raise questions.Stuck(f"{who}改到了不属于任何模块的文件：{'、'.join(common)}", draft={
+            "title": f"{who}改了影响全部模块的文件，要不要验全部模块",
             "detail": f"改到的文件：{'、'.join(common)}。工厂判断不了它们影响哪些模块" + ("（范围命令也没说清）" if cfg["scope"] else "（项目没配范围命令 scope）") + "。",
-            "options": [{"label": f"验全部 {n} 个模块", "effect": "整批门禁构建并测试全部模块，这一批会慢不少", "change": False, "wide": True},
-                        {"label": "只验本批改到的模块", "effect": "其余模块交给每日检查兜底，有问题自动提修复需求", "change": False, "wide": False}],
-            "recommend": 0, "basis": "业内通行做法", "reason": "根构建配置改坏了，往往是别的模块先坏；交付前验全最稳",
+            "options": [{"label": f"验全部 {n} 个模块", "effect": ("每日检查" if daily else "整批门禁") + "构建并测试全部模块，会慢不少", "change": False, "wide": True},
+                        {"label": "只验改到的模块", "effect": rest, "change": False, "wide": False}],
+            "recommend": 0, "basis": "业内通行做法", "reason": "根构建配置改坏了，往往是别的模块先坏；" + ("兜底这一回验全最稳" if daily else "交付前验全最稳"),
             "cost": "验全部要多花构建时间，不花额度；常改这类文件的，给项目配一条范围命令就不用每次问",
             "reversible": True, "costs_money": False})
     return set(cfg["modules"]) if wide else set()
 
 
+RUN_SECONDS = 540       # 评审把项目运行起来核对，最长跑多久：要在会话 Bash 工具的上限（10 分钟）里跑完
+
+
 def main() -> int:
-    """开发会话的自测：验当前工单没提交的改动。"""
+    """开发会话的自测：验当前工单没提交的改动。带 run 参数的是评审做最终核对：把项目运行起来（项目配的 run 命令）。
+    两样都由这里跑，不让会话直接执行项目命令：跑的是开发写的代码，要套沙箱、有时限，起的进程跟着收掉。"""
     project, batch, ticket = (os.environ.get(k) for k in ("FACTORY_PROJECT", "FACTORY_BATCH", "FACTORY_TICKET"))
     if not (project and batch):
         print("只能在工厂派的活里运行")
@@ -190,6 +239,12 @@ def main() -> int:
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(143))
     wt, job, broken = Path.cwd(), os.environ.get("FACTORY_JOB", ""), ""
+    if sys.argv[1:] == ["run"]:
+        log = store.state(Path(project)) / "logs" / f"run-{job or batch}.log"
+        with channels.reading(Path(project), job):
+            code = build.execute(Path(project), job, config.load(wt)["run"], wt, {**os.environ}, RUN_SECONDS, log, own=wt)[0]
+        print(log.read_text(encoding="utf-8", errors="replace")[-6000:])
+        return code
     b = store.load(Path(project), "batches", batch)
     try:
         ok, text = check(Path(project), wt, set(git.changed(wt)), allowed=allowed(b, ticket or ""), assertions=allowed(b, ticket or "", "assertions"), job=job)

@@ -5,6 +5,7 @@ import questions
 import records
 import session
 import store
+from stages import design
 
 
 def submit(project: Path, text: str, redo: str = "") -> str:
@@ -47,7 +48,7 @@ def run(job) -> None:
             (not strings(d.get("depends", [])) or not set(d.get("depends", [])) <= earlier, f"depends 只能从比它早提的需求里选：{'、'.join(sorted(earlier)) or '现在没有'}"),
         ) if bad]
 
-    others = [f"- {x['id']} {x.get('title', '')}" for x in store.every(job.project, "requirements") if x["id"] < r["id"] and x["state"] != "delivered"]
+    others = [f"- {x['id']} {x.get('title', '')}" for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"]) and x["state"] != "delivered"]
     found = _ask(job, "requirement", "\n\n".join(p for p in [
         f"用户提的需求（{r['id']}）：\n{r['text']}",
         "项目的模块：\n" + "\n".join(f"- {n}：{m['path']}" for n, m in modules.items()),
@@ -108,6 +109,7 @@ def withdraw(project: Path, rid: str) -> None:
         raise ValueError(why)
     for b in mine:
         store.change(project, "batches", b["id"], {"state": "withdrawn", "note": "需求撤回了"})
+    design.unreserve(project, rid)      # 它的设计占着、要改的别的需求的批次放开
     store.change(project, "requirements", rid, {"state": "pending", "plan": None, "design_session": "", "note": ""})
 
 
