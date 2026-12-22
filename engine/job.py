@@ -105,6 +105,7 @@ def _batch(job: Job) -> tuple[bool, str]:
             if did == "dropped":
                 notice = "被新需求取代，没有留下的工单"
                 break
+            deliver.add_modules(job)
             early = deliver.start(job, bool(store.load(job.project, "batches", job.target).get("final")))
             # 不同时跑的（额度紧、最后一批要跑项目）：先门禁，没过的修好、再验过了才评审，省下评审没过的代码那一轮。
             # 修不过的由修复规则抛出；过了的，交付时再验内容没变，直接跳过

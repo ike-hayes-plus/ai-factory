@@ -758,6 +758,24 @@ class FactoryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "web（web）"):
             config.load(self.repo)
 
+    def test_requirement_adds_module(self):
+        """需求要新建模块：用户确认需求时同意，工单把目录建出来以后，引擎在交付前把它写进 factory.toml、单独提交，整批门禁照新配置验它。"""
+        store.save(self.repo, "requirements", "R-001", {"id": "R-001", "state": "running",
+                                                        "new_modules": '[modules.web]\npath = "web"\ntest = \'echo web >> "$BOX/runs"\'\n'})
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "ready", "requirement": "R-001",
+                                                "tickets": [{**ticket("T1", ["put web/a.txt 页", "selftest"]), "allowed_paths": ["web/"]}]})
+        b = self.run_job(job.new(self.repo, "batch", "B1"))
+        self.assertEqual(b["state"], "delivered")
+        self.assertIn("[modules.web]", git(self.repo, "show", "main:factory.toml"))
+        self.assertIn("web", self.lines("runs"))
+        self.assertIn("新加模块 web", git(self.repo, "log", "--format=%s", "main"))
+        from types import SimpleNamespace
+        from stages import requirement
+        fake = SimpleNamespace(project=self.repo, cfg=config.committed(self.repo))
+        self.assertEqual([bool(requirement._new_modules(fake, t)) for t in
+                          ('[modules.api]\npath = "api"\ntest = "x"\ndeps = ["app"]\n', '[modules.app]\npath = "x"\n', 'push = false\n',
+                           '[modules.api]\npath = "api"\ntest = "x"\ndeps = ["nope"]\n')], [False, True, True, True])
+
     def test_module_files(self):
         """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""
         cfg = config.parse('main = "main"\n[modules.p]\npath = "p"\ntest = "x"\n[modules.c]\npath = "p/c"\ntest = "x"\n')

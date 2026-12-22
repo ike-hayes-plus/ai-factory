@@ -1,7 +1,9 @@
 """需求（规格 5.2、5.4、5.7）：理解用户的原话，分两类，写验收场景，挑漏；用户确认后才放行，没开工的可以撤回重新确认。"""
+import tomllib
 from pathlib import Path
 
 import config
+import git
 import questions
 import records
 import session
@@ -48,7 +50,9 @@ def run(job) -> None:
             (not strings(d.get("scenarios")) or not d.get("scenarios"), "scenarios 至少一条"),
             (not isinstance(d.get("grants"), list) or not all(isinstance(g, dict) and g.get("what") and g.get("why") and strings(g.get("paths", [])) for g in d["grants"]),
              "grants 每项要有 what 和 why，paths 是路径的列表；没有就给空列表"),
-            (not d.get("modules") or not set(d["modules"]) <= set(modules), f"modules 只能从这些里选，至少一个：{'、'.join(modules)}"),
+            (not d.get("modules") and not d.get("new_modules") or not set(d.get("modules") or []) <= set(modules),
+             f"modules 只能从这些里选（要新建模块的写进 new_modules），至少一个：{'、'.join(modules)}"),
+            (bool(_new_modules(job, d.get("new_modules") or "")), _new_modules(job, d.get("new_modules") or "")),
             (not strings(d.get("depends", [])) or not set(d.get("depends", [])) <= earlier | set(elsewhere),
              f"depends 只能从比它早提的需求、用的别的项目还没交付的需求里选：{'、'.join(sorted(earlier) + sorted(elsewhere)) or '现在没有'}"),
         ) if bad]
@@ -72,9 +76,32 @@ def run(job) -> None:
         lambda d: [] if _points(d.get("missed")) else ["missed 每项要有 point、question、recommend、reason，没有就给空列表"])["missed"]
     unclear += [{**m, "by": "critic"} for m in missed]
     store.write_text(store.state(job.project) / "scenarios" / f"{r['id']}.md", "\n".join(f"- {s}" for s in found["scenarios"]) + "\n")
+    added = found.get("new_modules") or ""
+    names = sorted(tomllib.loads(added).get("modules", {})) if added else []
+    clear = found["clear"] + ([f"新加模块 {'、'.join(names)}（确认这个需求就是同意工厂把它们写进 factory.toml）：\n{added}"] if names else [])
     store.change(job.project, "requirements", r["id"], {
-        "state": "pending", "title": found["title"], "clear": found["clear"], "unclear": unclear, "grants": found["grants"],
-        "modules": found["modules"], "depends": found.get("depends", [])})
+        "state": "pending", "title": found["title"], "clear": clear, "unclear": unclear, "grants": found["grants"],
+        "modules": found["modules"] + names, "depends": found.get("depends", []), "new_modules": added})
+
+
+def _new_modules(job, text: str) -> str:
+    """需求要新建的模块（new_modules）：只能是新的 [modules.名字] 段，接在主分支的 factory.toml 后面要读得通。返回问题，没有是空串。"""
+    if not text:
+        return ""
+    if not isinstance(text, str):
+        return "new_modules 是一段 TOML 文本"
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        return f"new_modules 写得不对：{e}"
+    if set(raw) != {"modules"} or set(raw["modules"]) & set(job.cfg["modules"]):
+        return "new_modules 只能写新的 [modules.名字] 段，不能改已有的模块和别的配置"
+    code, base = git.sh(job.project, "show", f"{job.cfg['main']}:factory.toml")
+    try:
+        config.parse(base + "\n" + text)
+    except ValueError as e:
+        return f"new_modules 接在 factory.toml 后面读不通：{e}"
+    return ""
 
 
 def confirm(project: Path, rid: str, answers: list[str]) -> None:

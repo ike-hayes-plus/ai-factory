@@ -118,6 +118,33 @@ def _rebased(job, base: str) -> bool:
     raise AssertionError("走不到：上面要么返回、要么抛出")
 
 
+def add_modules(job) -> None:
+    """需求确认时用户同意新加的模块（需求的 new_modules）：本批的工单把它们的目录建出来以后，由引擎写进工作间的 factory.toml、单独提交，
+    整批门禁、评审和合入照新配置走（开发改不了 factory.toml）。目录还没建全的留给这个需求后面的批次；最后一批还没建全的停下。"""
+    batch = store.load(job.project, "batches", job.target)
+    r = store.load(job.project, "requirements", batch.get("requirement", "")) or {}
+    text = r.get("new_modules") or ""
+    if not text:
+        return
+    current = (job.wt / "factory.toml").read_text(encoding="utf-8")
+    names = [n for n in config.parse(current + "\n" + text)["modules"] if n not in config.parse(current)["modules"]]
+    if not names:
+        return
+    combined = config.parse(current + "\n" + text)
+    missing = [n for n in names if combined["modules"][n]["path"] and not (job.wt / combined["modules"][n]["path"]).is_dir()]
+    if missing:
+        rest = [b for b in store.every(job.project, "batches") if b.get("requirement") == r["id"] and b["id"] != batch["id"]
+                and b["state"] not in ("delivered", "withdrawn")]
+        if not rest:
+            raise questions.Stuck(f"需求 {r['id']} 要新加的模块 {'、'.join(missing)} 的目录，到这个需求的最后一批还没建出来，配置写不进去：补一张建目录的工单，或撤回这个需求")
+        return
+    (job.wt / "factory.toml").write_text(current.rstrip("\n") + "\n\n" + text.strip("\n") + "\n", encoding="utf-8")
+    done, why = git.commit(job.wt, f"项目配置：按需求 {r['id']} 新加模块 {'、'.join(names)}", {"factory.toml"})
+    if not done:
+        raise questions.Stuck(f"新加模块写进 factory.toml 后提交失败：{why[-300:]}")
+    job.cfg = config.load(job.wt)
+
+
 def _after_merge(job) -> str:
     """项目配了合入后命令的（比如把新构件装给依赖本项目的别的项目用），占着合入通道、在停在主分支上的专用工作间里跑，一批接一批按顺序；
     和全机的构建互斥（channels.exclusive），别的项目读不到装了一半的构件。
