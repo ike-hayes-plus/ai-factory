@@ -3,9 +3,11 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -13,16 +15,18 @@ from pathlib import Path
 import config
 import git
 import questions
+import records
 import resources
 import store
 import watchdog
 
 FACTORY = Path(__file__).resolve().parent.parent
 GATE = FACTORY / "engine/gate.py"
-STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong"}     # 各职责默认用强模型还是省的（规格第 3 节）；
-                                                                                                     # 开发职责（后端、前端、项目自带的）用省的
+# 各职责默认用强模型还是省的（结构 7.10）；没列的（后端、前端、项目自带的）用省的
+STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong"}
 EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责：只能通过工厂的入口跑测试
-READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)"]
+READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)",
+             f"Bash(python3 {GATE} lookup:*)"]
 BEAT_SECONDS = 30       # 在做的事没变时，隔多久报一次还活着
 GUARDED = ("Bash", "Read", "Grep", "Glob", "Edit", "MultiEdit", "Write", "NotebookEdit")    # 过护栏的工具：读的查路径，写的只许写自己的工作间
 RETRY_SECONDS = int(os.environ.get("FACTORY_RETRY_SECONDS") or 60)
@@ -111,7 +115,28 @@ def _rules(project: str, near=()) -> str:
     for rel in dict.fromkeys(wanted):
         code, text = git.sh(root, "show", f"{cfg['main']}:{rel}")
         out += [f"## {root / rel}（主分支上的）\n\n{text}"] if code == 0 else []
+    if outside := config.readable(root, cfg):
+        out.append("## 工作间以外还能读的资料\n\n用 Read、Grep、Glob 按需查，只读和这次有关的，用到的接口以它为准、不猜：\n" + "\n".join(f"- {p}" for p in outside))
+    if cfg["lookup"]:
+        out.append(f"## 查公开信息\n\n依赖的最新版本、镜像摘要、官方文档里的说法这类，运行 `python3 {GATE} lookup <要查什么>`，不凭记忆写，也不为这个问用户。")
     return "\n\n# 项目的规矩\n\n" + "\n\n".join(out) if out else ""
+
+
+def rules(project: Path, cfg: dict, reader: str, allowed, wt: Path, had=()) -> str:
+    """这次要改的路径用得上的规则（[[rules]]）：reader 是 code、review、design。只带对得上的那几份，写代码的和评审的看同一份。
+    had 是以前按哪些路径给过：给过的不再给。看主分支上的：本批改过的不算。"""
+    mine = [v for v in cfg["rules"] if reader in v["for"]]
+    if not mine:
+        return ""
+    files, out = git.sh(wt, "ls-tree", "-r", "--name-only", "HEAD")[1].splitlines(), {}
+    told = {v["file"] for v in mine if had and config.reaches(had, v["paths"], files)}
+    for v in mine:
+        if v["file"] not in out and v["file"] not in told and config.reaches(allowed, v["paths"], files):
+            code, text = git.sh(project, "show", f"{cfg['main']}:{v['file']}")
+            if code != 0:
+                raise questions.Stuck(f"factory.toml 的 [[rules]] 写的 {v['file']} 在主分支上读不到", scope="global")
+            out[v["file"]] = f"## {v['file']}（管 {'、'.join(v['paths'])}）\n\n{text}"
+    return "\n\n".join(out.values())
 
 
 def roles(project: Path | str = "") -> set[str]:
@@ -143,7 +168,7 @@ def _skill(skill: str, project: str) -> str:
     return "\n\n".join(parts)
 
 
-def _system(skill: str, project: str = "", near=()) -> str:
+def system(skill: str, project: str = "", near=()) -> str:
     return (FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + _skill(skill, project) + _rules(project, near)
 
 
@@ -152,14 +177,14 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
     """跑一次命令行。每行原样写进 trace，中途被停掉也留得下对话。"""
     if not shutil.which("claude"):
         return 127, "找不到 claude 命令，先安装并登录 Claude Code 命令行", {}
-    guard = {"hooks": {"PreToolUse": [{"matcher": "|".join(GUARDED), "hooks": [{"type": "command", "command": f"python3 {FACTORY / 'hooks/guard.py'}"}]}]}}
+    guard = {"hooks": {"PreToolUse": [{"matcher": "|".join(GUARDED), "hooks": [{"type": "command", "command": shlex.join([sys.executable, str(FACTORY / "hooks/guard.py")])}]}]}}
     # 提示从标准输入给：放在命令行参数里，同一个用户的别的进程（开发写的测试）用 pgrep -fl 就读得到评审提示里的验收场景
     cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits",
            "--strict-mcp-config",      # 无人值守时不连外部连接器
            # 不带用户、项目、本地的设置：里面的放行规则、钩子会混进来（本地设置在工作间里，开发还写得了），只用工厂给的
            "--setting-sources", "",
            "--disable-slash-commands",     # 用户装的技能一概不带：要用的那一个由工厂放进提示
-           "--append-system-prompt", _system(skill, env.get("FACTORY_PROJECT", ""), near), "--settings", json.dumps(guard),
+           "--append-system-prompt", system(skill, env.get("FACTORY_PROJECT", ""), near), "--settings", json.dumps(guard),
            # 只带用得到的工具：别的工具光说明就占很多额度
            "--allowedTools", ",".join(tools), "--tools", ",".join(dict.fromkeys(t.split("(")[0] for t in tools))]
     cmd += ["--resume", resume] if resume else []
@@ -254,6 +279,7 @@ def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], li
         env: dict | None = None, resume: str = "", near=()) -> tuple[int, str, dict]:
     """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做。超时是 124，没装命令行是 127。
     连不上或额度用完时原地等恢复（页面顶部会显示）；连不上的等到上限还不恢复抛出 Stuck。"""
+    total = lambda: {k: sum(u.get(k) or 0 for u in spent) for k in ("input_tokens", "output_tokens", "cost", "seconds", "turns", "tools")}
     model, offline, since, spent = str(models.get(STRENGTH.get(skill, "cheap")) or ""), False, 0.0, []
     log.parent.mkdir(parents=True, exist_ok=True)
     trace = open(log, "w", encoding="utf-8")
@@ -271,6 +297,8 @@ def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], li
         offline, since = True, since or time.time()
         resources.limited()
         if not used_up and time.time() - since > OFFLINE_LIMIT:
+            if project := (env or {}).get("FACTORY_PROJECT"):       # 没做成，花掉的照样记账
+                records.add(Path(project), step="offline", batch=env.get("FACTORY_BATCH", ""), requirement=env.get("FACTORY_REQUIREMENT", ""), ok=False, **{**use, **total()})
             raise questions.Stuck(f"{OFFLINE}，已经等了 {OFFLINE_LIMIT // 3600} 小时：{out.strip()[-300:]}", scope="global")
         beat(OFFLINE, within=RETRY_SECONDS + 300)
         if use["tools"] and use["session"]:     # 已经动过手的接着那次对话，不从头来
@@ -279,8 +307,7 @@ def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], li
     with trace:
         trace.write(f"\n退出码 {rc}{'（中途断过网）' if offline else ''}\n\n{out}\n")
     # 断网重试前几次也花了钱，都算上
-    use = {**use, **{k: sum(u.get(k) or 0 for u in spent) for k in ("input_tokens", "output_tokens", "cost", "seconds")}}
-    return rc, out, use
+    return rc, out, {**use, **total()}
 
 
 def reply_json(out: str) -> dict | None:
@@ -295,8 +322,9 @@ def reply_json(out: str) -> dict | None:
     return found
 
 
-def ask(wt: Path, prompt: str, *, check, record, resume: str = "", retries: int = 2, **how) -> tuple[dict | None, str, str]:
+def ask(wt: Path, prompt: str, *, check, record, advise=None, resume: str = "", retries: int = 2, **how) -> tuple[dict | None, str, str]:
     """要一个 JSON 结论。check(结论) 返回哪里不合格；不合格的退回原会话重给，最多 retries 次。
+    advise(合格的结论) 返回还要提醒的话：在原会话里多问一次，新的合格就用新的，不合格照用原来的。
     每次调用的用量交给 record(合不合格, 用量)。返回 (合格的结论或 None, 会话号, 不合格的原因)。"""
     sid, why = resume, ""
     for _ in range(retries + 1):
@@ -305,7 +333,14 @@ def ask(wt: Path, prompt: str, *, check, record, resume: str = "", retries: int 
         bad = check(data) if isinstance(data, dict) else ["回复最后没有给出 JSON 结论"]
         record(not bad, use)
         if not bad:
-            return data, use["session"], ""
+            sid = use["session"]
+            if tip := advise(data) if advise and sid else "":
+                rc, out, use = run(wt, tip, resume=sid, **how)
+                again = reply_json(out) if rc == 0 else None
+                better = isinstance(again, dict) and not check(again)
+                record(better, use)
+                data = again if better else data
+            return data, sid, ""
         why = "；".join(bad) if rc == 0 else out.strip()[-300:]
         if rc != 0 or not use.get("session"):
             return None, "", why

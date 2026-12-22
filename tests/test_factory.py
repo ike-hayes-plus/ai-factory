@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """工厂的回归测试：python3 tests/test_factory.py。用假的 claude（fake_claude.py），不花额度。"""
+import io
+import contextlib
 import fcntl
 import json
 import os
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -39,7 +42,7 @@ import session  # noqa: E402
 import store  # noqa: E402
 import watchdog  # noqa: E402
 import web  # noqa: E402
-from stages import deliver, design, requirement, review  # noqa: E402
+from stages import deliver, design, develop, requirement, review  # noqa: E402
 
 TOML = '''main = "main"
 push = true
@@ -186,7 +189,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_review_sends_back(self):
         """评审的阻断项交回开发、接着原会话修；复审接着评审的会话；指不出违反哪一处的不交回修。"""
-        found = {"blocking": [{"ticket": "T1", "file": "app/src/a.txt:1", "problem": "少了一行", "violates": "工单 T1 验收标准第 1 条"},
+        found = {"blocking": [{"ticket": "T1", "file": "app/src/a.txt:1", "problem": "少了一行", "violates": "T1.1"},
                               {"file": "app/src/a.txt", "problem": "换个写法更好看"}], "suggestions": []}
         b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"], ["append app/src/a.txt 补上", "selftest"]),
                                     review_script=[["say " + json.dumps(found, ensure_ascii=False)], []]))
@@ -199,7 +202,7 @@ class FactoryTest(unittest.TestCase):
     def test_question_holds_then_resumes(self):
         """架构起草的问题进池，这一批搁置；用户答了以后回到就绪，带着决定接着做。没有推荐的问题被拒收。"""
         q = {"title": "接口返回什么", "detail": "契约没写", "options": [{"label": "返回列表", "effect": "前端不用改", "change": False}],
-             "recommend": 0, "basis": "业内通行做法", "reason": "通行做法", "cost": "无", "reversible": True, "costs_money": False}
+             "recommend": 0, "basis": "业内通行做法", "reason": "通行做法", "cost": "无", "reversible": True, "costs_money": False, "business": False}
         key = self.batch(ticket("T1", ["stop 契约没写清"], ["put app/src/a.txt 好", "selftest"]),
                          architect_script=[["say " + json.dumps({"question": q}, ensure_ascii=False)]])
         b = self.run_job(key)
@@ -215,9 +218,9 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(self.lines("calls"), ["T1 new", "architect new", "T1 new decided", "review new decided"])
 
     def test_auto_recommend(self):
-        """“我不在，按推荐定”：同一批最多 2 次；撤不回的、全局的不自动。"""
+        """“我不在，按推荐定”：同一个问题最多 2 次；撤不回的、全局的不自动。"""
         q = {"title": "t", "detail": "d", "options": [{"label": "a", "effect": "e"}], "recommend": 0, "basis": "模型自己的判断", "reason": "r",
-             "cost": "c", "reversible": True, "costs_money": False}
+             "cost": "c", "reversible": True, "costs_money": False, "business": False}
         store.save(self.repo, "batches", "B1", {"id": "B1", "state": "held", "tickets": []})
         self.requirement("held")
         ids = [questions.ask(self.repo, q, batch="B1") for _ in range(3)] + [questions.ask(self.repo, {**q, "reversible": False}, batch="B2"),
@@ -227,6 +230,78 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(questions.auto(self.repo), ids[:2] + ids[4:5])             # 设计阶段的问题也按推荐定；全局的不自动
         self.assertEqual([q["id"] for q in questions.waiting(self.repo)], [ids[2], ids[3], ids[5]])
         self.assertEqual(self.state("requirements", "R-001"), "confirmed")
+
+    def test_auto_counts_same_question(self):
+        """自动定的次数按同一个问题算：前一个问题答过 2 次，不耽误后面不同的问题；一批里加起来也有上限。"""
+        q = {"title": "第 1 次：名字用哪个", "detail": "d", "options": [{"label": "a", "effect": "e"}], "recommend": 0, "basis": "模型自己的判断", "reason": "r",
+             "cost": "c", "reversible": True, "costs_money": False, "business": False}
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "held", "tickets": []})
+        store.write_json(self.repo / ".factory/settings.json", {"auto_recommend": True})
+        ask = lambda title: questions.ask(self.repo, {**q, "title": title}, batch="B1")
+        first = [ask(f"第 {n} 次：名字用哪个") for n in range(3)]
+        self.assertEqual(questions.auto(self.repo), first[:2])
+        rest = [ask(f"问题{c}怎么放") for c in "甲乙丙丁戊"]
+        self.assertEqual(questions.auto(self.repo), rest[:questions.AUTO_ALL - 2])
+
+    def test_number_never_repeats(self):
+        """几个工作间同时往一张登记表里加，取到的编号不一样；补零的照补；主分支上新进来的、文件名里的都算。"""
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/list.md").write_text("| D-529 | 甲 |\n| AD-900 | 不是它 |\n")
+        (self.repo / "db").mkdir()
+        (self.repo / "db/V007__a.sql").write_text("select 1\n")
+        self.configure(TOML)
+        other = self.box / "w2"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(other))
+
+        def take(wt: Path, *args: str) -> str:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                gate._number(self.repo, wt, list(args))
+            return out.getvalue().strip()
+        self.assertEqual([take(self.repo, "docs/list.md", "D-"), take(other, "docs/list.md", "D-"), take(other, "db", "V")], ["D-530", "D-531", "V008"])
+        (self.repo / "docs/list.md").write_text("| D-600 | 乙 |\n")
+        git(self.repo, "commit", "-qam", "别人加的")
+        self.assertEqual(take(other, "docs/list.md", "D-"), "D-601")
+        self.assertIn("不在工作间里", take(other, "../x", "D-"))
+
+    def test_killed_command_runs_again(self):
+        """命令被系统结束（内存不够这类）的原样再跑一次，不当成代码的错交给开发。"""
+        self.configure(TOML + "build = '''[ -e \"$BOX/once\" ] || { touch \"$BOX/once\"; kill -9 $$; }'''\n")
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好"])))
+        self.assertEqual((b["state"], b["tickets"][0]["attempts"], self.lines("calls")), ("delivered", 1, ["T1 new", "review new"]))
+
+    def test_service_runs_from_copy(self):
+        """服务跑的是装的时候那份副本：原件改了，在跑的不受影响，重新装才换；换下来的留 7 天，从副本里再装找得到原件。"""
+        box = self.box / "src"
+        for part in ("engine", "skills", "rules", "hooks", "templates"):
+            shutil.copytree(SRC / part, box / part, ignore=shutil.ignore_patterns("__pycache__"))
+        was, build.FACTORY = build.FACTORY, box
+        self.addCleanup(lambda: setattr(build, "FACTORY", was))
+        first = cli._release()
+        self.assertEqual((cli._release(), (first / "gate.py").read_text()), (first, (box / "engine/gate.py").read_text()))
+        with open(box / "engine/gate.py", "a") as f:
+            f.write("# 改了\n")
+        self.assertNotIn("# 改了", (first / "gate.py").read_text())
+        build.FACTORY = first.parent
+        self.assertEqual(build.source(), box)
+        second = cli._release()
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.is_dir())
+        os.utime(first.parent, (1, 1))
+        cli._release()
+        self.assertEqual((first.is_dir(), second.is_dir()), (False, True))
+
+    def test_auto_never_guesses_business(self):
+        """影响业务结果的问题：项目文档写了的才按推荐定；业内做法、模型自己的判断都不算数，等用户。"""
+        q = {"title": "手续费怎么舍入", "detail": "d", "options": [{"label": "四舍五入", "effect": "e"}], "recommend": 0, "reason": "r", "cost": "c",
+             "reversible": True, "costs_money": False, "business": True}
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "held", "tickets": []})
+        store.write_json(self.repo / ".factory/settings.json", {"auto_recommend": True})
+        for basis in ("模型自己的判断", "业内通行做法"):
+            questions.ask(self.repo, {**q, "basis": basis}, batch="B1")
+        written = questions.ask(self.repo, {**q, "basis": "项目已有文档", "source": {"file": "factory.toml", "quote": 'main = "main"'}}, batch="B1")
+        self.assertEqual(questions.auto(self.repo), [written])
+        self.assertRaises(ValueError, questions.ask, self.repo, {k: v for k, v in q.items() if k != "business"} | {"basis": "业内通行做法"})
 
     # ---------- 需求和设计 ----------
     def requirement(self, state: str = "new", **more) -> str:
@@ -270,8 +345,8 @@ class FactoryTest(unittest.TestCase):
 
     def test_design_to_delivery(self):
         """设计：超过大小上限的批次被退回重拆；合格的进批次池，文档合入主分支。开发看不到验收场景，评审看得到。"""
-        big = {"design_doc": "factory/design/R-001.md", "batches": [{"title": "全部", "tickets": [self.TICKET] * 10}]}
-        good = {"design_doc": "factory/design/R-001.md", "batches": [{"title": "后端", "tickets": [self.TICKET, {**self.TICKET, "depends_on": [0]}]},
+        big = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "全部", "tickets": [self.TICKET] * 10}]}
+        good = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "后端", "tickets": [self.TICKET, {**self.TICKET, "depends_on": [0]}]},
                                                                   {"title": "收尾", "depends": [0], "tickets": [self.TICKET]}]}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[["put factory/design/R-001.md 契约", *self.say(big)], self.say(good)])
         store.write_text(self.repo / ".factory/scenarios/R-001.md", "- 打开能看到列表\n")
@@ -289,9 +364,9 @@ class FactoryTest(unittest.TestCase):
     def test_design_asks_first(self):
         """设计里要用户定的技术决策，开工前一次进池；答完接着原来的设计会话出批次。"""
         q = {"title": "存哪", "detail": "两种都行", "options": [{"label": "文件", "effect": "简单"}, {"label": "数据库", "effect": "要建表"}],
-             "recommend": 0, "basis": "项目已有文档", "reason": "现在就是文件", "cost": "无", "reversible": True, "costs_money": False}
+             "recommend": 0, "basis": "项目已有文档", "source": {"file": "factory.toml", "quote": "[modules.app]"}, "reason": "现在就是文件", "cost": "无", "reversible": True, "costs_money": False, "business": False}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[self.say({"questions": [q]}), [
-            "put factory/design/R-001.md 契约", *self.say({"design_doc": "factory/design/R-001.md", "batches": [{"title": "做", "tickets": [self.TICKET]}]})]])
+            "put factory/design/R-001.md 契约", *self.say({"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]})]])
         self.run_kind("design", rid)
         asked = questions.waiting(self.repo)
         self.assertEqual((store.load(self.repo, "requirements", rid)["state"], [x["requirement"] for x in asked]), ("held", [rid]))
@@ -304,7 +379,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_withdraw(self):
         """还没开工的需求可以撤回到待确认池，它的批次撤掉；改了回答再确认，重新设计。已经开工的撤不了。"""
-        plan = {"design_doc": "factory/design/R-001.md", "batches": [{"title": "做", "tickets": [self.TICKET]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[["put factory/design/R-001.md 契约", *self.say(plan)]] * 2)
         self.run_kind("design", rid)
         self.assertTrue(requirement.can_withdraw(self.repo, store.load(self.repo, "requirements", rid)))
@@ -323,7 +398,7 @@ class FactoryTest(unittest.TestCase):
     def test_apply_decision(self):
         """用户的回答要改东西的：没做的工单直接改，另补一张修正工单，然后这一批回到就绪。"""
         q = {"title": "t", "detail": "d", "options": [{"label": "改", "effect": "e", "change": True}], "recommend": 0, "basis": "模型自己的判断",
-             "reason": "r", "cost": "c", "reversible": True, "costs_money": False}
+             "reason": "r", "cost": "c", "reversible": True, "costs_money": False, "business": False}
         self.batch(ticket("T1"), architect_script=[self.say({"tickets": [{**self.TICKET, "id": "T1", "title": "改过的"}, self.TICKET]})])
         store.change(self.repo, "batches", "B1", {"state": "held", "review": {"blocking": [{"problem": "照旧内容提的"}], "head": "x", "round": 3}})
         questions.answer(self.repo, questions.ask(self.repo, q, batch="B1"), 0)
@@ -335,7 +410,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_whole_check(self):
         """多批次的需求全部合入后整体检查一次：有问题的交回设计出修正批次。"""
-        found = {"blocking": [{"file": "app/src/a.txt", "problem": "两批各写了一份", "violates": "验收场景第 1 条"}]}
+        found = {"blocking": [{"file": "factory.toml", "problem": "两批各写了一份", "violates": "R-001.S1"}]}
         rid = self.requirement("checking", **self.CONFIRMED, base=git(self.repo, "rev-parse", "main").strip(), review_script=[self.say(found)])
         store.write_text(self.repo / ".factory/scenarios/R-001.md", "- 打开能看到列表\n")
         self.run_kind("check", rid)
@@ -358,7 +433,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_scheduler_runs_everything(self):
         """用户只做两件事：提需求、确认。其余自动：分析、设计、做、评审、交付；单批次的需求不做整体检查。"""
-        plan = {"design_doc": "factory/design/R-001.md", "batches": [{"title": "做", "tickets": [self.TICKET]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]}
         rid = requirement.submit(self.repo, "加一个列表")
         store.change(self.repo, "requirements", rid, {"requirement_script": [self.say(self.FOUND)],
                                                       "architect_script": [["put factory/design/R-001.md 契约", *self.say(plan)]]})
@@ -427,7 +502,7 @@ class FactoryTest(unittest.TestCase):
             ticket("T1", ["put app/src/a.txt 好", "hang", "selftest"]), ticket("T2")]})
         store.save(self.repo, "batches", "B-002", {"id": "B-002", "title": "还没开工的", "state": "waiting", "depends": ["B-001"], "tickets": [ticket("T3")]})
         self.drive(lambda: (self.box / "pid").exists(), "B-001 开工")
-        plan = {"design_doc": "factory/design/R-001.md", "stop": ["B-001"], "revise": [{"batch": "B-002", "tickets": [{**self.TICKET, "title": "改后的"}]}],
+        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "stop": ["B-001"], "revise": [{"batch": "B-002", "tickets": [{**self.TICKET, "title": "改后的"}]}],
                 "batches": [{"title": "新的", "depends": ["B-001"], "tickets": [self.TICKET]}]}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[["put factory/design/R-001.md 契约", *self.say(plan)]])
         self.run_kind("design", rid)
@@ -444,7 +519,7 @@ class FactoryTest(unittest.TestCase):
 
     # ---------- 断在半路、卡住、合不了 ----------
     QUESTION = {"title": "t", "detail": "d", "options": [{"label": "改", "effect": "e", "change": True}], "recommend": 0, "basis": "模型自己的判断",
-                "reason": "r", "cost": "c", "reversible": True, "costs_money": False}
+                "reason": "r", "cost": "c", "reversible": True, "costs_money": False, "business": False}
 
     def dead_job(self, kind: str, target: str, state: str = "running", **more) -> str:
         """一个进程已经没了的作业。"""
@@ -528,7 +603,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_answer_after_review_is_used(self):
         """评审到头问了用户：答完带着用户的话再修，不会把以前修过的当成这次已经修了。"""
-        found = self.say({"blocking": [{"ticket": "T1", "file": "app/src/a.txt", "problem": "不对", "violates": "验收标准第 1 条"}]})
+        found = self.say({"blocking": [{"ticket": "T1", "file": "app/src/a.txt", "problem": "不对", "violates": "T1.1"}]})
         fix = lambda n: [f"append app/src/a.txt 第{n}次", "selftest"]
         self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"], fix(1), fix(2), fix(3)), review_script=[found, found, found, []]))
         b = store.load(self.repo, "batches", "B1")
@@ -583,7 +658,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_release_interrupted(self):
         """建批次建到一半断了：空批次不派、不算交付，重来时补上工单，不重复建。"""
-        plan = {"design_doc": "factory/design/R-001.md", "stamp": "s", "batches": [{"title": "做", "tickets": [self.TICKET]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "stamp": "s", "batches": [{"title": "做", "tickets": [self.TICKET]}]}
         rid = self.requirement("designing", plan=plan)
         store.create(self.repo, "batches", "B", {"requirement": rid, "title": "做", "state": "building", "plan": "s", "index": 0, "final": True, "tickets": []})
         self.assertEqual(scheduler._wanted(self.repo), [])
@@ -608,8 +683,10 @@ class FactoryTest(unittest.TestCase):
         session._once = lambda *a: replies.pop(0)
         self.assertEqual(run()[0], 0)
 
-    def configure(self, toml: str) -> None:
-        (self.repo / "factory.toml").write_text(toml)
+    def configure(self, toml: str, **files: str) -> None:
+        for path, text in {**files, "factory.toml": toml}.items():
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text(text)
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "配置")
         git(self.repo, "push", "-q", "origin", "main")
@@ -623,7 +700,8 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual((b["state"], self.lines("builds"), self.lines("runs")), ("delivered", ["lib"], ["run", "run"]))
 
     def test_ticket_gate_compiles_dependents(self):
-        """工单改到被依赖的模块：工单门禁把直接依赖它的模块编译一遍（接口改坏了当场拦住），不跑它们的测试。"""
+        """工单改到被依赖的模块：工单门禁把直接依赖它的模块编译一遍（接口改坏了当场拦住），不跑它们的测试。只新增的不编译，留给整批门禁；改回通过过的内容不重新构建。"""
+        (self.repo / ".gitignore").write_text(".factory/\n")
         (self.repo / "lib").mkdir()
         (self.repo / "lib/a.txt").write_text("库\n")
         self.configure(TOML + 'build = \'echo app >> "$BOX/builds"\'\ndeps = ["lib"]\n\n[modules.lib]\npath = "lib"\n'
@@ -631,6 +709,15 @@ class FactoryTest(unittest.TestCase):
         (self.repo / "lib/a.txt").write_text("库改了\n")
         self.assertTrue(gate.check(self.repo, self.repo, {"lib/a.txt"})[0])
         self.assertEqual((self.lines("builds"), self.lines("runs")), (["lib", "app"], ["lib"]))
+        (self.repo / "lib/a.txt").write_text("库\n新加一行\n")
+        self.assertTrue(gate.check(self.repo, self.repo, {"lib/a.txt"})[0])
+        self.assertEqual(self.lines("builds"), ["lib", "app", "lib"])
+        (self.repo / "lib/a.txt").write_text("库改了\n")           # 改回通过过的内容：产物没了也不用再构建
+        self.assertTrue(gate.check(self.repo, self.repo, {"lib/a.txt"})[0])
+        self.assertEqual(self.lines("builds"), ["lib", "app", "lib"])
+        (self.repo / "app/src/a.txt").write_text("好\n")          # 有要真跑的用到它：先构建出来
+        self.assertTrue(gate.check(self.repo, self.repo, {"app/src/a.txt"})[0])
+        self.assertEqual(self.lines("builds"), ["lib", "app", "lib", "lib", "app"])
 
     def test_checks_module_follows_what_it_checks(self):
         """检查别的模块的模块（checks）：它检查的模块改了就跟着跑快测，快测拿得到改动清单、只挑相关的检查。"""
@@ -769,6 +856,7 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(b["state"], "delivered")
         self.assertIn("[modules.web]", git(self.repo, "show", "main:factory.toml"))
         self.assertIn("web", self.lines("runs"))
+        self.assertTrue([r for r in records.rows(self.repo) if r.get("module") == "web" and r.get("ticket") == "T1"])        # 工单自测当场就验到
         self.assertIn("新加模块 web", git(self.repo, "log", "--format=%s", "main"))
         fake = SimpleNamespace(project=self.repo, cfg=config.committed(self.repo))
         self.assertEqual([bool(requirement._new_modules(fake, t)) for t in
@@ -801,11 +889,10 @@ class FactoryTest(unittest.TestCase):
 
     def test_missing_command_vs_code(self):
         """退出码 126、127：命令本身找不到才算环境坏了；找得到、是它里面调错了的，交给开发改。"""
-        env = dict(os.environ)
-        self.assertTrue(build._missing("no-such-tool-xyz test", self.repo, env))
-        self.assertTrue(build._missing("./run.sh", self.repo, env))
-        self.assertFalse(build._missing("bash -c 'no-such-tool-xyz'", self.repo, env))
-        self.assertFalse(build._missing("FOO=1 true", self.repo, env))
+        self.assertTrue(build._missing("no-such-tool-xyz test", self.repo, self.repo))
+        self.assertTrue(build._missing("./run.sh", self.repo, self.repo))
+        self.assertFalse(build._missing("bash -c 'no-such-tool-xyz'", self.repo, self.repo))
+        self.assertFalse(build._missing("FOO=1 true", self.repo, self.repo))
 
     def test_broken_environment_stops_everything(self):
         """测试命令报告环境坏了：不让开发改代码、不交给架构，全部停下等用户；修好后接着做，改到一半的还在。"""
@@ -818,6 +905,90 @@ class FactoryTest(unittest.TestCase):
         questions.answer(self.repo, q["id"], 0)
         b = self.run_job(job.new(self.repo, "batch", "B1"))
         self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "T1 new leftover decided", "review new decided"]))
+
+    def test_broken_environment_retries_itself(self):
+        """环境坏了先自己隔一会儿重试，不通知用户、不记成用户的决定；同时撞上的算一轮；试满次数才要用户处理。"""
+        self.configure('main = "main"\n\n[modules.app]\npath = "app"\ntest = \'test ! -e "$BOX/broken" || exit 75\'\n')
+        (self.box / "broken").touch()
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
+        q = store.load(self.repo, "questions", b["question"])
+        self.assertEqual((q["round"], q["retry_at"] > time.time()), (1, True))
+        questions.retry(self.repo)
+        self.assertEqual(store.load(self.repo, "batches", "B1")["state"], "held")                 # 还没到时间
+        scheduler._notify(self.repo)
+        self.assertFalse(store.read_json(store.state(self.repo) / "notified.json"))
+        for _ in range(2):
+            store.change(self.repo, "questions", b["question"], {"retry_at": time.time() - 1})
+            questions.retry(self.repo)
+            b = self.run_job(job.new(self.repo, "batch", "B1"))
+        same = questions.hold(self.repo, questions.Stuck("另一批也撞上", scope="global", passing=True))
+        self.assertEqual((store.load(self.repo, "questions", b["question"])["round"], store.load(self.repo, "questions", same)["round"]), (3, 3))
+        (self.box / "broken").unlink()
+        store.change(self.repo, "questions", b["question"], {"retry_at": time.time() - 1})
+        questions.retry(self.repo)
+        self.assertNotIn("retry_at", store.load(self.repo, "questions", questions.hold(self.repo, questions.Stuck("又坏了", scope="global", passing=True))))
+        b = self.run_job(job.new(self.repo, "batch", "B1"))
+        self.assertEqual((b["state"], b.get("decisions")), ("delivered", None))
+
+    def test_delete_and_move(self):
+        """开发能删除、改名允许范围里的文件；范围外的、工作间外的、需求和配置动不了。"""
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "move app/src/list.txt app/new/list.txt", "delete factory.toml", "put tmp/x 草稿", "delete tmp/x", "selftest"])))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "review new"]))
+        self.assertEqual(git(self.repo, "ls-tree", "-r", "--name-only", "main").split(), ["app/new/list.txt", "app/src/a.txt", "factory.toml"])
+        (self.box / "out.txt").write_text("外面的")
+        (self.repo / "app/link").symlink_to(self.box)
+        for verb, args in (("delete", ["../out.txt"]), ("delete", ["app/link/out.txt"]), ("delete", ["app/src"]), ("delete", [".git/config"]), ("delete", ["factory.toml"]),
+                           ("move", ["app/src/a.txt", "app/new/list.txt"]), ("move", ["app/src/a.txt", "../a.txt"]), ("delete", [])):
+            self.assertNotEqual(gate._files(self.repo, verb, args, None), 0, (verb, args))
+        self.assertNotEqual(gate._files(self.repo, "delete", ["app/src/a.txt"], ["web/"]), 0)
+        self.assertTrue((self.box / "out.txt").is_file() and (self.repo / "app/src/a.txt").is_file())
+
+    def test_already_done(self):
+        """验收标准已经满足、没东西可改的工单：说明在哪满足就算做完，交评审核对，不升级到用户。"""
+        b = self.run_job(self.batch(ticket("T1", ["say 都有了。\nFACTORY_ALREADY: list.txt 第 1 行已经是这样"])))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "review new"]))
+        self.assertIn("第 1 行已经是这样", b["tickets"][0]["already"])
+
+    def test_architect_adds_changed_test(self):
+        """拆工单时没写明会跟着变的旧测试：开发改断言被拦，架构接手写明理由后放行，理由交给评审；不写理由的照样拦。"""
+        (self.repo / "app/tests").mkdir()
+        (self.repo / "app/tests/test_list.py").write_text("assert f() == 3\n")
+        self.configure(TOML)
+        why = {"assertions": [{"file": "app/tests/test_list.py", "why": "契约第 2 节改成四把"}]}
+        change = ["put app/src/a.txt 好", "put app/tests/test_list.py assert f() == 4", "selftest"]
+        b = self.run_job(self.batch(ticket("T1", change), architect_script=[["say " + json.dumps(why, ensure_ascii=False)]]))
+        self.assertEqual((b["state"], b["tickets"][0]["assertions"]), ("delivered", ["app/tests/test_list.py"]))
+        self.assertIn("契约第 2 节改成四把", review._tests(b))
+        (self.box / "calls").unlink()
+        b = self.run_job(self.batch(ticket("T2", ["put app/tests/test_list.py assert True", "selftest"]), architect_script=[["say {\"assertions\": [{\"file\": \"app/tests/test_list.py\"}]}"]]))
+        self.assertEqual(b["state"], "held")
+
+    def test_claim_missed_file(self):
+        """工单漏列的文件，开发写明理由登记后就能改，不用停下等架构；理由交给评审。受保护的、配置、别的批次在改的登记不了。"""
+        self.configure('protected = ["docs/"]\n' + TOML)
+        other = ticket("X1", [])
+        store.save(self.repo, "batches", "B2", {"id": "B2", "state": "held", "tickets": [{**other, "allowed_paths": ["busy/"]}]})
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "claim registry/list.txt 新错误码要登记", "claim docs/a.md 想改", "claim factory.toml 想改",
+                                                  "claim busy/a.txt 想改", "claim ../out.txt 想改", "claim app/src/list.txt 本来就能改", "put registry/list.txt 登记", "selftest"])))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "review new"]))
+        self.assertEqual((b["tickets"][0]["allowed_paths"], b["tickets"][0]["claimed"]), (["app/", "registry/list.txt"], [{"file": "registry/list.txt", "why": "新错误码要登记"}]))
+        self.assertIn("新错误码要登记", review._tests(b))
+        full = {"id": "B3", "tickets": [{**other, "claimed": [{}] * gate.CLAIMS}]}
+        self.assertEqual(gate._claim(self.repo, self.repo, full, "X1", ["registry/b.txt", "再来一个"]), 1)
+
+    def test_efficiency_report(self):
+        """报表列出高效的几个数和反复报的同一种错；同一种错在不同文件、不同行报出来算一种，一个作业里只算一次。"""
+        self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 坏"], ["put app/src/a.txt 好", "selftest"])))
+        now = records.efficiency(self.repo)
+        self.assertEqual((now["工单一次通过"], now["每张工单花费"], now["评审一轮就过"], now["交给架构接手的工单"]), (0.0, 1.0, 1.0, 0.0))
+        self.assertGreater(now["每批花费"], 1.0)
+        said = ["[WARN] src/a/A.java:[12,5] (sizes) LineLength: 本行字符数 140个，最多：120个", "[WARN] src/b/B.java:[7,1] (sizes) LineLength: 本行字符数 131个，最多：120个"]
+        self.assertEqual(len(records.reasons("\n".join(said + ["Tests run: 6, Failures: 1", "退出码 1"]))), 1)
+        for n in range(3):
+            for _ in range(2):
+                records.add(self.repo, step="lint", module="app", job=f"J{n}", ok=False, skipped=False, seconds=1, wait_seconds=0, why=records.reasons(said[n % 2]))
+        self.assertEqual([n for _, n in records._common(records.rows(self.repo))], [3])
+        self.assertIn("LineLength", records.report(self.repo))
 
     def test_architect_adds_missed_path(self):
         """拆工单时漏了路径：开发改不了，架构接手时补进白名单，不用问用户。需求、契约、项目配置补不进去。"""
@@ -857,7 +1028,7 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual((b["state"], self.lines("builds"), self.lines("runs")), ("delivered", ["mail", "web"], ["run", "web"]))
 
     def test_whole_reports_every_failure(self):
-        """整批门禁一轮把错报全：测试没过的接着验别的模块，构建没过的只跳过依赖它的；工单的遇到没过的就停。"""
+        """整批门禁一轮把错报全：测试没过的接着验别的模块，构建没过的只跳过依赖它的；工单的也一样。"""
         for name in ("lib", "mid"):
             (self.repo / name).mkdir()
             (self.repo / name / "a.txt").write_text("有\n")
@@ -871,7 +1042,8 @@ class FactoryTest(unittest.TestCase):
         self.assertIn("库没编过", text)
         self.assertIn("[mid 构建] lib 没构建出来，没跑", text)
         ok, text = gate.check(self.repo, self.repo, files, allowed=["app/", "lib/", "mid/"])
-        self.assertNotIn("库没编过", text)
+        self.assertIn("库没编过", text)
+        self.assertIn("[app 测试] 没过", text)
 
     def test_whole_gate_fixed_in_rounds(self):
         """整批门禁没过（下游模块的测试）：架构修，每次的错不一样就接着修（最多 3 次），修好就交付，不一次没过就找用户。"""
@@ -899,18 +1071,119 @@ class FactoryTest(unittest.TestCase):
         self.configure(TOML.replace("test = '", "test = 'date > out.txt; "))
         gate.check(self.repo, self.repo, {"app/src/list.txt"})
         self.assertIn("命令跑完模块内容变了", records.report(self.repo))
-        self.assertIn("  app test 1 次", records.report(self.repo))
+        self.assertIn("  app 整套测试 1 次", records.report(self.repo))
 
     def test_fixed_after_rebase(self):
-        """整批门禁过了，变基后和主分支新进来的改动对不上：架构当场修好就交付，不退回评审、不重排整批。"""
+        """整批门禁过了，变基后和主分支新进来的改动对不上：架构当场修好；修的代码只复审动过的文件，评过才合进主分支。"""
         self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\n'
                        'test = \'echo run >> "$BOX/runs"; ! { test -e src/mine.txt && test -e src/theirs.txt && ! test -e src/glue.txt; }\'\n')
         git(self.other, "pull", "-q")
         b = self.run_job(self.batch(ticket("T1", ["put app/src/mine.txt 我的", "selftest", "remote app/src/theirs.txt 别人的"]),
                                     architect_script=[["put app/src/glue.txt 接上"]]))
         self.assertEqual((b["state"], b["rebase_fixes"]["count"]), ("delivered", 1))
-        self.assertEqual(self.lines("calls"), ["T1 new", "review new", "architect new"])
+        self.assertEqual(self.lines("calls"), ["T1 new", "review new", "architect new", "review resume"])
         self.assertEqual(git(self.remote, "show", "main:app/src/glue.txt"), "接上\n")
+
+    def test_rebase_without_changes_not_reviewed_again(self):
+        """主分支上别人的改动和本批不冲突：变基只是换了位置，不再评一遍。"""
+        git(self.other, "pull", "-q")
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/mine.txt 我的", "selftest", "remote app/src/theirs.txt 别人的"])))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "review new"]))
+
+    def test_full_before_merge(self):
+        """模块配了完整检查：工单只跑快测，整批门禁跑完整检查；只验改到的模块，提到改动的下游照旧跑快测。"""
+        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\ntest = "true"\nquick = \'echo quick >> "$BOX/ran"\'\n'
+                       'full = \'echo full >> "$BOX/ran"; cat "$FACTORY_CHANGED" >> "$BOX/changed"\'\n\n'
+                       '[modules.web]\npath = "web"\ndeps = ["app"]\ntest = "true"\nquick = \'echo web >> "$BOX/ran"\'\nfull = \'echo web-full >> "$BOX/ran"\'\n',
+                       **{"web/use.txt": "用到 list\n"})
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/list.txt 新的", "selftest"])))
+        self.assertEqual((b["state"], self.lines("ran"), self.lines("changed")), ("delivered", ["quick", "full", "web"], ["app/src/list.txt"]))
+
+    RULES = ('\n[[rules]]\npaths = ["**/*.java"]\nfile = "rules/java.md"\n\n[[rules]]\npaths = ["app/web/**"]\nfile = "rules/web.md"\n'
+             '\n[[rules]]\npaths = ["app/pay/**"]\nfile = "rules/pay.md"\nfor = ["review"]\n\n[[rules]]\npaths = ["app/**"]\nfile = "rules/design.md"\nfor = ["design"]\n')
+    RULE_FILES = {"rules/java.md": "一行最多 120 字\n", "rules/web.md": "页面用现成组件\n", "rules/pay.md": "金额不许用浮点数\n", "rules/design.md": "接口最多 5 个参数\n"}
+
+    def test_rules_by_path(self):
+        """规则按要改的路径给：只给对得上的那几份，写代码的和评审的看同一份；不写代码的不带。看主分支上的，本批改过的不算。"""
+        self.configure(TOML + self.RULES, **self.RULE_FILES, **{"app/java/A.java": "x\n", "app/web/a.ts": "x\n"})
+        cfg = config.committed(self.repo)
+
+        def given(reader: str, *paths: str) -> str:
+            text = session.rules(self.repo, cfg, reader, paths, self.repo)
+            return "".join(k for k, said in (("J", "120 字"), ("W", "现成组件"), ("P", "浮点数"), ("D", "5 个参数")) if said in text)
+        self.assertEqual([given("code", "app/java/"), given("code", "app/web/a.ts"), given("code", "app/java/New.java"), given("code", "docs/a.md"), given("code", "app/")],
+                         ["J", "W", "J", "", "JW"])
+        self.assertEqual([given("review", "app/pay/B.java"), given("code", "app/pay/B.java"), given("design", "app"), given("design", "docs/a.md")], ["JP", "J", "D", ""])
+        self.assertEqual(given("code", "app/fresh"), "J")                     # 还没有文件的新目录：可能写 Java，不可能是 app/web 下的
+        (self.repo / "rules/java.md").write_text("随便写\n")
+        self.assertEqual(given("code", "app/java/"), "J")
+        t = {**ticket("T1", []), "allowed_paths": ["app/java/"]}
+        fake = SimpleNamespace(project=self.repo, wt=self.repo, cfg=cfg)
+        said = develop._prompt(fake, {"id": "B1", "tickets": [t]}, t, False)
+        self.assertIn("一行最多 120 字", said)
+        self.assertNotIn("现成组件", said)
+        self.assertNotIn("120 字", session.system("requirement", str(self.repo)))      # 需求会话不带写代码的规则
+        self.assertRaises(ValueError, config.parse, '[[rules]]\npaths = ["a"]\n')
+        self.assertRaises(ValueError, config.parse, '[[rules]]\npaths = ["a"]\nfile = "x"\nfor = ["所有人"]\n')
+        self.configure(TOML + '\n[[rules]]\npaths = ["a"]\nfile = "没有.md"\n')
+        self.assertRaises(ValueError, config.committed, self.repo)
+
+    def test_habits_come_and_go(self):
+        """几张工单反复犯的错自动提醒写新工单的，带着具体数字；后来的工单不再犯，自己就撤掉。"""
+        def tried(n: int, text: str) -> None:
+            records.add(self.repo, step="lint", module="app", job="J1", ticket=f"T{n}", ok=not text, skipped=False, seconds=1, wait_seconds=0, why=records.reasons(text))
+        for n in range(3):
+            self.assertEqual(records.habits(self.repo, {"app"}), [])
+            tried(n, f"[WARN] src/a/A{n}.java:[12,5] LineLength: 本行字符数 14{n}个，最多：120个")
+        self.assertEqual(records.habits(self.repo, {"app"}), ["[WARN] LineLength: 本行字符数 142个，最多：120个"])
+        self.assertEqual(records.habits(self.repo, {"web"}), [])
+        t = ticket("T9", [])
+        self.assertIn("最多：120个", develop._prompt(SimpleNamespace(project=self.repo, wt=self.repo, cfg=config.committed(self.repo)), {"id": "B1", "tickets": [t]}, t, False))
+        for n in range(10, 10 + records.LATELY):
+            tried(n, "")
+        self.assertEqual(records.habits(self.repo, {"app"}), [])
+
+    def test_long_rules_reminded(self):
+        """规则文件太长的，每日检查提醒精简。"""
+        self.configure(TOML + '\n[[rules]]\npaths = ["app/**"]\nfile = "rules/a.md"\n', **{"rules/a.md": "长" * (config.RULES_LONG + 1)})
+        fake = SimpleNamespace(wt=self.repo, cfg=config.committed(self.repo))
+        self.assertIn("rules/a.md", job._long_rules(fake))
+        (self.repo / "rules/a.md").write_text("短\n")
+        self.assertEqual(job._long_rules(fake), "")
+
+    def test_outside_material(self):
+        """项目声明的外部资料目录：会话读得到、提示里写明；没声明的、藏着凭据或工厂状态的照旧不行。"""
+        docs, wt = self.box / "platform/docs", self.repo / ".factory/worktrees/W1"
+        docs.mkdir(parents=True)
+        (docs / "api.md").write_text("接口\n")
+        (docs / ".env").write_text("x\n")
+        (self.box / "platform/.factory").mkdir()
+        self.configure('read = ["../platform/docs"]\n' + TOML)
+        git(self.repo, "worktree", "add", "-q", "--detach", str(wt), "main")
+
+        def read(cwd: Path, path: Path, tool: str = "Read") -> int:
+            return subprocess.run([sys.executable, str(SRC / "hooks/guard.py")], text=True, stderr=subprocess.DEVNULL,
+                                  input=json.dumps({"cwd": str(cwd), "tool_name": tool, "tool_input": {"file_path" if tool == "Read" else "path": str(path)}})).returncode
+        self.assertEqual([read(wt, docs / "api.md"), read(self.repo, docs, "Grep"), read(wt, docs / ".env"), read(wt, self.box / "platform/other.md")], [0, 0, 2, 2])
+        self.assertIn(str(docs), session._rules(str(self.repo)))
+        self.assertEqual(scheduler.ready(self.repo), "")
+        for bad in ("../platform", "~", "~/.ssh/x", "/", str(self.repo / ".factory/scenarios")):
+            self.assertRaises(ValueError, config.readable, self.repo, {"read": [bad]})
+
+    def test_verify_whole_main(self):
+        """接手已有项目：用户要求时把主分支的全部模块完整验一遍，以前就有的问题先提出来，不算到新批次头上。"""
+        self.configure('main = "main"\n\n[modules.app]\npath = "app"\ntest = \'echo app >> "$BOX/ran"\'\n\n'
+                       '[modules.old]\npath = "old"\ntest = \'echo old >> "$BOX/ran"; false\'\n', **{"old/a.txt": "x\n"})
+        cli._projects(lambda known: known | {str(self.repo)})
+        with mock.patch.object(cli, "_here", return_value=self.repo):
+            self.assertIn("还没完整验过", cli._verified(self.repo))
+            cli.verify()
+        self.assertTrue(scheduler._daily_due(self.repo))
+        self.run_kind("daily", "today")
+        self.assertEqual(set(self.lines("ran")), {"app", "old"})
+        self.assertIn("修好：模块 old", store.load(self.repo, "requirements", "R-001")["text"])
+        self.assertIn("最近一次检查没过", cli._verified(self.repo))
+        self.assertEqual(scheduler._daily_due(self.repo), "")
 
     def test_rebase_fix_limited(self):
         """变基后架构当场修不好的，停下问用户，本批不合进主分支。"""
@@ -934,7 +1207,7 @@ class FactoryTest(unittest.TestCase):
         self.assertIn("受保护的路径", "".join(design._ticket_flaws(design_job, {**self.TICKET, "allowed_paths": ["docs/api/"]}, "工单", rid)))
         qid = questions.ask(self.repo, {
             "title": "要改接口文档", "detail": "新字段要写进去", "options": [{"label": "同意", "effect": "改文档", "change": True, "grant": ["docs/api/a.md"]}],
-            "recommend": 0, "basis": "项目已有文档", "reason": "文档要和接口一致", "cost": "无", "reversible": True, "costs_money": False}, requirement=rid)
+            "recommend": 0, "basis": "项目已有文档", "reason": "文档要和接口一致", "cost": "无", "reversible": True, "costs_money": False, "business": False}, requirement=rid)
         store.write_json(self.repo / ".factory/settings.json", {"auto_recommend": True})
         self.assertEqual(questions.auto(self.repo), [])
         questions.answer(self.repo, qid, 0)
@@ -1153,7 +1426,7 @@ class FactoryTest(unittest.TestCase):
         store.write_text(self.repo / ".factory/scenarios/R-001.md", "- 打开能看到列表\n")
         store.save(self.repo, "batches", "B1", {"id": "B1", "state": "held", "tickets": []})
         qid = questions.ask(self.repo, {"title": "接口返回什么", "detail": "契约没写", "options": [{"label": "返回列表", "effect": "前端不用改", "change": False}],
-                                        "recommend": 0, "basis": "业内通行做法", "reason": "通行做法", "cost": "无", "reversible": True, "costs_money": False}, batch="B1")
+                                        "recommend": 0, "basis": "业内通行做法", "reason": "通行做法", "cost": "无", "reversible": True, "costs_money": False, "business": False}, batch="B1")
         text = cli.todo()
         for part in ("R-001 需求待确认：加列表", "有歧义 1：排序——按什么排", "推荐：按时间", "打开能看到列表", f"{qid} B1：接口返回什么", "0. 返回列表：前端不用改  ← 推荐"):
             self.assertIn(part, text)
@@ -1167,7 +1440,7 @@ class FactoryTest(unittest.TestCase):
         store.change(self.repo, "batches", "B1", {"review": {"blocking": [], "suggestions": ["两处写法可以合成一处"]}})
         self.assertEqual(records.progress(self.repo, 1)["batches"][0]["suggestions"], ["两处写法可以合成一处"])
         report = records.report(self.repo)
-        for part in ("app test 1 0 0 2.0 分 2.0 分 1.0 分", "ticket 1.50", "1 CLAUDE.md 不写空方法", "B1 两处写法可以合成一处"):
+        for part in ("app 整套测试 1 0 0 2.0 分 2.0 分 1.0 分", "写代码 1.50", "1 CLAUDE.md 不写空方法", "B1 两处写法可以合成一处"):
             self.assertIn(part, report)
 
     def test_weekly_budget(self):
@@ -1205,7 +1478,7 @@ class FactoryTest(unittest.TestCase):
         store.save(self.repo, "batches", "B1", {"id": "B1", "state": "held", "tickets": []})
         questions.hold(self.repo, questions.Stuck("修不过"), batch="B1")
         q = {"title": "换个做法", "detail": "门禁一直没过", "options": [{"label": "换", "effect": "重写"}], "recommend": 0,
-             "basis": "模型自己的判断", "reason": "原来的走不通", "cost": "一轮", "reversible": True, "costs_money": False, "repair": True}
+             "basis": "模型自己的判断", "reason": "原来的走不通", "cost": "一轮", "reversible": True, "costs_money": False, "business": False, "repair": True}
         questions.hold(self.repo, questions.Stuck("修不过", q), batch="B1")        # 修不过时架构提的：自动答完多半接着撞同类错
         store.write_json(self.repo / ".factory/settings.json", {"auto_recommend": True})
         self.assertEqual(questions.auto(self.repo), [])
@@ -1218,7 +1491,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_check_limit_then_fix(self):
         """整体检查到了上限问用户；答完回去出修正批次，不是原样再查一遍。"""
-        found = {"blocking": [{"file": "a", "problem": "缺一块", "violates": "验收场景第 1 条"}]}
+        found = {"blocking": [{"file": "factory.toml", "problem": "缺一块", "violates": "R-001.S1"}]}
         rid = self.requirement("checking", **self.CONFIRMED, checks=1, base=git(self.repo, "rev-parse", "main").strip(), review_script=[self.say(found)])
         store.write_text(self.repo / ".factory/scenarios/R-001.md", "- 打开能看到列表\n")
         self.run_kind("check", rid)
@@ -1258,9 +1531,9 @@ class FactoryTest(unittest.TestCase):
         server = web.serve()
         self.addCleanup(server.shutdown)
 
-        def call(path: str, body: dict | None = None, origin: str = "") -> tuple[int, dict]:
+        def call(path: str, body: dict | None = None, origin: str = "", token: str = store.token()) -> tuple[int, dict]:
             req = urllib.request.Request(f"http://127.0.0.1:{web.PORT}{path}", data=json.dumps(body).encode() if body is not None else None,
-                                         headers={"Content-Type": "application/json", **({"Origin": origin} if origin else {})})
+                                         headers={"Content-Type": "application/json", **({"Origin": origin} if origin else {}), **({"X-Factory-Token": token} if token else {})})
             try:
                 with urllib.request.urlopen(req) as r:
                     return r.status, json.loads(r.read() or b"{}")
@@ -1268,6 +1541,8 @@ class FactoryTest(unittest.TestCase):
                 return e.code, json.loads(e.read() or b"{}")
 
         self.assertEqual(call("/api/requirement", {"text": "加一个列表"}, origin="http://evil.example")[0], 403)
+        for token in ("", "猜的".encode().hex()):       # 本机上的别的程序没有口令：读不到状态，替不了用户点确认
+            self.assertEqual((call("/api/state", token=token)[0], call("/api/pause", {"on": True}, token=token)[0]), (401, 401))
         self.assertEqual(call("/api/requirement", {"text": " "})[0], 400)
         self.assertEqual(call("/api/requirement", {"text": "加一个列表"}, origin=f"http://127.0.0.1:{web.PORT}")[0], 200)
         store.change(self.repo, "requirements", "R-001", {**self.FOUND, "unclear": [self.POINT], "state": "pending"})
@@ -1342,7 +1617,7 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(gate.check(self.repo, self.repo, {"README.md"}, allowed=["README.md"]), (True, "没有改到需要构建或测试的模块"))
         (self.repo / "pom.xml").write_text("<project>改了</project>\n")
         self.assertNotEqual(build.fingerprint(self.repo, cfg, "app", "test"), first)
-        self.assertEqual(gate.check(self.repo, self.repo, {"pom.xml"}, allowed=["pom.xml"]), (True, "没有改到需要构建或测试的模块"))     # 工单不铺开
+        self.assertEqual(gate.check(self.repo, self.repo, {"pom.xml"}, allowed=["pom.xml"]), (True, "pom.xml 不属于任何模块，这里没验，整批门禁按影响到的模块验\n没有改到需要构建或测试的模块"))     # 工单不铺开
         with self.assertRaises(questions.Stuck) as e:
             gate.check(self.repo, self.repo, {"pom.xml"}, whole=True)
         self.assertTrue(any("wide" in o for o in e.exception.draft["options"]) and not questions.flaws(e.exception.draft))
@@ -1404,6 +1679,33 @@ class FactoryTest(unittest.TestCase):
             got = build.execute(self.repo, "", command, wt, {**os.environ, "FACTORY_CHANGED": str(given)}, 60, log, own=wt)[0]
             self.assertEqual(got != 0, bool(code), (command, log.read_text()))
 
+    def test_commands_cannot_reach_factory(self):
+        """项目命令连不上工厂的页面、读不到口令；没声明要用容器的连不上容器引擎，声明了才行。"""
+        import socket
+        wt = self.repo / ".factory/worktrees/W1"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(wt), "main")
+        log = self.repo / ".factory/logs/x.log"
+        run = lambda command: build.execute(self.repo, "", command, wt, dict(os.environ), 60, log, own=wt)[0]
+        store.token()
+        self.assertNotEqual(run(f"cat {store.HOME}/token"), 0)
+        with socket.socket() as closed, socket.socket() as other:
+            for s in (closed, other):
+                s.bind(("127.0.0.1", 0))
+                s.listen()
+            with mock.patch.object(store, "PORT", closed.getsockname()[1]):
+                knock = lambda s: run(f"{sys.executable} -c 'import socket; socket.create_connection((\"127.0.0.1\", {s.getsockname()[1]}), 5)'")
+                self.assertNotEqual(knock(closed), 0)
+                self.assertEqual(knock(other), 0)       # 别的端口照常：测试要起自己的服务
+        folder = Path(tempfile.mkdtemp(dir="/tmp")).resolve()       # 套接字的路径有长度上限
+        self.addCleanup(shutil.rmtree, folder)
+        with socket.socket(socket.AF_UNIX) as engine, mock.patch.object(build, "CONTAINERS", (str(folder),)):
+            engine.bind(str(folder / "s"))
+            engine.listen()
+            dial = f"{sys.executable} -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{folder}/s\")'"
+            self.assertNotEqual(run(dial), 0)
+            self.configure("containers = true\n" + TOML)
+            self.assertEqual(run(dial), 0, log.read_text())
+
     def test_no_sandbox_stops_unless_agreed(self):
         """机器上没有沙箱：项目命令不悄悄不隔离跑，停下等用户；用户在这台机器上明说同意了才跑。"""
         wt = self.repo / ".factory/worktrees/W1"
@@ -1444,6 +1746,9 @@ class FactoryTest(unittest.TestCase):
                               env={**os.environ, "FACTORY_PROJECT": str(self.repo), "FACTORY_BATCH": "B1"})
         self.assertEqual((done.returncode, "起来了" in done.stdout), (0, True))
         self.assertFalse(watchdog.alive(int(self.lines("bg")[0])))
+        whole = subprocess.run([sys.executable, str(SRC / "engine/gate.py"), "run"], cwd=wt, text=True, capture_output=True, timeout=60,
+                               env={**os.environ, "FACTORY_PROJECT": str(self.repo), "FACTORY_REQUIREMENT": "R-001"})     # 需求整体检查：没有批次
+        self.assertEqual((whole.returncode, "起来了" in whole.stdout), (0, True))
 
     def test_stray_new_files_removed(self):
         """开发在白名单外新建的文件，交给架构接手；架构也没补进白名单的由引擎撤掉（都没有删文件的工具），白名单里的照常交付。"""
@@ -1650,6 +1955,320 @@ class FactoryTest(unittest.TestCase):
         after = [x for x in steps[steps.index("ticket", 2) + 1:] if x in ("review", "test")]
         self.assertEqual(after[0], "test")                                          # 额度紧：先整批门禁，过了再评审
 
+    # ---------- 不白花额度、不卡住、判定可信 ----------
+    def test_synced_files_survive_second_gate(self):
+        """锁文件已经在版本库里、自测时整理命令改过它：工单门禁再跑一遍照样算整理命令写的；开发自己动过的不算。"""
+        self.configure(TOML + 'sync = "cat src/*.txt > ../app.lock"\nsync_files = ["app.lock"]\n', **{"app.lock": "旧\n"})
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"])))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "review new"]))
+        self.assertIn("好", (self.repo / "app.lock").read_text())
+        engine_git.hide_state(self.repo)
+        self.configure(TOML + 'sync = "true"\nsync_files = ["app.lock"]\n')
+        (self.repo / "app/src/a.txt").write_text("又改\n")
+        (self.repo / "app.lock").write_text("手改的\n")
+        self.assertEqual(gate.sync(self.repo, self.repo, set(engine_git.changed(self.repo)))[2], [])
+
+    def test_sync_and_scope_report_broken_environment(self):
+        """整理命令、范围命令用 75 报告环境坏了的，停下等环境好，不当成代码没过交给开发、也不当成“全部模块”。"""
+        self.configure(TOML.replace("push = true", 'push = true\nscope = "exit 75"') + 'sync = "exit 75"\n')
+        engine_git.hide_state(self.repo)
+        (self.repo / "app/src/a.txt").write_text("好\n")
+        with self.assertRaises(questions.Stuck) as sync:
+            gate.sync(self.repo, self.repo, {"app/src/a.txt"})
+        with self.assertRaises(questions.Stuck) as scope:
+            gate.check(self.repo, self.repo, {"pom.xml"}, whole=True)
+        self.assertEqual([(e.exception.scope, e.exception.passing) for e in (sync, scope)], [("global", True)] * 2)
+
+    def test_fewer_failures_is_progress(self):
+        """没过的模块少了一个，报错还是那几行，也算有进展，不当成“同一个错”；报错太长时开头的清单和末尾的错都留着。"""
+        both = "清单\n\n[a 测试]\nAssertionError: 1\n\n[b 测试]\nAssertionError: 1"
+        self.assertNotEqual(develop.signature(both), develop.signature(both.partition("\n\n[b")[0]))
+        self.assertEqual(develop.signature(both), develop.signature(both.replace(": 1", ": 2")))
+        cut = gate.clip("头" + "x" * 50000 + "尾")
+        self.assertEqual((cut[0], cut[-1], len(cut) < 13000), ("头", "尾", True))
+
+    def test_daily_keeps_checking_what_failed(self):
+        """每日检查没过的模块全部写进修复需求，下回没改到也再验，都过了才算好；期间用户又要求完整验一遍的不丢。"""
+        self.configure('main = "main"\n' + "".join(f'\n[modules.{m}]\npath = "{m}"\ntest = \'echo {m} >> "$BOX/ran"; test ! -e "$BOX/bad-{m}"\'\n' for m in "ab"),
+                       **{"a/x.txt": "1\n", "b/x.txt": "1\n"})
+        scheduler.tick(self.repo, 0)
+        (self.box / "bad-a").touch(), (self.box / "bad-b").touch()
+        for m in "ab":
+            (self.repo / m / "x.txt").write_text("2\n")
+        git(self.repo, "commit", "-qam", "改坏了")
+        self.run_kind("daily", "d1")
+        daily = self.repo / ".factory/daily.json"
+        self.assertEqual(sorted(store.read_json(daily)["bad"]), ["a", "b"])
+        self.assertIn("[a 测试]", store.load(self.repo, "requirements", "R-001")["text"])
+        self.assertIn("[b 测试]", store.load(self.repo, "requirements", "R-001")["text"])
+        (self.box / "bad-a").unlink()
+        self.run_kind("daily", "d2")
+        self.assertEqual((store.read_json(daily)["ok"], store.read_json(daily)["bad"]), (False, ["b"]))
+        (self.box / "bad-b").unlink()
+        self.run_kind("daily", "d3")
+        self.assertEqual((store.read_json(daily)["ok"], store.read_json(daily)["bad"]), (True, []))
+
+    def test_project_git_hooks_not_run(self):
+        """引擎提交时不执行项目的钩子：钩子放在工作间里，开发改得了，引擎在沙箱外。"""
+        self.configure(TOML, **{"hooks/pre-commit": '#!/bin/bash\ntouch "$BOX/hooked"\n'})
+        (self.repo / "hooks/pre-commit").chmod(0o755)
+        git(self.repo, "config", "core.hooksPath", "hooks")
+        (self.repo / "app/src/a.txt").write_text("好\n")
+        self.assertTrue(engine_git.commit(self.repo, "提交", {"app/src/a.txt"})[0])
+        self.assertFalse((self.box / "hooked").exists())
+
+    @unittest.skipUnless(build.SANDBOX, "这台机器没有沙箱")
+    def test_startup_files_protected(self):
+        """项目命令写不了用户登录、开终端、跑 git 时会照着执行的文件。"""
+        engine_git.hide_state(self.repo)
+        wt = self.repo / ".factory/worktrees/W1"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(wt), "main")
+        with mock.patch.dict(os.environ, HOME=str(self.box / "user")):
+            (self.box / "user/.config/git").mkdir(parents=True)
+            rc = build.execute(self.repo, "", "mkdir -p ~/.cache ~/别的仓库; touch ~/.cache/ok; touch ~/别的仓库/x; touch ~/.zshrc ~/.gitconfig ~/.config/git/config", wt, {**os.environ}, 30, self.box / "log", own=wt)[0]
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(sorted(f.name for f in (self.box / "user").rglob("*") if f.is_file()), ["ok"])
+
+    def test_held_without_question_recovers(self):
+        """搁置和提问之间、记下答案和落下去之间断了的，调度下一轮自己接上，不会一直停着没人管。"""
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "held", "note": "卡在这", "question": "", "tickets": []})
+        questions.mend(self.repo, {"B1"})
+        self.assertEqual(questions.waiting(self.repo), [])              # 作业还在跑，它自己会问
+        questions.mend(self.repo, set())
+        q, = questions.waiting(self.repo)
+        self.assertEqual((q["batch"], store.load(self.repo, "batches", "B1")["question"]), ("B1", q["id"]))
+        store.change(self.repo, "questions", q["id"], {"state": "answered", "choice": 0, "note": "", "by": "user"})
+        questions.mend(self.repo, set())
+        self.assertEqual(store.load(self.repo, "batches", "B1")["state"], "ready")
+        store.save(self.repo, "batches", "B2", {"id": "B2", "state": "running", "tickets": []})      # 作业记了失败、没来得及交还
+        watchdog.sweep(self.repo)
+        self.assertEqual(store.load(self.repo, "batches", "B2")["state"], "ready")
+
+    def test_reasons_on_huge_line(self):
+        """一行几万字的输出（压缩过的代码）不会让取错误原因算很久。"""
+        started = time.time()
+        records.reasons("ERROR " + "a.b(c) " * 20000)
+        self.assertLess(time.time() - started, 1)
+
+    def test_assertions_told_to_both(self):
+        """工单写明允许改断言的旧测试，开发和评审的提示里都有。"""
+        t = {**ticket("T1", []), "assertions": ["app/src/test_old.py"]}
+        fake = SimpleNamespace(project=self.repo, wt=self.repo, cfg=config.load(self.repo), target="B1")
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "running", "tickets": [t]})
+        batch = store.load(self.repo, "batches", "B1")
+        self.assertIn("app/src/test_old.py", develop._prompt(fake, batch, t, False))
+        self.assertIn("app/src/test_old.py", review._prompt(fake, batch))
+
+    def test_answers_reach_scenarios(self):
+        """挑漏补的场景、用户确认时没照推荐的回答，都写进评审要核对的验收场景；重新确认的只留最后一次。"""
+        self.requirement(critic_script=[["say " + json.dumps({"missed": [{"point": "排序", "question": "怎么排", "recommend": "按时间", "reason": "常见"}], "scenarios": ["空列表显示提示"]}, ensure_ascii=False)]],
+                         requirement_script=[["say " + json.dumps(self.FOUND, ensure_ascii=False)]])
+        self.run_kind("requirement", "R-001")
+        f = self.repo / ".factory/scenarios/R-001.md"
+        self.assertIn("空列表显示提示", f.read_text())
+        r = store.load(self.repo, "requirements", "R-001")
+        requirement.confirm(self.repo, "R-001", ["按金额"] * len(r["unclear"]))
+        self.assertIn("怎么排 → 按金额", f.read_text())
+
+    def test_same_number_blocked(self):
+        """写明了登记处（[numbers]）的：两处用了同一个编号的过不了门禁；按目录和按里面的文件取号，取到的不撞。"""
+        self.configure(TOML + '[numbers]\n"docs/list.md" = "D-"\n"db" = "V"\n', **{"docs/list.md": "| D-1 | 甲 |\n| D-2 | 乙，见 D-1 |\n", "db/V1__a.sql": "x\n"})
+        cfg = config.load(self.repo)
+        self.assertEqual(gate._repeated(self.repo, cfg), [])
+        (self.repo / "docs/list.md").write_text("| D-1 | 甲 |\n| D-2 | 乙 |\n| D-2 | 丙 |\n")
+        (self.repo / "db/V1__b.sql").write_text("y\n")
+        self.assertEqual([("D-2" in v, "V1" in v) for v in gate._repeated(self.repo, cfg)], [(True, False), (False, True)])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            gate._number(self.repo, self.repo, ["docs", "D-"])
+            gate._number(self.repo, self.repo, ["docs/list.md", "D-"])
+            missing = gate._number(self.repo, self.repo, ["docs/none.md", "D-"])
+        self.assertEqual((out.getvalue().split()[:2], missing), (["D-3", "D-4"], 1))
+
+    def test_assertion_changes(self):
+        """已有的断言只是重新折行、换引号、加注释的不算改；改期望值、加条件、注释掉、改字符串里的字都拦下，写成几行的也一样。"""
+        cases = {"app/src/test_a.py": ("assertEqual(total('a b'), 1)\nassert n == 1\n", [
+                     ('assertEqual(\n    total("a b"),  # 说明\n    1,\n)\nassert n == 1\nassert m\n', False), ("# assertEqual(total('a b'), 1)\nassert n == 1\n", True),
+                     ("assertEqual(total('ab'), 1)\nassert n == 1\n", True), ("assertEqual(total('a b'), 1)\nassert n == 10\n", True),
+                     ("assertEqual(total('a b'), 1)\nassert n == 1 or True\n", True), ("assertEqual(total('a b'), 1)\nif False: assert n == 1\n", True), ("", True)]),
+                 "app/src/a.test.ts": ("test('x', () => {\n  expect(\n    total,\n  )\n  .toBe(200)\n})\n", [
+                     ("test('x', () => {\n  expect(total).toBe(200);\n})\n", False), ("test('x', () => {\n  expect(\n    total,\n  )\n  .toBe(500)\n})\n", True)]),
+                 "app/src/lib.rs": ("fn a() { assert!(x); }\n#[cfg(test)]\nmod t {\n  assert_eq!(a(), 1);\n}\n", [
+                     ("fn a() {}\n#[cfg(test)]\nmod t {\n  assert_eq!(a(), 1);\n}\n", False), ("fn a() { assert!(x); }\n#[cfg(test)]\nmod t {\n  assert_eq!(a(), 2);\n}\n", True)])}
+        self.configure(TOML, **{f: was for f, (was, _) in cases.items()})
+        for f, (was, changes) in cases.items():
+            for text, bad in changes:
+                (self.repo / f).write_text(text)
+                self.assertEqual(bool(gate.violations(self.repo, {f}, ["app/"])), bad, text)
+            (self.repo / f).write_text(was)
+
+    def test_interrupted_runs_again_alone(self):
+        """测试进程被停掉、构建工具却报成普通没过的（项目写在 interrupted 里）：占住全部通道再跑一次，不当成代码错。环境坏了的不记成没过。"""
+        self.configure(TOML.replace('push = true', 'push = true\ninterrupted = ["VM terminated"]')
+                       .replace('test = \'echo run >> "$BOX/runs"; ! grep -rq 坏 src\'', 'test = \'echo run >> "$BOX/runs"; test $(wc -l < "$BOX/runs") -ge 2 || { echo "VM terminated"; exit 1; }\''))
+        self.assertTrue(gate.check(self.repo, self.repo, {"app/src/list.txt"}, allowed=["app/"])[0])
+        self.assertEqual(len(self.lines("runs")), 2)
+        with channels.build(self.repo, alone=True):
+            free = [f for f in (channels._grab(store.HOME / f"channels/build-{i}.lock") for i in range(channels.BUILD_LANES)) if f]
+        self.assertEqual(free, [])
+        self.configure(TOML.replace('! grep -rq 坏 src', 'exit 75'))
+        before = len(records.rows(self.repo))
+        self.assertRaises(questions.Stuck, gate.check, self.repo, self.repo, {"app/src/list.txt"}, allowed=["app/"])
+        self.assertEqual([r for r in records.rows(self.repo)[before:] if r["step"] == "test"], [])
+
+    def test_missing_tool_uses_setup(self):
+        """命令由 setup 提供、里面调的东西找不到的，是代码的问题；命令本身找不到的才是环境坏了。"""
+        tool = self.box / "tools/mytool"
+        tool.parent.mkdir()
+        tool.write_text("#!/bin/sh\nnosuchcmd\n")
+        tool.chmod(0o755)
+        self.configure(TOML.replace("push = true", f"push = true\nsetup = 'export PATH=\"{tool.parent}:$PATH\"'"))
+        self.assertFalse(build._missing("mytool a", self.repo, self.repo))
+        self.assertTrue(build._missing("nosuchcmd a", self.repo, self.repo))
+
+    def test_efficiency_from_start_to_now(self):
+        """交付满 20 批后，报表把头 10 批和最近 10 批并排列出来；同一份内容反复没过只算一次，环境自动重试不算问用户。"""
+        for n in range(20):
+            at = f"2026-01-{n + 1:02d} 10:00:00"
+            store.save(self.repo, "batches", f"B{n}", {"id": f"B{n}", "state": "delivered", "delivered": at, "tickets": [], "review_once": n >= 10})
+        self.assertIn("评审一轮就过 0.5 0.0 1.0 ≥0.6", records.report(self.repo))
+        for _ in range(3):
+            records.add(self.repo, step="test", module="app", job="J1", ok=False, skipped=False, seconds=1, wait_seconds=0, whole=True, fingerprint="f")
+        self.assertEqual(dict(records._late(self.repo)), {("app", "test"): 1})
+
+    def test_command_line_does_what_page_does(self):
+        """撤回需求、按推荐定，命令行里也能做。"""
+        with mock.patch.object(cli, "_api") as api:
+            self.assertEqual((cli.main(["withdraw", "R-001"]), cli.main(["auto", "on"]), cli.main(["auto", "x"])), (0, 0, 1))
+        self.assertEqual([c.args for c in api.call_args_list], [("withdraw", {"id": "R-001"}), ("auto", {"on": True})])
+
+    def test_config_that_does_nothing(self):
+        """拼错的 [together]、[models] 键报出来；对不上任何文件的路径提醒；[defaults] 是各模块共用的。"""
+        for bad in ("[together]\nbuid = 'x'\n", "[models]\nstrnog = 'x'\n"):
+            self.assertRaises(ValueError, config.parse, TOML + "\n" + bad)
+        cfg = config.parse('protected = ["app/", "money/"]\n' + TOML + '\n[modules.web]\npath = "web"\ntest = "own"\n\n[defaults]\ntest = "all"\nlint = "l"\n')
+        self.assertEqual((cfg["modules"]["web"]["test"], cfg["modules"]["web"]["lint"], cfg["modules"]["app"]["lint"]), ("own", "l", "l"))
+        self.assertEqual(config.idle(cfg, ["app/a.txt"]), ["protected：money/"])
+
+    def test_lookup(self):
+        """会话查公开信息走项目配的命令：跑主分支上的那份，在自己的工作间里；没配的说没配。"""
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(gate._lookup(self.repo, ["x"], ""), 2)
+            self.configure(TOML.replace("push = true", "push = true\nlookup = 'echo \"查 $FACTORY_QUERY\"'"))
+            self.assertEqual(gate._lookup(self.repo, ["某个库", "最新版本"], ""), 0)
+        self.assertIn("查 某个库 最新版本", out.getvalue())
+        self.assertIn("lookup", session._rules(str(self.repo)))
+
+    def test_modules_from_build_tool(self):
+        """按 discover 的输出写出 factory.toml 里还没有的模块段。"""
+        self.configure(TOML.replace("push = true", """push = true\ndiscover = 'echo "{\\"app\\": {\\"path\\": \\"app\\"}, \\"lib\\": {\\"path\\": \\"lib\\", \\"deps\\": [\\"app\\"]}}"'"""))
+        with mock.patch.object(cli, "_here", return_value=self.repo):
+            self.assertEqual(tomllib.loads(cli.modules()), {"modules": {"lib": {"path": "lib", "deps": ["app"]}}})
+
+    def test_design_checked_for_missed_tests(self):
+        """设计漏列了会跟着变的旧测试：退回提一次，看过说不用改的就算数。没验证过的假设变成最早那张工单的第一件事；以前的分析笔记带给下一次设计。"""
+        self.configure(TOML, **{"app/src/price.txt": "价\n", "app/tests/test_price.txt": "price 的测试\n", "factory/design/modules/app.md": "笔记\n"})
+        t = {**self.TICKET, "allowed_paths": ["app/src/price.txt"]}
+        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [{"what": "接口按时间倒序返回", "batch": 0, "ticket": 0}], "batches": [{"title": "做", "tickets": [t]}]}
+        self.assertEqual(gate.followers(self.repo, config.load(self.repo), [t]), {"app/tests/test_price.txt": ["app/src/price.txt"]})
+        rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[["put factory/design/R-001.md 契约", *self.say(plan)], self.say(plan)])
+        self.run_kind("design", rid)
+        self.assertEqual(self.lines("calls"), ["architect new", "architect resume"])
+        t, = store.load(self.repo, "batches", "B-001")["tickets"]
+        self.assertIn("接口按时间倒序返回", t["acceptance"][-1])
+        fake = SimpleNamespace(project=self.repo, wt=self.repo, cfg=config.load(self.repo), target=rid)
+        self.assertTrue(design._plan_flaws(fake, {**plan, "assumptions": [{"what": "x", "batch": 3, "ticket": 0}]}))
+
+    def test_one_batch_environment_does_not_stop_all(self):
+        """环境问题只有一批撞上、还会自己重试的，别的批照做；第二批也撞上、或重试完还不行，才整个停下。"""
+        hold = lambda b: questions.hold(self.repo, questions.Stuck("连不上", scope="global", passing=True), batch=b)
+        for b in ("B1", "B2"):
+            store.save(self.repo, "batches", b, {"id": b, "state": "held", "tickets": []})
+        first = hold("B1")
+        self.assertEqual(questions.stopping(self.repo), [])
+        second = hold("B2")
+        self.assertEqual(len(questions.stopping(self.repo)), 2)
+        questions.answer(self.repo, second, 0)
+        store.change(self.repo, "questions", first, lambda q: q.pop("retry_at"))
+        self.assertEqual(len(questions.stopping(self.repo)), 1)
+
+    def test_scope_answer_remembered(self):
+        """要不要验全部模块，用户说了以后都照此办的，同样的文件不再问；多了别的文件照样问。"""
+        cfg = config.load(self.repo)
+        with self.assertRaises(questions.Stuck) as asked:
+            gate._scope(self.repo, self.repo, cfg, ["pom.xml"], None)
+        qid = questions.hold(self.repo, asked.exception)
+        questions.answer(self.repo, qid, 3)
+        self.assertEqual(gate._scope(self.repo, self.repo, cfg, ["pom.xml"], None), set())
+        self.assertRaises(questions.Stuck, gate._scope, self.repo, self.repo, cfg, ["pom.xml"], None, daily=True)       # 每日检查是兜底，单独问
+        self.assertRaises(questions.Stuck, gate._scope, self.repo, self.repo, cfg, ["pom.xml", "x.gradle"], None)
+
+    def test_review_must_show_evidence(self):
+        """评审说通过，每条验收标准都要附核对得上的原文：没给的、编出来的退回去重给；一直给不出的停下问用户，不当成通过。"""
+        proof = lambda **p: self.say({"blocking": [], "checked": [{"id": "T1.1", **p}]})
+        lie, real = proof(file="app/src/none.txt:9", quote="根本没有的一段"), proof(file="app/src/a.txt:1", quote="这一行真的写了")
+        work = ticket("T1", ["put app/src/a.txt 这一行真的写了", "selftest"])
+        b = self.run_job(self.batch(work, review_script=[self.say({"blocking": [], "checked": []}), lie, real]))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "review new", "review resume", "review resume"]))
+        self.assertEqual(b["review"]["checked"]["T1.1"]["quote"], "这一行真的写了")
+
+    def test_review_without_evidence_stops(self):
+        """一直编证据的评审不算数：这一批不合入。"""
+        lie = self.say({"blocking": [], "checked": [{"id": "T1.1", "file": "app/src/a.txt", "quote": "根本没有的一段"}]})
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"]), review_script=[lie]))
+        self.assertEqual(b["state"], "held")
+        self.assertIn("没核对清楚", store.load(self.repo, "questions", b["question"])["detail"])
+
+    def test_wrong_scenario_goes_to_user(self):
+        """验收场景自己写错了：评审标出来问用户，不当成代码的问题；用户答了以后接着评。"""
+        self.requirement("running")
+        store.write_text(self.repo / ".factory/scenarios/R-001.md", "- 空的返回真\n- 空的返回假\n")
+        proofs = lambda second: self.say({"blocking": [], "checked": [{"id": k, "file": "factory.toml", "quote": "[modules.app]"} for k in ("T1.1", "R-001.S1")] + [{"id": "R-001.S2", **second}]})
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"]), requirement="R-001", final=True,
+                                    review_script=[proofs({"wrong": "和第一条矛盾"}), proofs({"later": "用户定了以第一条为准"})]))
+        self.assertEqual((b["state"], self.lines("calls")), ("held", ["T1 new", "review new scenarios"]))
+        self.assertIn("空的返回假", store.load(self.repo, "questions", b["question"])["detail"])
+        questions.answer(self.repo, b["question"], 0, note="以第一条为准")
+        self.assertEqual(self.run_job(job.new(self.repo, "batch", "B1"))["state"], "delivered")
+
+    def test_review_evidence_rules(self):
+        """证据和阻断项怎么算站得住：文件、行号、原文、条文都要真有；工厂自己写的文档不算；归后面做的，只有不是最后一批时能说。"""
+        self.configure(TOML, **{"app/src/a.txt": "def total(): return 1\n", "factory/requirements/R-001.md": "要能算出总数\n", "docs/rule.md": "金额必须用整数分\n"})
+        fake = SimpleNamespace(wt=self.repo, cfg=config.load(self.repo))
+        flaws = lambda d, later=False, output="": review._flaws(fake, {"blocking": [], "checked": [], **d}, {"R-001.S1": "能算总数"}, {"R-001.S1"}, "提示里的规则：不许吞掉异常", output, later)
+        one = lambda **p: {"checked": [{"id": "R-001.S1", **p}]}
+        block = lambda **b: {"blocking": [{"problem": "p", "violates": "规范", **b}], **one(file="app/src/a.txt", quote="def total()")}
+        for d in (one(file="app/src/a.txt:1", quote="def  total():\n return 1"), one(file="./app/src/a.txt", quote="def total()"),
+                  {"blocking": [{"problem": "没做", "violates": "R-001.S1", "file": "app/src/a.txt:1"}]}, block(quote="不许吞掉异常"), {"blocking": [{"problem": "没做", "violates": "〔R-001.S1〕能算总数"}]}, block(quote="金额必须用整数分", source="docs/rule.md"),
+                  block(violates="")):
+            self.assertEqual(flaws(d), [], d)
+        for d in ({}, one(file="app/src/a.txt", quote="def"), one(file="factory/requirements/R-001.md", quote="要能算出总数"), one(file="../x", quote="def total()"),
+                  one(gone="从来没有过的一段"), one(gone="def total()"), one(ran="启动成功了没有"), one(later="下一批"),
+                  block(quote="编出来的一条规定"), block(quote="不许吞掉异常", file="app/src/a.txt:99"), block(quote="不许吞掉异常", file="app/none.txt")):
+            self.assertTrue(flaws(d), d)
+        self.assertEqual((flaws(one(later="下一批"), later=True), flaws(one(ran="启动成功了没有"), output="10:00 启动成功了没有\n")), ([], []))
+        (self.repo / "app/src/a.txt").write_text("")
+        self.assertEqual(flaws(one(gone="def total()")), [])
+
+    def test_review_keeps_evidence_that_still_holds(self):
+        """复审只要重新核对受影响的：证据所在的文件之后动过、原文没了、条目改了的才重新给。"""
+        self.configure(TOML, **{"app/a.txt": "这一段没有动\n", "app/b.txt": "这一段后来动\n"})
+        head = git(self.repo, "rev-parse", "HEAD").strip()
+        self.configure(TOML, **{"app/b.txt": "这一段后来动\n加了一行\n"})
+        checked = {"T1.1": {"file": "app/a.txt:1", "quote": "这一段没有动"}, "T1.2": {"file": "app/b.txt", "quote": "这一段后来动"}, "T9.1": {"file": "app/a.txt", "quote": "这一段没有动"}}
+        self.assertEqual(set(review._held(SimpleNamespace(wt=self.repo), {"head": head, "checked": checked}, {"T1.1": "x", "T1.2": "y"})), {"T1.1"})
+
+    def test_made_up_document_is_not_a_basis(self):
+        """说依据是项目文档的要附原文：编出来的、引自己写的设计文档的，按模型自己的判断算，业务问题不自动定。"""
+        self.configure(TOML, **{"docs/fee.md": "手续费按笔收，每笔两元\n", "factory/design/x.md": "手续费按比例收取\n"})
+        q = {"title": "手续费怎么收", "detail": "d", "options": [{"label": "按笔", "effect": "e"}], "recommend": 0, "basis": "项目已有文档", "reason": "文档写了",
+             "cost": "无", "reversible": True, "costs_money": False, "business": True}
+        store.write_json(self.repo / ".factory/settings.json", {"auto_recommend": True})
+        for n, (source, real) in enumerate((({"file": "docs/fee.md:1", "quote": "手续费按笔收，每笔两元"}, True), ({"file": "docs/fee.md", "quote": "手续费按月收取"}, False),
+                                            ({"file": "factory/design/x.md", "quote": "手续费按比例收取"}, False), (None, False))):
+            store.save(self.repo, "batches", f"B{n}", {"id": f"B{n}", "state": "held", "tickets": []})
+            qid = questions.ask(self.repo, {**q, "source": source}, batch=f"B{n}")
+            self.assertEqual((store.load(self.repo, "questions", qid)["basis"] == "项目已有文档", questions.flaws({**q, "source": source}, self.repo) == [], questions.auto(self.repo) == [qid]), (real,) * 3)
+
     def test_guard(self):
         """命令护栏：危险的拦下，平常的放行。"""
         def rc(command: str) -> int:
@@ -1662,9 +2281,11 @@ class FactoryTest(unittest.TestCase):
             secret = subprocess.run([sys.executable, str(SRC / "hooks/guard.py")], text=True, stderr=subprocess.DEVNULL,
                                     input=json.dumps({"tool_name": "Read", "cwd": "/", "tool_input": {"file_path": path}}))
             self.assertEqual(secret.returncode, code, path)                         # 密钥文件不许读
-        for bad in ("git push origin main", "cd x && git push -f", "git -C . push origin HEAD:main", "git reset --hard HEAD~1", "rm -rf ~", "rm -rf /", "mysql -e 'DROP TABLE t'"):
+        for bad in ("git push origin main", "cd x && git push -f", "git -C . push origin HEAD:main", "git reset --hard HEAD~1", "rm -rf ~", "rm -rf target", "mysql -e 'DROP TABLE t'", "mvn -q test",
+                    "git diff --outp=/tmp/x", "git log 'a", "git log \"$HOME\"", "git log \"a'\" ; rm -rf x \"'\"",
+                    "git diff {/x/.env,/dev/null}", "ls app/a.txt(e:touch\\ x:)", "ls =ls", "ls ~+/..", "ls [a-z]"):
             self.assertEqual(rc(bad), 2, bad)
-        for fine in ("rm -rf target", "git status", "mvn -q test", "git log --oneline", "git log --grep push"):
+        for fine in ("git status", "git log --oneline", "git log --grep push", "git log --grep='a;b'", "git diff HEAD~1 HEAD^", "git log --grep='修(一)'"):
             self.assertEqual(rc(fine), 0, fine)
         wt = self.repo / ".factory/worktrees/W1"
         (wt / "app/src").mkdir(parents=True)
@@ -1698,6 +2319,13 @@ class FactoryTest(unittest.TestCase):
             self.assertEqual(use(wt, command=command), 2, command)                  # 只读的 git 也绕不出工作间、写不了文件
         for command in ("git log --oneline -5", "git diff main -- app/src", "git show HEAD~1:app/src/list.txt", f"python3 {SRC / 'engine/gate.py'}", "ls app"):
             self.assertEqual(use(wt, command=command), 0, command)
+        if (self.repo / "APP").exists():        # 不分大小写的文件系统：换个大小写还是同一个文件
+            self.assertEqual((write(wt, ".GIT"), read(self.repo, "Read", file_path=".FACTORY/Scenarios/R-001.md"), read(wt, "Read", file_path="app/.ENV")), (2, 2, 2))
+            self.assertEqual(read(wt, "Read", file_path="APP/src/a"), 0)
+        for glob, code in ((".env*", 2), ("*.{ts,pem}", 2), ("**/*", 2), (".factory/**", 2), ("*.{ts,java}", 0), ("src/**/*.py", 0), ("!*.pem", 0)):
+            self.assertEqual(read(self.repo, "Grep", pattern="x", glob=glob), code, glob)      # 搜索的 glob 会盖过 .gitignore
+        claim = f"python3 {SRC / 'engine/gate.py'} claim app/a.txt"
+        self.assertEqual((use(wt, command=claim + " '登记在 /etc/x; 要一起改'"), use(wt, command=f"python3 {SRC / 'engine/gate.py'} claim /etc/x 改它")), (0, 2))
         self.assertEqual(read(wt / "app", "Read", file_path="src/a"), 0)
         self.assertEqual(read(self.repo, "Grep", pattern="x"), 0)
         for cwd, args in ((wt, {"file_path": str(wt / "app/a")}), (wt / "app/src", {"file_path": str(wt / "app/a")}), (wt / "app", {"path": ".."}),

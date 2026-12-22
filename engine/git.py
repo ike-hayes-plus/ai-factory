@@ -1,4 +1,5 @@
 """工作间领用和交还、提交、变基、冲突自动合、合入、推送（规格 5.6）。"""
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ os.environ["GIT_OPTIONAL_LOCKS"] = "0"
 
 
 def sh(cwd: Path, *args: str) -> tuple[int, str]:
-    p = subprocess.run(["git", "-c", "core.quotepath=false", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    p = subprocess.run([*config.GIT, "-c", "core.quotepath=false", *args], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True, errors="replace")
     return p.returncode, p.stdout.strip()
 
@@ -21,13 +22,31 @@ def sh(cwd: Path, *args: str) -> tuple[int, str]:
 # ---------- 工作间里的改动 ----------
 def changed(wt: Path) -> dict[str, bool]:
     """没提交的改动：路径 → 是不是新文件。"""
-    out = subprocess.run(["git", "status", "--porcelain", "-z", "-uall", "--no-renames"], cwd=wt, stdout=subprocess.PIPE, text=True).stdout
+    out = subprocess.run([*config.GIT, "status", "--porcelain", "-z", "-uall", "--no-renames"], cwd=wt, stdout=subprocess.PIPE, text=True).stdout
     return {e[3:]: e[:2] == "??" for e in out.split("\0") if len(e) > 3}
+
+
+def only_adds(wt: Path, files: set[str]) -> bool:
+    """没提交的改动是不是只新增：没删、没改已有的一行。二进制文件看不出，不算。"""
+    old = [f for f, new in changed(wt).items() if f in files and not new]
+    rows = sh(wt, "diff", "--numstat", "--no-renames", "HEAD", "--", *old)[1].splitlines() if old else []
+    return all(row.split("\t")[1] == "0" for row in rows)
 
 
 def batch_files(wt: Path, main: str) -> set[str]:
     """本批相对主分支改到的文件。改名的新旧两个路径都算：只算新的，原来所在的模块就漏验了。"""
     return {f for f in sh(wt, "diff", "--name-only", "--no-renames", f"{main}...HEAD")[1].splitlines() if f.strip()}
+
+
+def patches(wt: Path, main: str) -> dict[str, str]:
+    """本批对每个文件的改动本身（增删的行，不含位置和上下文）的摘要。变基前后一样的，就是原来评审过的那份改动。"""
+    out: dict[str, list[str]] = {}
+    for line in sh(wt, "diff", "-U0", "--binary", "--no-renames", f"{main}...HEAD")[1].splitlines():
+        if line.startswith("diff --git "):
+            mine = out.setdefault(line.rpartition(" b/")[2], [])
+        elif not line.startswith(("@@", "index ")):
+            mine.append(line)
+    return {f: hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16] for f, lines in out.items()}
 
 
 def clean(wt: Path) -> None:
@@ -58,7 +77,7 @@ def save_patch(wt: Path, patch: Path) -> None:
     new = [p for p, untracked in files.items() if untracked]
     if new:
         sh(wt, "add", "-N", "--", *new)
-    diff = subprocess.run(["git", "diff", "--binary", "HEAD"], cwd=wt, stdout=subprocess.PIPE).stdout
+    diff = subprocess.run([*config.GIT, "diff", "--binary", "HEAD"], cwd=wt, stdout=subprocess.PIPE).stdout
     if new:
         sh(wt, "reset", "-q", "--", *new)
     patch.parent.mkdir(parents=True, exist_ok=True)
@@ -176,11 +195,11 @@ def union_added(text: str) -> str | None:
 def _keep_both(wt: Path, path: str) -> bool:
     with tempfile.TemporaryDirectory() as tmp:
         for n in "123":     # 变基时 1 是共同的原文，2 是主分支的，3 是本批的
-            p = subprocess.run(["git", "show", f":{n}:{path}"], cwd=wt, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            p = subprocess.run([*config.GIT, "show", f":{n}:{path}"], cwd=wt, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             if p.returncode != 0:
                 return False        # 一边删了，或两边各自新建
             (Path(tmp) / n).write_bytes(p.stdout)
-        merged = subprocess.run(["git", "merge-file", "-p", "--diff3", f"--marker-size={MARK}", "2", "1", "3"], cwd=tmp,
+        merged = subprocess.run([*config.GIT, "merge-file", "-p", "--diff3", f"--marker-size={MARK}", "2", "1", "3"], cwd=tmp,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
         text = union_added(merged.stdout.decode("utf-8")) if 0 <= merged.returncode <= 127 else None

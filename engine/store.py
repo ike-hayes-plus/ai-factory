@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+import secrets
 import tempfile
 import threading
 import time
@@ -9,6 +10,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 HOME = Path(os.environ.get("FACTORY_HOME") or "~/.factory").expanduser()      # 全机共用的目录
+PORT = int(os.environ.get("FACTORY_PORT") or 8765)      # 页面的端口。同一台机器上另开一份工厂时换一个，和 FACTORY_HOME 一起用
+
+
+def token() -> str:
+    """页面和命令行的口令：没有它读不到状态、替不了用户点确认。只有本机这个用户读得到；项目命令（开发写的代码）在沙箱里读不到全机目录。"""
+    f = HOME / "token"
+    with locked(HOME):
+        if not f.is_file():
+            write_text(f, secrets.token_urlsafe(32))        # 临时文件建出来就只有自己能读
+        return f.read_text(encoding="utf-8").strip()
 
 
 def now() -> str:
@@ -39,6 +50,15 @@ def read_json(path: Path):
         return json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def update(path: Path, edit) -> dict:
+    """改一个单独的状态文件：读出来、用 edit 就地改、写回去，中间不被别的进程插进来。"""
+    with locked(path.parent):
+        data = read_json(path) or {}
+        edit(data)
+        write_json(path, data)
+        return data
 
 
 @contextmanager

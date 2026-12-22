@@ -1,4 +1,4 @@
-"""交付一批（规格 5.6，结构 7.5）：整批门禁，占合入通道，跟上主分支，变基，再验，推送，合入。"""
+"""交付一批（规格 5.3、5.6，结构 7.5）：整批门禁，占合入通道，跟上主分支，变基，再验，推送，合入。"""
 import os
 import threading
 
@@ -28,7 +28,7 @@ class Early:
 
         def run() -> None:
             try:
-                self.result = gate.check(job.project, job.wt, files, whole=True, wide=wide(job), job=job.id,
+                self.result = gate.check(job.project, job.wt, files, whole=True, full=True, wide=wide(job), job=job.id,
                        assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
             except Exception as e:      # noqa: BLE001 —— 交给等它的那一边抛出
                 self.error = e
@@ -77,27 +77,28 @@ def verified(job, doing: str, early: Early | None = None) -> bool:
     done = early.take() if early else None      # 先等同时跑的门禁跑完，再动工作间
     if done is None:
         git.clean(job.wt)       # 工单都提交了，还有没提交的只能是上次接手到一半断了的：重来
-        done = gate.check(job.project, job.wt, git.batch_files(job.wt, job.cfg["main"]), whole=True, wide=wide(job), job=job.id,
+        done = gate.check(job.project, job.wt, git.batch_files(job.wt, job.cfg["main"]), whole=True, full=True, wide=wide(job), job=job.id,
                        assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
     ok, text = done
     if ok:
         return True
     tried = store.load(job.project, "batches", job.target).get("gate_fixes") or {}
-    count, sig = tried.get("count", 0), develop.signature(text.split("\n\n", 1)[-1])       # 去掉开头各模块通过没过的清单，只看报错
+    count, sig = tried.get("count", 0), develop.signature(text)
     if count >= develop.FIXES or sig == tried.get("last"):
         why = "同一个错连续出现" if sig == tried.get("last") else f"架构修了 {count} 次"
-        raise questions.Stuck(f"{doing}没过，{why}：\n{text[-3000:]}")
+        raise questions.Stuck(f"{doing}没过，{why}：\n{gate.clip(text, 4000)}")
     # 先作废评审结论再改：改完没来得及记账就断了，也不会把没评审过的代码合进去
     store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
     store.change(job.project, "batches", job.target, {"gate_fixes": {"count": count + 1, "last": sig}})
-    design.rescue(job, f"{doing}没过：\n{text[-3000:]}", f"{job.target}: 修整批门禁")
+    design.rescue(job, f"{doing}没过：\n{text}", f"{job.target}: 修整批门禁")
     return False
 
 
 def _rebased(job, base: str) -> bool:
     """变基后再验。整批门禁变基前已经过了，这时没过多半是合冲突留下的，或主分支新进来的改动和本批对不上：
-    占着合入通道当场修，最多 develop.FIXES 次，修不过才找用户；不退回评审重排整批门禁（旧工厂这样退回，一批多排了一个半小时）。
-    和合冲突一样，改动只许在本批白名单里，不另评审。"""
+    占着合入通道当场修，最多 develop.FIXES 次，修不过才找用户。改动只许在本批白名单里。
+    本批的改动和评审过的那份一样（只是换了位置），直接合；合冲突或当场修动过的，让出通道、只复审动过的那几个文件再来：
+    没评审过的代码不进主分支。这里只跑快测；动过的回去以后整批门禁会按内容再验。"""
     main = job.cfg["main"]
     for _ in range(develop.FIXES + 1):
         job.beat("变基后再验")
@@ -105,12 +106,16 @@ def _rebased(job, base: str) -> bool:
         ok, text = gate.check(job.project, job.wt, git.batch_files(job.wt, main), whole=True, wide=wide(job), job=job.id,
                        assertions=gate.allowed(store.load(job.project, "batches", job.target), key="assertions"))
         if ok:
-            return True
+            rv = store.load(job.project, "batches", job.target).get("review") or {}
+            if rv.get("patches") == git.patches(job.wt, main):
+                return True
+            store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
+            return False
         fixes = store.load(job.project, "batches", job.target).get("rebase_fixes") or {}
-        tried, sig = fixes.get("count", 0), develop.signature(text.split("\n\n", 1)[-1])
+        tried, sig = fixes.get("count", 0), develop.signature(text)
         if tried >= develop.FIXES or sig == fixes.get("last"):
             why = "同一个错连续出现" if sig == fixes.get("last") else f"当场修了 {tried} 次"
-            raise questions.Stuck(f"变基到 {main} 后整批门禁没过，{why}：\n{text[-3000:]}")
+            raise questions.Stuck(f"变基到 {main} 后整批门禁没过，{why}：\n{gate.clip(text, 4000)}")
         store.change(job.project, "batches", job.target, {"rebase_fixes": {"count": tried + 1, "last": sig}})
         design.rescue(job, f"本批整批门禁已经通过，变基到新的 {main} 后没过（第 {tried + 1} 次当场修）。多半是合冲突留下的，"
                            f"或主分支新进来的改动和本批对不上：新进来的看 `git log -p {base}..{main}`，本批的看 `git diff {main}...HEAD`。"

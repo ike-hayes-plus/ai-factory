@@ -1,8 +1,12 @@
 # 各生态的配置例子
 
-照抄进 `factory.toml` 再按项目改。每段都有构建、快测、环境检查的写法；键的含义见 `factory.toml` 模板里的注释。
+照抄进 `factory.toml` 再按项目改，键的含义见 `factory.toml` 模板里的注释。改好提交后运行 `factory verify` 把全部模块跑一遍：命令写错、缺依赖当场就看得到，不要等第一批需求做到一半才发现。
 
-**环境坏了用退出码 75**：命令发现是机器的问题（缺 JDK、连不上依赖仓库、数据库没起），不是代码的问题时 `exit 75`，工厂全部停下等你处理，不让开发去改代码。例如：
+- 模块多的先写好 `discover`，用 `factory modules` 生成各模块的目录和依赖；各模块一样的命令写进 `[defaults]` 只写一遍。
+- 命令写出的报告、产物、工作间自己的依赖目录都要进 `.gitignore`。
+- 整套测试几分钟就跑完的不用配 `quick`；配的话宁可多挑不能漏挑，拿不准就跑全部。
+
+**环境坏了用退出码 75**：命令发现是机器的问题（缺 JDK、连不上依赖仓库、数据库没起），不是代码的问题时 `exit 75`，工厂先隔一会儿自己重试 3 次，还不行才停下等你处理，不让开发去改代码。例如：
 
 ```bash
 command -v mvn >/dev/null || { echo "这台机器上没有 mvn"; exit 75; }
@@ -12,21 +16,27 @@ command -v mvn >/dev/null || { echo "这台机器上没有 mvn"; exit 75; }
 
 ```toml
 runtime = "java -version 2>&1; mvn -v | head -1"
+# 每个工作间用自己的本地仓库，几个一起构建不会互相覆盖；第三方依赖仍从共用的 ~/.m2 读（要 Maven 3.9 以上）。.m2/ 加进 .gitignore
+setup = 'export MAVEN_ARGS="-Dmaven.repo.local=$FACTORY_ROOT/.m2 -Dmaven.repo.local.tail=$HOME/.m2/repository"'
 prebuild = true                 # 下游从本机仓库拿上游的构件：上游要先装好
+interrupted = ["The forked VM terminated", "Communications link failure"]      # 测试进程被停掉、连库断了，mvn 都报成普通的没过
 
-[together]                      # 几个模块一次 mvn，省掉每个模块各起一次（每次启动 8～11 秒）
-build = 'mvn -q install -DskipTests -T "$FACTORY_CPUS" -pl "$(echo $FACTORY_PATHS | tr " " ,)" $([ -n "$FACTORY_UPSTREAM" ] && echo -Dspotbugs.skip -Dcheckstyle.skip)'
+[together]                      # 几个模块一次 mvn，省掉每个模块各起一次
+build = 'mvn -q install -DskipTests -T "$FACTORY_CPUS" -pl "$(echo $FACTORY_PATHS | tr " " ,)" $([ "$FACTORY_ROLE" = upstream ] && echo -Dspotbugs.skip -Dcheckstyle.skip)'
+
+[defaults]                      # 各模块都一样的
+build = 'mvn -q install -DskipTests $([ "$FACTORY_ROLE" = upstream ] && echo -Dspotbugs.skip -Dcheckstyle.skip)'
+test = "mvn -q test"
+reports = "target/surefire-reports/*.xml"
+lint = "mvn -q checkstyle:check"
 
 [modules.core]
 path = "core"
-build = 'mvn -q install -DskipTests $([ "$FACTORY_ROLE" = upstream ] && echo -Dspotbugs.skip -Dcheckstyle.skip)'
-test = "mvn -q test"
-quick = "bash ../tools/quick.sh"     # 从 FACTORY_CHANGED 挑相关的测试类，拼成 -Dtest=...
-reports = "target/surefire-reports/*.xml"
-lint = "mvn -q checkstyle:check"
-```
 
-几个工作间同时构建：按 `FACTORY_WORKTREE` 给每个工作间配自己的本地仓库（`-Dmaven.repo.local=...`），免得互相覆盖。
+[modules.web]
+path = "web"
+deps = ["core"]
+```
 
 ## Gradle
 
@@ -49,27 +59,27 @@ reports = "build/test-results/test/*.xml"
 ```toml
 runtime = "node -v; pnpm -v"
 ignore = [".github/"]
+# 工作间是新拉出来的，没有 node_modules：每条命令前先装好（装过又没变的一两秒）。装不上的报错交给开发看：多半是依赖名或版本写错了
+setup = '(cd "$FACTORY_ROOT" && pnpm install --prefer-offline --ignore-scripts --reporter=silent) || exit 1'
 
 [together]
 build = 'pnpm -r $(for p in $FACTORY_PATHS; do echo "--filter ./$p"; done) build'
 
-[modules.web]
-path = "apps/web"
-deps = ["ui"]
+[defaults]
 build = "pnpm build"
-test = "pnpm vitest run --reporter=junit --outputFile=reports/junit.xml"
-quick = 'pnpm vitest related --run $(sed "s#^apps/web/##" "$FACTORY_CHANGED")'
+test = "pnpm vitest run --reporter=default --reporter=junit --outputFile.junit=reports/junit.xml"
 reports = "reports/*.xml"
-lint = "pnpm eslint ."
-sync = "pnpm install --lockfile-only --ignore-scripts"
+lint = "pnpm eslint . && pnpm tsc --noEmit"
+heavy_lint = true               # tsc 和构建一样重，排构建通道
+sync = "pnpm eslint . --fix-type layout --fix; pnpm install --lockfile-only --ignore-scripts"
 sync_files = ["pnpm-lock.yaml"]
 
 [modules.ui]
 path = "packages/ui"
-build = "pnpm build"
-test = "pnpm vitest run"
-heavy_lint = true
-lint = "pnpm tsc --noEmit"
+
+[modules.web]
+path = "apps/web"
+deps = ["ui"]
 ```
 
 ## Python（uv）
@@ -81,10 +91,9 @@ prebuild = false
 [modules.service]
 path = "."
 test = "uv run pytest -q --junitxml=reports/junit.xml"
-quick = 'uv run pytest -q $(grep "^tests/.*\.py$" "$FACTORY_CHANGED" || echo tests)'
 reports = "reports/*.xml"
 lint = "uv run ruff check ."
-sync = "uv lock"
+sync = "uv run ruff format . && uv lock"
 sync_files = ["uv.lock"]
 ```
 
@@ -99,10 +108,11 @@ affected = "bash tools/affected.sh"   # 按包引用，文件名搜不准：用 
 
 [modules.api]
 path = "api"
-test = "go test ./... 2>&1 | go-junit-report -set-exit-code > report.xml"
+test = "gotestsum --junitfile report.xml ./..."    # 没过的用例汇总在输出最后；report.xml 加进 .gitignore
 reports = "report.xml"
+build = "go build ./..."
 lint = "go vet ./..."
-sync = "go mod tidy"            # go.mod、go.sum 在模块目录里，不用列 sync_files
+sync = "gofmt -w . && go mod tidy"            # go.mod、go.sum 在模块目录里，不用列 sync_files
 ```
 
 ## Rust（Cargo 工作区）
@@ -119,4 +129,7 @@ path = "crates/parser"
 build = "cargo build -q"
 test = "cargo nextest run --profile ci"   # nextest 的 JUnit 报告写在工作区的 target/ 下，要比用例的拷进模块目录再配 reports
 lint = "cargo clippy -q -- -D warnings"
+heavy_lint = true                          # clippy 要编译，排构建通道
+sync = "cargo fmt && cargo update --workspace"      # 加了依赖，更新根目录的锁文件
+sync_files = ["Cargo.lock"]
 ```

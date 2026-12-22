@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""一个作业进程的外壳（规格 5.6）：从上次做到的地方接着做，跑对应的步骤，持续报动静。
+"""一个作业进程的外壳（规格 5.3、5.6）：从上次做到的地方接着做，跑对应的步骤，持续报动静。
 
 用法：python3 engine/job.py <项目目录> <作业编号>
 """
@@ -23,7 +23,7 @@ import watchdog
 from stages import deliver, design, develop, requirement, review
 
 
-ALIVE = 5 * 60      # 两次动静之间最多隔多久，秒。会话每两秒报一次；git 操作可能慢一些
+ALIVE = 5 * 60      # 两次动静之间最多隔多久，秒。会话在做的事没变时每 30 秒报一次；git 操作可能慢一些
 
 
 class Job:
@@ -79,7 +79,7 @@ def _unexpected(job: Job, error: BaseException) -> questions.Stuck:
     if isinstance(error, questions.Stuck):
         return error
     tail = "".join(traceback.format_exception(error))[-1500:]
-    return questions.Stuck(f"{job.kind} 作业出了意料之外的错（日志 .factory/logs/{job.id}.log）：\n{tail}")
+    return questions.Stuck(f"{records.KINDS[job.kind]}作业出了意料之外的错（日志 .factory/logs/{job.id}.log）：\n{tail}")
 
 
 def _on_batch(job: Job, stage) -> tuple[bool, str]:
@@ -92,7 +92,9 @@ def _on_batch(job: Job, stage) -> tuple[bool, str]:
         return True, stage() or ""
     except Exception as error:      # noqa: BLE001
         stuck = _unexpected(job, error)
-        store.change(project, "batches", key, {"state": "held", "note": stuck.why, "question": questions.hold(project, stuck, batch=key)})
+        # 先搁置再提问：反过来的话，问题在搁置之前就被答掉，这一批会一直停在搁置
+        store.change(project, "batches", key, {"state": "held", "note": stuck.why, "question": ""})
+        store.change(project, "batches", key, {"question": questions.hold(project, stuck, batch=key)})
         return False, stuck.why
 
 
@@ -107,6 +109,7 @@ def _batch(job: Job) -> tuple[bool, str]:
             if did == "dropped":
                 notice = "被新需求取代，没有留下的工单"
                 break
+            written = time.time()
             deliver.add_modules(job)
             early = deliver.start(job, bool(store.load(job.project, "batches", job.target).get("final")))
             # 不同时跑的（额度紧、最后一批要跑项目）：先门禁，没过的修好、再验过了才评审，省下评审没过的代码那一轮。
@@ -120,6 +123,7 @@ def _batch(job: Job) -> tuple[bool, str]:
                     early.quiet()
                 raise
             delivered, pushing, notice = deliver.run(job, early)
+            records.add(job.project, step="finish", batch=job.target, ok=delivered, seconds=round(time.time() - written))
         note = "；".join(n for n in (pushing, notice) if n)
         git.give(job.project, "batches", job.target)
         store.change(job.project, "batches", job.target, {"state": "delivered", "note": note, "delivered": store.now(), "strikes": 0})
@@ -150,9 +154,9 @@ def _on_requirement(job: Job, state: str, resume_as: str, stage) -> tuple[bool, 
         return True, ""
     except Exception as error:      # noqa: BLE001
         stuck = _unexpected(job, error)
-        questions.hold(project, stuck, requirement=key)
         back = "confirmed" if (store.load(project, "requirements", key) or {}).get("findings") else resume_as      # 有待修的问题：回去出修正批次
-        store.change(project, "requirements", key, {"state": "held", "resume_as": back, "note": stuck.why})
+        store.change(project, "requirements", key, {"state": "held", "resume_as": back, "note": stuck.why, "question": ""})
+        store.change(project, "requirements", key, {"question": questions.hold(project, stuck, requirement=key)})
         return False, stuck.why
 
 
@@ -199,40 +203,68 @@ def _daily(job: Job) -> tuple[bool, str]:
     try:
         # 上次通过以后，用的别的项目装出过新构件的：用它的模块都要验（指纹里有构件版本，没真变的照样跳过）
         changed = {u["name"] for u in config.used(project, job.cfg) if u["stamp"] != (last.get("ok_used") or {}).get(u["name"], u["stamp"])}
-        ok, text, name = gate.everything(project, job.wt, last.get("ok_head") or last["head"], last.get("wide"), job.id, changed)
+        asked = last.pop("whole", "")
+        whole = bool(asked)       # 用户要完整验一遍：从空的开始比，就是全部文件
+        since = git.sh(job.wt, "hash-object", "-t", "tree", "/dev/null")[1] if whole else last.get("ok_head") or last["head"]
+        ok, text, bad = gate.everything(project, job.wt, since, whole or last.get("wide"), job.id, changed, again=last.get("bad") or ())
     except Exception as error:      # noqa: BLE001
         stuck = _unexpected(job, error)
         if stuck.draft:     # 要不要验全部模块：答案记进 daily.json，下回检查按它定
             stuck.draft["daily"] = True
+        if stuck.passing:       # 环境坏了没验成的，好了接着验，不等到明天
+            store.update(f, lambda d: d.update(date=""))
         questions.hold(project, stuck)
         return False, stuck.why
-    last.pop("wide", None)      # 用户的决定只管这一回
     fixing = (store.load(project, "requirements", last.get("requirement", "")) or {}).get("state", "delivered") != "delivered"
     rid = last.get("requirement", "")
     if not ok and not fixing:
-        found = _traced(job, name, last.get("ok_at", ""))
-        rid = requirement.submit(project, f"主分支的每日检查没过，把它修好。没过的是模块 {name}。{found}输出的最后一段：\n\n{text[-3000:]}")
-    drift = _drift(job)
+        found = "".join(_traced(job, n, last.get("ok_at", "")) for n in bad[:10])
+        rid = requirement.submit(project, f"主分支的每日检查没过，把没过的全部修好：模块 {'、'.join(bad)}。{found}各模块的报错：\n\n{gate.clip(text)}")
+    notes = [_drift(job), _idle(job), _long_rules(job), records.late(project)]
     used = {u["name"]: u["stamp"] for u in config.used(project, job.cfg)}
-    store.write_json(f, {**last, "head": head, "ok": ok, "requirement": rid, "used": used,
-                         **({"ok_at": store.now(), "ok_head": head, "ok_used": used} if ok else {})})
-    return True, "；".join(p for p in ["" if ok else f"模块 {name} 没过", drift] if p)
+
+    def edit(d: dict) -> None:
+        if d.get("whole") == asked:         # 检查期间用户又要求完整验一遍的，留着下回做
+            d.pop("whole", None)
+        d.pop("wide", None)                 # 用户的决定只管这一回
+        d.update({"head": head, "ok": ok, "bad": bad, "requirement": rid, "used": used, **({"whole_at": store.now()} if whole else {}),
+                  **({"ok_at": store.now(), "ok_head": head, "ok_used": used} if ok else {})})
+    store.update(f, edit)
+    return True, "；".join(p for p in ["" if ok else f"模块 {'、'.join(bad)} 没过", *notes] if p)
 
 
-def _drift(job: Job) -> str:
-    """项目配了 discover 的：构建工具说的模块和依赖跟 factory.toml 对不上的，记在每日检查的结果里提醒用户，不停下、不自动改。"""
-    command = job.cfg.get("discover")
-    if not command:
-        return ""
-    log = store.state(job.project) / "logs" / f"discover-{job.id}.log"
-    code, _, timed_out = build.execute(job.project, job.id, command, job.wt, {**os.environ}, gate.SCOPE_SECONDS, log, own=job.wt)
+def discover(project: Path, cfg: dict, wt: Path, key: str = "") -> tuple[dict | None, str]:
+    """跑项目的 discover 命令，返回 (构建工具知道的模块和依赖, 输出)；没跑成的是 None。"""
+    log = store.state(project) / "logs" / f"discover-{key or 'manual'}.log"
+    code, _, timed_out = build.execute(project, key, cfg["discover"], wt, {**os.environ}, cfg["limits"].get("scope", gate.SCOPE_SECONDS), log, own=wt)
     text = log.read_text(encoding="utf-8", errors="replace")
     try:
         found = json.loads(text[text.index("{"):]) if code == 0 and not timed_out else None
     except ValueError:
         found = None
+    return found, text
+
+
+def _drift(job: Job) -> str:
+    """项目配了 discover 的：构建工具说的模块和依赖跟 factory.toml 对不上的，记在每日检查的结果里提醒用户，不停下、不自动改。"""
+    if not job.cfg["discover"]:
+        return ""
+    found, text = discover(job.project, job.cfg, job.wt, job.id)
     problems = config.compare(job.cfg, found) if found is not None else [f"discover 命令没跑成：{text[-300:]}"]
     return ("factory.toml 和构建工具对不上：" + "；".join(problems[:10])) if problems else ""
+
+
+def _idle(job: Job) -> str:
+    """配置里一个文件都对不上的路径，提醒用户核对。"""
+    found = config.idle(job.cfg, git.sh(job.wt, "ls-files")[1].splitlines())
+    return f"factory.toml 里这些路径在主分支上对不上任何文件，多半写错了：{'；'.join(found[:10])}" if found else ""
+
+
+def _long_rules(job: Job) -> str:
+    """规则文件越写越长的，提醒精简。"""
+    size = {f: len((job.wt / f).read_text(encoding="utf-8", errors="replace")) for f in dict.fromkeys(v["file"] for v in job.cfg["rules"]) if (job.wt / f).is_file()}
+    long = [f"{f}（{n} 字）" for f, n in size.items() if n > config.RULES_LONG]
+    return f"这些规则文件超过 {config.RULES_LONG} 字，每张工单都要带上，精简一下或按路径拆开：{'、'.join(long)}" if long else ""
 
 
 def _traced(job: Job, name: str, since: str) -> str:
@@ -241,7 +273,7 @@ def _traced(job: Job, name: str, since: str) -> str:
     project, cfg = job.project, config.load(job.wt)
     paths = [cfg["modules"][m]["path"] for m in {name} | config.upstream(cfg, {name}) if m in cfg["modules"]]
     owner = {j["id"]: j["target"] for j in store.every(project, "jobs", archived=True)}
-    tested = {owner.get(r.get("job", "")) for r in records.rows(project) if r.get("module") == name and r.get("step") in ("test", "quick")}
+    tested = {owner.get(r.get("job", "")) for r in records.rows(project) if r.get("module") == name and r.get("step") in ("test", "quick", "full")}
     suspects = [b["id"] for b in store.every(project, "batches") if b["state"] == "delivered" and b.get("delivered", "") >= since
                 and any(git.within(a.rstrip("/"), paths) or config.shared(cfg, a.rstrip("/")) or any(git.within(p, [a]) for p in paths)
                         for t in b["tickets"] for a in t["allowed_paths"])]

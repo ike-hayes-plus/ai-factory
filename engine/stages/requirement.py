@@ -1,4 +1,4 @@
-"""需求（规格 5.2、5.4、5.7）：理解用户的原话，分两类，写验收场景，挑漏；用户确认后才放行，没开工的可以撤回重新确认。"""
+"""需求（规格 5.1、5.7）：理解用户的原话，分两类，写验收场景，挑漏；用户确认后才放行，没开工的可以撤回重新确认。"""
 import tomllib
 from pathlib import Path
 
@@ -22,7 +22,7 @@ def _ask(job, skill: str, prompt: str, check) -> dict:
     data, _, why = session.ask(
         job.project, prompt, check=check, skill=skill, models=job.cfg["models"], tools=session.READ_ONLY, limit=records.limit(job.project, skill),
         env={"FACTORY_PROJECT": str(job.project), "FACTORY_REQUIREMENT": job.target},
-        log=store.state(job.project) / "logs" / f"{job.target}-{skill}-{job.id}.log", beat=lambda doing, **more: job.beat(f"{skill} {doing}", **more),
+        log=store.state(job.project) / "logs" / f"{job.target}-{skill}-{job.id}.log", beat=lambda doing, **more: job.beat(f"{records.STEPS[skill]} {doing}", **more),
         record=lambda ok, use: records.add(job.project, step=skill, requirement=job.target, ok=ok, **use))
     if data is None:
         raise questions.Stuck(f"{job.target} 的需求没分析出来：{why}")
@@ -71,10 +71,13 @@ def run(job) -> None:
         f"用户提的需求：\n{r['text']}",
         "需求职责的理解：\n无歧义：\n" + "\n".join(f"- {c}" for c in found["clear"]) + "\n有歧义、已经要问用户的：\n"
         + "\n".join(f"- {u['point']}：{u['question']}" for u in unclear),
-        "验收场景（查它有没有覆盖需求的每一条；没覆盖到的也算漏问）：\n" + "\n".join(f"- {x}" for x in found["scenarios"]),
+        "验收场景（查它有没有覆盖需求的每一条；没覆盖到的写成新的场景补上）：\n" + "\n".join(f"- {x}" for x in found["scenarios"]),
         "已列出的授权：\n" + "\n".join(f"- {g['what']}" for g in found["grants"])]),
-        lambda d: [] if _points(d.get("missed")) else ["missed 每项要有 point、question、recommend、reason，没有就给空列表"])["missed"]
-    unclear += [{**m, "by": "critic"} for m in missed]
+        lambda d: [why for bad, why in ((not _points(d.get("missed")), "missed 每项要有 point、question、recommend、reason，没有就给空列表"),
+                                        (not isinstance(d.get("scenarios", []), list) or not all(isinstance(s, str) and s.strip() for s in d.get("scenarios", [])),
+                                         "scenarios 是要补的验收场景，字符串列表，没有就给空列表")) if bad])
+    unclear += [{**m, "by": "critic"} for m in missed["missed"]]
+    found["scenarios"] += missed.get("scenarios", [])
     store.write_text(store.state(job.project) / "scenarios" / f"{r['id']}.md", "\n".join(f"- {s}" for s in found["scenarios"]) + "\n")
     added = found.get("new_modules") or ""
     names = sorted(tomllib.loads(added).get("modules", {})) if added else []
@@ -104,6 +107,9 @@ def _new_modules(job, text: str) -> str:
     return ""
 
 
+ANSWERED = "\n用户确认时的回答，和上面的场景对不上的以它为准：\n"
+
+
 def confirm(project: Path, rid: str, answers: list[str]) -> None:
     """用户确认：有歧义的每一条都要有回答（照推荐的就填推荐的内容），授权一并确认。确认后才进自动化。"""
     r = store.load(project, "requirements", rid)
@@ -111,6 +117,10 @@ def confirm(project: Path, rid: str, answers: list[str]) -> None:
         raise ValueError(f"{rid} 不在待确认")
     if len(answers) != len(r["unclear"]) or not all(a.strip() for a in answers):
         raise ValueError("有歧义的每一条都要回答")
+    if answers:     # 场景是用户回答之前写的：评审要按用户的回答核对
+        f = store.state(project) / "scenarios" / f"{rid}.md"
+        before = f.read_text(encoding="utf-8").split(ANSWERED)[0] if f.is_file() else ""
+        store.write_text(f, before + ANSWERED + "".join(f"- {u['point']}：{u['question']} → {a.strip()}\n" for u, a in zip(r["unclear"], answers)))
     store.change(project, "requirements", rid, {"state": "confirmed", "confirmed": store.now(),
                                                 "unclear": [{**u, "answer": a.strip()} for u, a in zip(r["unclear"], answers)]})
 

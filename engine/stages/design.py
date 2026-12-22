@@ -1,5 +1,6 @@
-"""架构职责的活（规格 5.5、5.6，结构 7.5、7.10）：设计、拆任务、分批并由程序校验；落实用户的决定；
+"""架构职责的活（规格 5.4、5.5、5.7，结构 7.5、7.10）：设计、拆任务、分批并由程序校验；落实用户的决定；
 接手开发解决不了的问题和合不了的变基冲突。"""
+import time
 from pathlib import Path
 
 import config
@@ -10,14 +11,16 @@ import records
 import session
 import store
 
+NOTES = "factory/design/modules/"        # 每个模块一份的分析笔记（<模块名>.md）：架构读代码得到的结论，后面的需求接着用
 TOOLS = session.READ_ONLY + session.EDIT
+MISSED = 20     # 漏列的旧测试一次最多列几个
 CODING, WHOLE = 3 * 3600, 4 * 3600      # 一批的上限：预计写代码多久、整批多久，秒
 
 
-def _session(job, prompt: str, step: str, resume: str = "") -> tuple[int, str, dict]:
+def _session(job, prompt: str, step: str, resume: str = "", near=()) -> tuple[int, str, dict]:
     env = {"FACTORY_PROJECT": str(job.project), "FACTORY_BATCH": job.target, "FACTORY_JOB": job.id}
     rc, out, use = session.run(job.wt, prompt, skill="architect", models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, step),
-                               env=env, resume=resume, log=store.state(job.project) / "logs" / f"{job.target}-{step}-{job.id}.log",
+                               near=near, env=env, resume=resume, log=store.state(job.project) / "logs" / f"{job.target}-{step}-{job.id}.log",
                                beat=lambda doing, **more: job.beat(f"架构 {doing}", **more), waited=job.waited)
     records.add(job.project, step=step, batch=job.target, ok=rc == 0, **use)
     return rc, out, use
@@ -30,39 +33,49 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
     paths = gate.allowed(batch)
     if patch and (lost := git.restore_patch(job.wt, patch)):
         problem += f"\n\n开发留下的半截改动打不回去，内容是：\n{lost[-3000:]}"
+    rules = session.rules(job.project, job.cfg, "code", paths, job.wt)
     rc, out, use = _session(job, "\n\n".join([
         f"批次 {batch['id']} 里开发解决不了下面的问题，交给你接手一次。",
-        f"```\n{problem[-6000:]}\n```",
+        f"```\n{gate.clip(problem)}\n```",
         f"契约：{batch['contract']}" if batch.get("contract") else "", questions.decided(batch),
+        f"写代码的规则，照着写：\n\n{rules}" if rules else "",
         f"本批允许改的路径：{' '.join(paths)}",
-        f"改完运行 `python3 {session.GATE}` 自测。解决不了的按技能里的格式提一个要用户决定的问题。"]), "rescue")
+        f"要删除或改名文件用 `python3 {session.GATE} delete <路径>…`、`move <原路径> <新路径>`。改完运行 `python3 {session.GATE}` 自测。解决不了的按技能里的格式提一个要用户决定的问题。"]), "rescue", near=paths)
     reply = session.reply_json(out) or {}
     more = [p for p in reply.get("allow") or [] if isinstance(p, str) and p.strip() and not p.startswith(gate.FROZEN)] if isinstance(reply.get("allow"), list) else []
     more = [p for p in more if p not in gate.unauthorized(more, job.cfg, store.load(job.project, "requirements", batch.get("requirement", "")))]
+    # 拆工单时没写明会跟着变的旧测试，也由它补：写明是哪个测试文件、旧断言为什么不成立了，评审逐个核对
+    tests = [a for a in reply.get("assertions") or [] if isinstance(a, dict) and str(a.get("why") or "").strip() and gate.TEST_FILE.search(str(a.get("file") or ""))
+             and git.within(a["file"], paths + more)] if isinstance(reply.get("assertions"), list) else []
+    asserted = gate.allowed(batch, key="assertions") + [a["file"] for a in tests]
     draft, paths = reply.get("question"), paths + more
-    if isinstance(draft, dict) and questions.flaws(draft) and use.get("session"):      # 问题不合格：退回补一次
-        _, out, _ = _session(job, f"你提的问题不合格：{'；'.join(questions.flaws(draft))}。补全后按同样的格式重新给出。", "rescue", use["session"])
+    if isinstance(draft, dict) and questions.flaws(draft, job.project) and use.get("session"):      # 问题不合格：退回补一次
+        _, out, _ = _session(job, f"你提的问题不合格：{'；'.join(questions.flaws(draft, job.project))}。补全后按同样的格式重新给出。", "rescue", use["session"], near=paths)
         draft = (session.reply_json(out) or {}).get("question")
-    # 白名单外新建、架构也没补进白名单的文件：开发和架构都只有改和写的工具，删不掉，由引擎撤掉
+    # 白名单外新建、架构也没补进白名单的文件：由引擎撤掉
     git.discard(job.wt, {f for f, new in git.changed(job.wt).items() if new and not git.within(f, paths)})
     files = set(git.changed(job.wt))
     if files and not draft:
         ok, files, made, text = gate.sync(job.project, job.wt, files, job.id)
         if ok:
-            ok, text = gate.check(job.project, job.wt, files, allowed=paths + made, assertions=gate.allowed(batch, key="assertions"), job=job.id)
+            ok, text = gate.check(job.project, job.wt, files, allowed=paths + made, assertions=asserted, job=job.id)
         if ok:
             done, why = git.commit(job.wt, message, files)
             if done:
                 if patch:
                     patch.unlink(missing_ok=True)
-                if more:
-                    store.change(job.project, "batches", job.target, lambda b: next(
-                        (t for t in b["tickets"] if t["id"] == ticket), b["tickets"][-1])["allowed_paths"].extend(more))
+                def edit(b: dict) -> None:
+                    t = next((t for t in b["tickets"] if t["id"] == ticket), b["tickets"][-1])
+                    t["allowed_paths"].extend(more)
+                    t["assertions"] = [*(t.get("assertions") or []), *(a["file"] for a in tests)]
+                    b["changed_tests"] = [*(b.get("changed_tests") or []), *({"file": a["file"], "why": a["why"]} for a in tests)]
+                if more or tests:
+                    store.change(job.project, "batches", job.target, edit)
                 return
             text = f"提交失败：{why[-300:]}"
-        problem = f"{problem}\n\n架构接手后门禁仍没过：\n{text[-1500:]}"
+        problem = f"{problem}\n\n架构接手后门禁仍没过：\n{gate.clip(text, 4000)}"
     git.save_patch(job.wt, patch or store.state(job.project) / "patches" / f"{batch['id']}-rescue.patch")
-    # 修不过时提的问题不自动按推荐定：旧工厂实测过，自动答完接着撞同类错，整批门禁一连没过十一次
+    # 修不过时提的问题不自动按推荐定：没有新信息，答完多半接着撞同类错
     raise questions.Stuck(problem, {**draft, "repair": True} if isinstance(draft, dict) else None)
 
 
@@ -71,11 +84,12 @@ def resolve(job, files: list[str]) -> str:
     read = lambda f: (job.wt / f).read_bytes() if (job.wt / f).is_file() else b""
     marked = lambda data: any(line.startswith((b"<<<<<<<", b">>>>>>>")) for line in data.splitlines())
     before = {f: read(f) for f in files}
+    records.add(job.project, step="conflict", target=job.target, files=files)
     owner = store.load(job.project, "batches", job.target) or store.load(job.project, "requirements", job.target) or {}
     rc, _, _ = _session(job, "\n\n".join(p for p in [
         "变基到主分支时这些文件有冲突，自动合不了：" + "、".join(files),
         "两边的意图都要保留：读冲突标记两边的内容和各自的提交，改成两边的功能都在的样子，去掉冲突标记。"
-        "两边在业务上互相矛盾、不能都保留的，不要硬合，说明矛盾在哪。只改这几个文件；不用执行 git add 和接着变基，引擎来做。",
+        f"两边在业务上互相矛盾、不能都保留的，不要硬合，说明矛盾在哪。只改这几个文件（该删的用 `python3 {session.GATE} delete <路径>`）；不用执行 git add 和接着变基，引擎来做。",
         questions.decided(owner)] if p), "resolve")
     # 顺手改了别的文件的不要：留着没暂存的改动，变基接不下去
     stray = [f for f in git.sh(job.wt, "diff", "--name-only")[1].splitlines() if f.strip() and f not in files]
@@ -104,19 +118,48 @@ def _ticket_flaws(job, t, where: str, rid: str) -> list[str]:
         (not strings(t.get("allowed_paths")) or not t.get("allowed_paths"), "至少一个 allowed_paths"),
         (strings(t.get("allowed_paths")) and any(p.startswith(gate.FROZEN) for p in t["allowed_paths"]), "的 allowed_paths 不能包含需求、设计文档和项目配置"),
         (not strings(t.get("out_of_scope", [])), "的 out_of_scope 是字符串列表"),
+        (not strings(t.get("assertions") or []), "的 assertions 是字符串列表"),
     ) if bad]
+
+
+def _assumed(plan: dict, a: dict) -> dict | None:
+    """这条假设由哪张工单先验证（batch 是本次第几批，或 revise 里的批次号）；对不上的是 None。"""
+    try:
+        at, n = a["batch"], a["ticket"]
+        b = next(rv for rv in plan["revise"] if rv["batch"] == at) if isinstance(at, str) else plan["batches"][at] if at >= 0 else {}
+        return b["tickets"][n] if n >= 0 else None
+    except (KeyError, IndexError, TypeError, StopIteration):
+        return None
+
+
+def _missed(job, tickets: list[dict]) -> str:
+    """给架构的提醒：提到了要改的文件、却没列进工单的已有测试。多半要跟着改，是拆工单时最容易漏的。"""
+    missed = gate.followers(job.wt, job.cfg, tickets)
+    if not missed:
+        return ""
+    own = lambda test: any(f.rsplit("/", 1)[-1].split(".")[0].lower() in test.lower() for f in missed[test])      # X 的测试 XTest 最可能要改，排前面
+    rows = sorted(missed, key=lambda test: (not own(test), test))
+    return ("下面这些已有测试提到了要改的文件，却没列进任何工单。会跟着变的补进那张工单的 allowed_paths（断言要改的同时写进 assertions），"
+            "不受影响的不用补，然后按同样的格式重新给出完整的结论：\n" + "\n".join(f"- {test}（{'、'.join(missed[test])}）" for test in rows[:MISSED])
+            + (f"\n另有 {len(rows) - MISSED} 个没列出，用文件名搜得到" if len(rows) > MISSED else ""))
+
+
+def _room(project: Path) -> tuple[int, int]:
+    """(一张工单预计几秒, 一批最多放几张)：写代码和整批（写完到合入的也算）都不超过上限。"""
+    ticket = max(1, records.expected(project, "ticket"))
+    return ticket, max(1, min(CODING, WHOLE - records.expected(project, "finish")) // ticket)
 
 
 def _plan_flaws(job, plan: dict) -> list[str]:
     """程序校验设计的产出：字段齐全、依赖成立、批次大小、只动了设计文档。"""
     if plan.get("questions"):       # 有要用户定的：这一次只提问题
-        return [f"第 {i} 个问题：{'；'.join(questions.flaws(q))}" for i, q in enumerate(plan["questions"]) if not isinstance(q, dict) or questions.flaws(q)] \
+        return [f"第 {i} 个问题：{'；'.join(questions.flaws(q, job.project))}" for i, q in enumerate(plan["questions"]) if not isinstance(q, dict) or questions.flaws(q, job.project)] \
             if isinstance(plan["questions"], list) else ["questions 是列表"]
     out, known = [], {b["id"]: b for b in store.every(job.project, "batches") if b["state"] != "withdrawn"}
     batches = plan.get("batches") if isinstance(plan.get("batches"), list) else []
     if not batches and not plan.get("revise"):
         out.append("batches 至少一个")
-    ticket, review = records.expected(job.project, "ticket"), records.expected(job.project, "review")
+    ticket, most = _room(job.project)
     for i, b in enumerate(batches):
         tickets = b.get("tickets") if isinstance(b, dict) and isinstance(b.get("tickets"), list) else []
         if not tickets or not b.get("title"):
@@ -127,9 +170,11 @@ def _plan_flaws(job, plan: dict) -> list[str]:
             out += _ticket_flaws(job, t, f"第 {i} 批第 {n} 张工单", job.target)
             if isinstance(t, dict) and not all(isinstance(d, int) and 0 <= d < n for d in t.get("depends_on") or []):
                 out.append(f"第 {i} 批第 {n} 张工单的 depends_on 只能是本批前面工单的序号")
-        if len(tickets) * ticket > CODING or len(tickets) * ticket + review > WHOLE:
-            out.append(f"第 {i} 批有 {len(tickets)} 张工单，预计写代码 {len(tickets) * ticket // 60} 分钟，超过上限（写代码 3 小时、整批 4 小时）："
-                       "拆成有先后依赖的几批")
+        if len(tickets) > most:
+            out.append(f"第 {i} 批有 {len(tickets)} 张工单，按以往每张 {ticket // 60} 分钟，一批最多 {most} 张：拆成有先后依赖的几批")
+    for a in plan.get("assumptions") if isinstance(plan.get("assumptions"), list) else [None]:
+        if not (isinstance(a, dict) and str(a.get("what") or "").strip() and _assumed(plan, a)):
+            out.append("assumptions 是列表，每项写 what（没验证过的假设）和 batch、ticket（本次第几批，或 revise 里的批次号；第几张工单先验证它）；没有就给空列表")
     for rv in plan.get("revise") or []:
         b = known.get(rv.get("batch")) if isinstance(rv, dict) else None
         if not b or b["state"] not in ("waiting", "ready") or any(t["status"] != "todo" for t in b["tickets"]) or b.get("revising", job.target) != job.target:
@@ -161,10 +206,17 @@ def plan(job, document: str) -> bool:
         if r.get("findings") else "",
         "未完成的批次：\n" + "\n".join(f"- {b['id']} {b.get('title', '')}（{b['state']}）：" + "；".join(f"{t['title']}[{t['status']}]" for t in b["tickets"])
                                     for b in unfinished) if unfinished else ""] if p)
+    touched = [m for m in r.get("modules", []) if m in job.cfg["modules"]] or list(job.cfg["modules"])
+    rules = session.rules(project, job.cfg, "design", [job.cfg["modules"][m]["path"] for m in touched], job.wt)
+    notes = [f for f in (f"{NOTES}{m}.md" for m in touched) if (job.wt / f).is_file()]
+    ticket, most = _room(project)
     fresh = "\n\n".join(p for p in [
         f"给需求 {rid} 做设计、拆任务、分批。需求文档（{doc}）的内容：\n{document}",
         config.overview(job.cfg, roles=True, focus=[m for m in r.get("modules", []) if m in job.cfg["modules"]]),
+        f"设计要守的规则：\n\n{rules}" if rules else "",
+        "以前分析这些模块留下的笔记，先读它，和代码对不上的以代码为准：" + "、".join(notes) if notes else "",
         f"这个需求新加的模块（用户已同意；目录由工单建出来，建全后引擎写进 factory.toml，工单不用改它）：\n{r['new_modules']}" if r.get("new_modules") else "",
+        f"按以往用时，一张工单约 {ticket // 60} 分钟，一批最多 {most} 张。",
         f"开发职责（工单的 role 从这里选）：{'、'.join(sorted(session.roles(job.project)))}", news] if p)
     data = None
     # 用户答完问题、整体检查交回来的，接着原来的设计会话做；接不上（会话没了）就从头来
@@ -175,15 +227,16 @@ def plan(job, document: str) -> bool:
                 tools=session.READ_ONLY + ["Edit", "Write"], limit=records.limit(project, "design"),
                 env={"FACTORY_PROJECT": str(project), "FACTORY_REQUIREMENT": rid}, log=store.state(project) / "logs" / f"{rid}-design-{job.id}.log",
                 beat=lambda doing, **more: job.beat(f"设计 {doing}", **more), waited=job.waited,
+                advise=lambda d: "" if d.get("questions") else _missed(job, [t for b in [*(d.get("batches") or []), *(d.get("revise") or [])] for t in b["tickets"]]),
                 record=lambda ok, use: records.add(project, step="design", requirement=rid, ok=ok, **use))
     if data is None:
         git.discard(job.wt, set(git.changed(job.wt)))
         store.change(project, "requirements", rid, {"design_session": ""})
         raise questions.Stuck(f"{rid} 的设计没通过校验：{why}")
     if data.get("questions"):
-        for q in data["questions"]:
-            questions.ask(project, q, requirement=rid)
-        store.change(project, "requirements", rid, {"design_session": sid, "state": "held", "resume_as": "confirmed", "note": "等你回答设计里的问题"})
+        store.change(project, "requirements", rid, {"design_session": sid, "state": "held", "resume_as": "confirmed", "note": "等你回答设计里的问题", "question": ""})
+        asked = [questions.ask(project, q, requirement=rid) for q in data["questions"]]
+        store.change(project, "requirements", rid, {"question": asked[-1]})
         unreserve(project, rid)         # 上一版占着的放开：等回答期间照常派，回答后重新设计再占
         return False
     # 要改的批次先占住、不让调度派出去：校验到放出新工单之间要等合入，这期间开了工的，工单会被整个换掉。
@@ -218,6 +271,8 @@ def release(job) -> None:
     data, mine = r["plan"], [b for b in store.every(project, "batches") if b.get("requirement") == rid and b["state"] != "withdrawn"]
     ids: list[str] = []
     first = not [b for b in mine if b.get("plan") != data["stamp"]]
+    for a in data["assumptions"]:
+        _assumed(data, a)["acceptance"].append(f"动手写别的之前，先用一个最小的测试证实：{a['what']}。和假设不符的停下说明实际是什么样，不绕过去")
     for i, b in enumerate(data.get("batches") or []):
         old = next((x["id"] for x in mine if (x.get("plan"), x.get("index")) == (data["stamp"], i)), None)     # 上次建到一半断了的，不重复建
         ids.append(old or store.create(project, "batches", "B", {
@@ -264,7 +319,7 @@ def apply(job) -> None:
         f"用户选了：{q['options'][q['choice']]['label']}（{q['options'][q['choice']]['effect']}）" + (f"\n补充说明：{q['note']}" if q.get("note") else ""),
         f"契约：{batch.get('contract', '')}", questions.decided(batch),
         "批次现状：\n" + "\n".join(f"- {t['id']} {t['title']}：{'已做完' if t['status'] == 'done' else '没做'}" for t in batch["tickets"])]),
-        check=flaws, skill="architect", models=job.cfg["models"], tools=session.READ_ONLY + ["Edit", "Write"], limit=records.limit(project, "apply"),
+        check=flaws, advise=lambda d: _missed(job, [*batch["tickets"], *d["tickets"]]) if d["tickets"] else "", skill="architect", models=job.cfg["models"], tools=session.READ_ONLY + ["Edit", "Write"], limit=records.limit(project, "apply"),
         env={"FACTORY_PROJECT": str(project), "FACTORY_BATCH": bid}, log=store.state(project) / "logs" / f"{bid}-apply-{job.id}.log",
         beat=lambda doing, **more: job.beat(f"落实决定 {doing}", **more), waited=job.waited,
         record=lambda ok, use: records.add(project, step="apply", batch=bid, ok=ok, **use))
@@ -283,5 +338,5 @@ def apply(job) -> None:
         b["tickets"] += _tickets(bid, new, len(b["tickets"]))
         b.pop("pending_change")
         b.get("review", {}).pop("passed", None)
-        b.update(state="ready", note="")
+        b.update(state="ready", note="", ready_at=time.time())
     store.change(project, "batches", bid, edit)

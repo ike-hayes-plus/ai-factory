@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import questions
+import records
 import store
 
 STRIKES = 3     # 同一个批次或需求连续被处置几次就不再自动重来，问用户
@@ -71,9 +72,21 @@ def stop(pids: list) -> None:
             time.sleep(0.1)
 
 
+def _stranded(project: Path) -> list[str]:
+    """停在做到一半、却没有作业在做的批次和需求（作业记了失败、还没来得及交还就断了）：退回去等着重新派。"""
+    active = {(j["kind"], j["target"]) for j in store.every(project, "jobs") if j["state"] in ("queued", "running")}
+    out = []
+    for doing, (kind, midway, back) in BACK.items():
+        for x in store.every(project, kind) if midway != back else []:
+            if x["state"] == midway and (doing, x["id"]) not in active:
+                store.change(project, kind, x["id"], {"state": back, "note": "上次做到一半断了，接着做"})
+                out.append(x["id"])
+    return out
+
+
 def sweep(project: Path) -> list[str]:
     """过一遍在跑的作业：进程没了的、超过时限的，连它起的进程一起结束干净，把活交还，等重新派。返回处置了哪些。"""
-    handled, boot = [], booted()
+    handled, boot = _stranded(project), booted()
     for j in store.every(project, "jobs"):
         if j["state"] not in ("queued", "running"):
             continue
@@ -90,7 +103,7 @@ def sweep(project: Path) -> list[str]:
         if j["state"] not in ("queued", "running"):     # 刚好在这会儿正常做完了
             continue
         stop([p for p in [j.get("pid"), *j.get("children", [])] if p] if not old else [])
-        why = f"{j['kind']} 作业{'进程没了' if gone else '超过时限没有动静'}（当时在：{j.get('doing', '还没开工')}），已结束干净"
+        why = f"{records.KINDS[j['kind']]}作业{'进程没了' if gone else '超过时限没有动静'}（当时在：{j.get('doing', '还没开工')}），已结束干净"
         store.change(project, "jobs", j["id"], {"state": "failed", "note": why, "ended": time.time(), "children": []})
         handled.append(j["id"])
         if j["kind"] not in BACK:       # 每日检查：没有要退回的东西，明天再做

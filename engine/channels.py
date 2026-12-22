@@ -98,33 +98,44 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, que
 
 
 @contextmanager
-def build(project: Path, job: str = "", heavy: bool = False):
+def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False):
     """heavy 是整批的构建和测试，又长又重：留一条通道不给它用，工单的不用排在它后面。
+    alone 是没过以后原样再跑的：等别的构建都跑完，占住全部通道独自跑，机器忙造成的超时和偶发失败不会再撞上一次。
     跑的期间拿着构件的共享锁：合入后命令换装到本机仓库（~/.m2 这类）的构件时，别的项目不会读到装了一半的。"""
     lanes = [store.HOME / f"channels/build-{i}.lock" for i in range(BUILD_LANES)]
     shared: list = []
 
+    def release(files: list) -> None:
+        for f in files:
+            f.close()
+        files.clear()
+
     def roomy() -> bool:
         """内存够、机器不过载，或者没有别的构建在跑。吃紧时再挤一个进去，两个都会慢，还会把测试拖到超时。"""
-        if resources.free_percent() > TIGHT and resources.load_percent() < OVERLOADED:
+        if not alone and resources.free_percent() > TIGHT and resources.load_percent() < OVERLOADED:
             return True
         others = [f for f in map(_grab, lanes) if f]        # 自己占着的那条再占不上；别的都占得上就是没人在跑
-        for f in others:
-            f.close()
-        return len(others) == len(lanes) - 1
+        empty = len(others) == len(lanes) - 1
+        if alone and empty:
+            shared.extend(others)       # 占到跑完，后来的进不来
+        else:
+            release(others)
+        return empty
 
     def ready() -> bool:
         if not roomy():
             return False
         got = _share(project)
-        shared.extend(got or [])
-        return got is not None
+        if got is None:
+            release(shared)
+            return False
+        shared.extend(got)
+        return True
     try:
         with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build") as lane:
             yield lane
     finally:
-        for f in shared:
-            f.close()
+        release(shared)
 
 
 def _share(project: Path) -> list | None:
@@ -150,11 +161,13 @@ def reading(project: Path, job: str = ""):
     told, since = 0.0, time.time()
     while (held := _share(project)) is None:
         if job and time.time() - told > 30:       # 等的时候报动静，不被看门狗当成失联；等的时间不算进会话的时限
-            store.change(project, "jobs", job, {"deadline": time.time() + 300, "waiting_since": since})
+            store.change(project, "jobs", job, lambda j: j.update(
+                deadline=time.time() + 300, waiting_since=j.get("waiting_since") or (time.time() if told else since)))      # 报动静的会把已经等的结掉
             told = time.time()
         time.sleep(POLL * 4)
     if job and told:
-        store.change(project, "jobs", job, lambda j: j.update(waiting_since=0, waited=j.get("waited", 0) + time.time() - since))
+        store.change(project, "jobs", job, lambda j: j.update(
+            waited=j.get("waited", 0) + (time.time() - j["waiting_since"] if j.get("waiting_since") else 0), waiting_since=0))
     try:
         yield
     finally:

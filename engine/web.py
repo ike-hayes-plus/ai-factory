@@ -1,6 +1,6 @@
 """页面（规格第 4 节）：提需求、待确认需求池、待决策问题池、进度和交付。只在本机开放。"""
+import hmac
 import json
-import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,23 +15,23 @@ import scheduler
 import store
 from stages import requirement
 
-PORT = int(os.environ.get("FACTORY_PORT") or 8765)      # 同一台机器上另开一份工厂时换个端口，和 FACTORY_HOME 一起用
+PORT = store.PORT
 
 
 def view(project: Path) -> dict:
     """页面要的全部内容。"""
     reqs, lines = store.every(project, "requirements"), resources.capacity()
     return {
-        "project": str(project), "paused": job.paused(), "lines": lines, "stopped": scheduler.overview(project),
+        "project": str(project), "paused": bool(job.service().get("paused")), "lines": lines, "stopped": scheduler.overview(project),
         "auto": bool((store.read_json(store.state(project) / "settings.json") or {}).get("auto_recommend")),
         "pending": [{k: r.get(k) for k in ("id", "title", "text", "clear", "unclear", "grants")} for r in reqs if r["state"] == "pending"],
         "scenarios": {r["id"]: (store.state(project) / "scenarios" / f"{r['id']}.md").read_text(encoding="utf-8") for r in reqs if r["state"] == "pending"},
-        "questions": [{k: q.get(k) for k in ("id", "title", "detail", "options", "recommend", "basis", "reason", "cost", "reversible", "costs_money",
+        "questions": [{k: q.get(k) for k in ("id", "title", "detail", "options", "recommend", "basis", "source", "reason", "cost", "reversible", "costs_money", "business",
                                              "batch", "requirement", "scope")} for q in questions.waiting(project)],
         "progress": records.progress(project, lines), "stats": records.summary(project),
         "withdrawable": [r["id"] for r in reqs if requirement.can_withdraw(project, r)],
         "delivered": [{"id": r["id"], "title": r.get("title", "")} for r in reqs if r["state"] == "delivered"],
-        "working": [{"id": j["id"], "kind": j["kind"], "target": j["target"], "doing": j.get("doing", ""), "quiet": round(time.time() - j.get("beat", time.time())),
+        "working": [{"id": j["id"], "kind": records.KINDS[j["kind"]], "target": j["target"], "doing": j.get("doing", ""), "quiet": round(time.time() - j.get("beat", time.time())),
                      "queueing": bool(j.get("waiting_since"))} for j in store.every(project, "jobs") if j["state"] == "running"],
     }
 
@@ -51,7 +51,7 @@ def act(project: Path, what: str, body: dict) -> None:
             raise ValueError("这个问题已经答过，或选项不对")
         questions.answer(project, q["id"], int(body["choice"]), str(body.get("note") or ""))
     elif what == "auto":
-        store.write_json(store.state(project) / "settings.json", {"auto_recommend": bool(body["on"])})
+        store.update(store.state(project) / "settings.json", lambda s: s.update(auto_recommend=bool(body["on"])))
     elif what == "pause":
         job.service(paused=bool(body["on"]))
     else:
@@ -77,6 +77,10 @@ class Handler(BaseHTTPRequestHandler):
         """只认本机地址访问：别的网站把自己的域名解析到 127.0.0.1（DNS 重绑定）也读不到状态。"""
         return self.headers.get("Host") in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
 
+    def _known(self) -> bool:
+        """带着口令才读得到状态、做得了操作：本机上的别的程序（开发写的测试、容器）不能替用户点确认。页面从 factory open 给的地址里拿到它。"""
+        return hmac.compare_digest((self.headers.get("X-Factory-Token") or "").encode(), store.token().encode())
+
     def do_GET(self) -> None:
         if not self._local():
             return self._send(403, b"{}")
@@ -84,6 +88,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/":
                 return self._send(200, Path(__file__).with_name("page.html").read_bytes(), "text/html")
             if self.path.startswith("/api/state"):
+                if not self._known():
+                    return self._send(401, b"{}")
                 name = self.path.partition("?project=")[2]
                 data = {"projects": [str(p) for p in scheduler.projects()], **view(self._project(unquote(name)))}
                 return self._send(200, json.dumps(data, ensure_ascii=False).encode())
@@ -96,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
         if (not self._local() or self.headers.get("Origin") not in (None, f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}")
                 or self.headers.get("Content-Type") != "application/json"):
             return self._send(403, b"{}")
+        if not self._known():
+            return self._send(401, b"{}")
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
             with scheduler.LOCK:

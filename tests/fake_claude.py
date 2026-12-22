@@ -50,6 +50,8 @@ for step in script[min(n, len(script)) - 1]:
         put(*rest.split(" ", 1), mode="a")
     elif cmd == "selftest":
         subprocess.run([sys.executable, str(Path(os.environ["SRC"]) / "engine/gate.py")], stdout=subprocess.DEVNULL)
+    elif cmd in ("delete", "move", "claim"):
+        subprocess.run([sys.executable, str(Path(os.environ["SRC"]) / "engine/gate.py"), cmd, *rest.split()], stdout=subprocess.DEVNULL)
     elif cmd == "say":          # 最后的回复
         final = rest
     elif cmd == "stop":
@@ -68,6 +70,11 @@ for step in script[min(n, len(script)) - 1]:
         put(str(other / path), text, mode="a")
         for args in (["add", "-A"], ["commit", "-qm", "别人的提交"], ["push", "-q", "origin", "main"]):
             subprocess.run(["git", "-C", str(other), *args], check=True)
+if role == "review" and final.startswith("{") and "checked" not in final:        # 剧本没写证据的，逐条引一段真有的
+    said = json.loads(final)
+    ids = re.findall(r"[\w-]+\.S?\d+", re.search(r"这次要逐条给证据的（checked）：(.*)", prompt)[1]) if "（checked）" in prompt else []
+    said["checked"] = [{"id": i, "file": "factory.toml:1", "quote": "[modules.app]"} for i in ids]
+    final = json.dumps(said, ensure_ascii=False)
 # 和真的命令行一样：接着同一个对话做时，报的是整个对话的累计用量
 sid = sys.argv[sys.argv.index("--resume") + 1] if resumed else f"s{os.getpid()}"
 with open(box / "sessions", "a") as f:

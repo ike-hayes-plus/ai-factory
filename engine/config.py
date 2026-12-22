@@ -1,44 +1,72 @@
 """读项目的 factory.toml：有哪些模块、模块间的依赖、各自的命令（规格 5.3）。"""
 import fnmatch
+import os
+import re
 import subprocess
 import tomllib
 from pathlib import Path
 
 
-MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构、评审、挑漏用强的，开发用省的（规格第 3 节）
+# 主目录下不许读的：凭据、登录信息、浏览器数据。~/.m2/settings.xml、~/.npmrc、~/.docker 构建要用，不在里面（结构 7.11 写着剩下的口子）
+SECRETS = (".ssh", ".aws", ".gnupg", ".azure", ".kube", ".config/gh", ".config/gcloud", ".claude", ".netrc", ".git-credentials",
+           "Library/Keychains", "Library/Cookies", "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
+           "Library/Safari")
+STARTUP = (".gitconfig", ".config/git", ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".profile", ".config/fish",
+           ".local/bin", "bin", "Library/LaunchAgents")       # 用户登录、开终端、跑 git 时会照着执行的位置：项目命令写得了就能逃出沙箱
+WRITABLE = ("Library", "go")        # 主目录下，除了点开头的，还有这几个是各种工具放缓存和数据的；其余的（文档、别的仓库）项目命令不许写
+# 引擎跑 git 都用这个：不执行项目的钩子。钩子放在工作间里的（core.hooksPath 写相对路径），开发改得了，引擎又在沙箱外
+GIT = ("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构、评审、挑漏用强的，开发用省的（结构 7.10）
 
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
        "ignore", "affected", "common_names", "together", "prebuild", "uses", "limits", "rules_files",
-       "remote", "env", "setup", "discover"}
+       "remote", "env", "setup", "discover", "containers", "read", "rules", "numbers", "defaults", "lookup", "interrupted"}
+STEPS = {"build", "test", "quick", "full"}        # 能几个模块合成一次调用的步骤
 USES = {"project", "version", "modules"}
+RULES = {"paths", "file", "for"}
+READERS = {"code", "review", "design"}         # 规则给谁看：写代码的、评审的、做设计的
+RULES_LONG = 6000       # 一份规则超过这么多字符就提醒精简：又长又全的，写代码的抓不住重点，每张工单都多花额度
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
-MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
+MODULE = {"path", "deps", "build", "test", "quick", "full", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
           "heavy_lint"}
 
 
 def committed(project: Path) -> dict:
     """主分支上已经提交的配置。用户改到一半、还没提交的不算，主目录停在别的分支上时那个分支的也不算：工作间从主分支拉，派活也按它。
     主分支叫什么写在配置里：先按主目录当前的读出名字，再读主分支上的。"""
-    show = lambda rev: subprocess.run(["git", "show", f"{rev}:factory.toml"], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    show = lambda rev: subprocess.run([*GIT, "show", f"{rev}:factory.toml"], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     p = show("HEAD")
     p = show(parse(p.stdout)["main"] if p.returncode == 0 else "main")      # 主目录停在没有配置的分支上：按默认的主分支名找
     if p.returncode != 0:
         raise ValueError(f"factory.toml 还没提交到主分支：{p.stderr.strip()[-200:]}")
     cfg = parse(p.stdout)
-    kind = lambda path: subprocess.run(["git", "cat-file", "-t", f"{cfg['main']}:{path}"], cwd=project, stdout=subprocess.PIPE,
+    kind = lambda path: subprocess.run([*GIT, "cat-file", "-t", f"{cfg['main']}:{path}"], cwd=project, stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, text=True).stdout.strip()
     if missing := [f"{n}（{m['path']}）" for n, m in cfg["modules"].items() if m["path"] and kind(m["path"]) != "tree"]:
         raise ValueError("factory.toml：这些模块的目录在主分支上不存在：" + "、".join(missing))
+    if missing := [v["file"] for v in cfg["rules"] if kind(v["file"]) != "blob"]:
+        raise ValueError("factory.toml：[[rules]] 写的这些规则文件在主分支上不存在：" + "、".join(missing))
     return cfg
 
 
-def load(root: Path) -> dict:
-    """读工作间（或测试里给的目录）里的配置。模块目录写错（不存在）的报出来：不然它的文件全变成不属于模块的，每批都问要不要验全部。"""
-    cfg = parse((Path(root) / "factory.toml").read_text(encoding="utf-8"))
+def load(root: Path, fresh: str = "") -> dict:
+    """读工作间（或测试里给的目录）里的配置。模块目录写错（不存在）的报出来：不然它的文件全变成不属于模块的，每批都问要不要验全部。
+    fresh 是需求确认时同意新加、还没写进 factory.toml 的模块：目录已经建出来的算上，写它的那张工单当场就验得到。"""
+    text = (Path(root) / "factory.toml").read_text(encoding="utf-8")
+    cfg = parse(text)
+    if fresh and set(tomllib.loads(fresh).get("modules", {})) - set(cfg["modules"]):
+        known, cfg = set(cfg["modules"]), parse(text + "\n" + fresh)
+        gone = {n for n, m in cfg["modules"].items() if n not in known and not (Path(root) / m["path"]).is_dir()}
+        cfg["modules"] = {n: {**m, "deps": [d for d in m["deps"] if d not in gone]} for n, m in cfg["modules"].items() if n not in gone}
     if missing := [f"{n}（{m['path']}）" for n, m in cfg["modules"].items() if m["path"] and not (Path(root) / m["path"]).is_dir()]:
         raise ValueError("factory.toml：这些模块的目录不存在：" + "、".join(missing))
     return cfg
+
+
+def folder(path) -> str:
+    """模块目录的统一写法：空、"." 是整个仓库，记成空串。"""
+    return "" if str(path).strip("/") in ("", ".") else str(path).strip("/")
 
 
 def parse(text: str) -> dict:
@@ -48,6 +76,12 @@ def parse(text: str) -> dict:
     except tomllib.TOMLDecodeError as e:
         raise ValueError(f"factory.toml 写得不对：{e}") from e
     problems = [f"不认识的配置项 {k}" for k in sorted(set(raw) - TOP)]
+    for table, keys in (("together", STEPS), ("models", set(MODELS)), ("defaults", MODULE - {"path", "deps"})):
+        if (extra := set(raw.get(table, {})) - keys):
+            problems.append(f"[{table}] 不认识的项：{'、'.join(sorted(extra))}，能写的：{'、'.join(sorted(keys))}")
+    if not all(isinstance(p, str) and p.strip() for p in raw.get("numbers", {}).values()):
+        problems.append("[numbers] 每项是 登记的文件或目录 = 编号前缀")
+    raw["modules"] = {n: {**raw.get("defaults", {}), **m} for n, m in raw.get("modules", {}).items()}
     for name, m in raw.get("modules", {}).items():
         problems += [f"模块 {name} 不认识的配置项 {k}" for k in sorted(set(m) - MODULE)]
         problems += [f"模块 {name} 没写 path"] if not m.get("path") else []
@@ -59,13 +93,16 @@ def parse(text: str) -> dict:
     for u in raw.get("uses", []):
         if isinstance(u, dict) and (bad := set(u.get("modules", [])) - set(raw.get("modules", {}))):
             problems.append(f"[[uses]] 的 modules 里有没声明的模块：{'、'.join(sorted(bad))}")
+    for v in raw.get("rules", []):
+        if (not isinstance(v, dict) or not v.get("paths") or not v.get("file") or set(v) - RULES or not isinstance(v.get("for", []), list)
+                or set(v.get("for", [])) - READERS):
+            problems.append("[[rules]] 每项写 paths（改到哪些路径）、file（规则文件），可选 for（给谁看：code、review、design，默认前两个）")
     if extra := set(raw.get("limits", {})) - LIMITS:
         problems.append(f"[limits] 不认识的项：{'、'.join(sorted(extra))}，能写的：{'、'.join(sorted(LIMITS))}")
     if problems:
         raise ValueError("factory.toml：" + "；".join(problems))
-    whole = lambda path: "" if path.strip("/") in ("", ".") else path.strip("/")       # "." 是整个仓库
-    modules = {name: {"path": whole(m["path"]), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
-                      "test": m.get("test", ""), "quick": m.get("quick", ""), "lint": m.get("lint", ""),
+    modules = {name: {"path": folder(m["path"]), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
+                      "test": m.get("test", ""), "quick": m.get("quick", ""), "full": m.get("full", ""), "lint": m.get("lint", ""),
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
                       "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
                       "inputs": [str(p) for p in m.get("inputs", [])], "sync": str(m.get("sync", "")),
@@ -82,15 +119,19 @@ def parse(text: str) -> dict:
             "run": raw.get("run", ""), "push": bool(raw.get("push", False)), "after_merge": raw.get("after_merge", ""),
             "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", ""), "runtime": raw.get("runtime", ""), "docs_index": str(raw.get("docs_index", "")),
             "ignore": [str(p) for p in raw.get("ignore", [])], "affected": str(raw.get("affected", "")),
+            "interrupted": [str(w) for w in raw.get("interrupted", []) if str(w).strip()],
             "common_names": [str(w) for w in raw.get("common_names", [])],
-            "together": {k: str(v) for k, v in raw.get("together", {}).items() if k in ("build", "quick", "test") and v},
+            "together": {k: str(v) for k, v in raw.get("together", {}).items() if v},
             "prebuild": bool(raw.get("prebuild", True)),
             "uses": [{"project": str(u["project"]), "version": str(u.get("version", "")), "modules": [str(m) for m in u.get("modules", [])]}
                      for u in raw.get("uses", []) if isinstance(u, dict) and u.get("project")],
             "limits": {k: int(v) for k, v in raw.get("limits", {}).items()},
             "rules_files": [str(p) for p in raw.get("rules_files", [])],
+            "numbers": {str(p).strip("/"): str(v) for p, v in raw.get("numbers", {}).items()},
+            "read": [str(p) for p in raw.get("read", [])],
+            "rules": [{"paths": [str(p) for p in v["paths"]], "file": str(v["file"]), "for": list(v.get("for") or ("code", "review"))} for v in raw.get("rules", [])],
             "remote": str(raw.get("remote", "origin")), "env": {str(k): str(v) for k, v in raw.get("env", {}).items()},
-            "setup": str(raw.get("setup", "")), "discover": str(raw.get("discover", "")),
+            "setup": str(raw.get("setup", "")), "containers": bool(raw.get("containers", False)), "discover": str(raw.get("discover", "")), "lookup": str(raw.get("lookup", "")),
             "not_secret": [str(p) for p in raw.get("not_secret", [])]}
 
 
@@ -125,6 +166,37 @@ OWN = ("factory.toml", ".gitignore")       # 工厂自己的配置（命令变�
 def matches(path: str, patterns) -> bool:
     """路径落在这些目录里，或合这些通配符（* 不跨目录，** 跨任意层）。"""
     return any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") or _glob(path.split("/"), p.split("/")) for p in patterns)
+
+
+def idle(cfg: dict, files: list[str]) -> list[str]:
+    """配置里写了、主分支上却一个文件都对不上的路径：多半写错了，保护和规则其实没生效。"""
+    said = [("protected", p) for p in cfg["protected"]] + [("ignore", p) for p in cfg["ignore"]] + [("not_secret", p) for p in cfg["not_secret"]]
+    said += [(f"模块 {n} 的 {k}", p) for n, m in cfg["modules"].items() for k in ("inputs", "sync_files") for p in m[k]]
+    said += [("[[rules]] 的 paths", p) for v in cfg["rules"] for p in v["paths"]] + [("[[rules]] 的 file", v["file"]) for v in cfg["rules"]]
+    said += [("[numbers]", p) for p in cfg["numbers"]] + [("rules_files", p) for p in cfg["rules_files"]]
+    return [f"{where}：{p}" for where, p in dict.fromkeys(said) if not any(matches(f, [p]) for f in files)]
+
+
+def reaches(allowed, patterns, files) -> bool:
+    """允许改的路径（文件或目录）里，会不会改到合这些通配符的文件。files 是已有的文件。目录里有这种文件、或通配符写明了管这个目录的算会；
+    目录里还没有代码（空的、只有说明文档），不知道会写什么，通配符可能落在里面的都算会。"""
+    def folder(p: str) -> str:      # 通配符前面写死的目录
+        head = re.split(r"[*?\[]", p)[0]
+        return p.rstrip("/") if head == p else head.rpartition("/")[0]
+    fixed, known = [folder(p) for p in patterns], set(files)
+    for a in ("" if a.strip("/") == "." else a.strip("/") for a in allowed):
+        if matches(a, patterns):
+            return True
+        if a in known:
+            continue
+        under = [f for f in files if not a or f.startswith(a + "/")]
+        if any(matches(f, patterns) for f in under) or any(f and (not a or f.startswith(a + "/")) for f in fixed):
+            return True
+        if not under and "." in a.rsplit("/", 1)[-1]:       # 还没建的文件：只看它自己合不合
+            continue
+        if any(f and (a == f or a.startswith(f + "/")) for f in fixed) or "" in fixed and not [f for f in under if not f.lower().endswith(DOCS)]:
+            return True
+    return False
 
 
 def _glob(parts: list[str], pattern: list[str]) -> bool:
@@ -169,13 +241,12 @@ def compare(cfg: dict, found) -> list[str]:
     只按目录对：名字可以不同。只报不改：抄错了指纹和上下游跟着错，改不改由用户定。"""
     if not isinstance(found, dict) or not all(isinstance(v, dict) for v in found.values()):
         return ["discover 的输出不是 {模块名: {path, deps}}"]
-    whole = lambda p: "" if str(p).strip("/") in ("", ".") else str(p).strip("/")
     mine = {m["path"]: n for n, m in cfg["modules"].items()}
-    theirs = {whole(v.get("path", "")): k for k, v in found.items()}
+    theirs = {folder(v.get("path", "")): k for k, v in found.items()}
     out = [f"构建工具有模块 {theirs[p]}（{p or '.'}），factory.toml 里没有" for p in sorted(set(theirs) - set(mine))]
     out += [f"factory.toml 的模块 {mine[p]}（{p or '.'}），构建工具里没有" for p in sorted(set(mine) - set(theirs))]
     for p in sorted(set(mine) & set(theirs)):
-        said = {mine.get(whole(found[d].get("path", "")), d) for d in found[theirs[p]].get("deps", []) if d in found}
+        said = {mine.get(folder(found[d].get("path", "")), d) for d in found[theirs[p]].get("deps", []) if d in found}
         if said != set(cfg["modules"][mine[p]]["deps"]):
             out.append(f"模块 {mine[p]} 的依赖：factory.toml 写的是 {sorted(cfg['modules'][mine[p]]['deps'])}，构建工具说的是 {sorted(said)}")
     return out
@@ -188,6 +259,20 @@ def producers(project: Path, cfg: dict | None = None) -> list[Path]:
     except (OSError, ValueError):
         cfg = {"uses": []}
     return [Path(project).resolve()] + [(Path(project) / u["project"]).resolve() for u in cfg["uses"]]
+
+
+def readable(project: Path, cfg: dict) -> list[str]:
+    """会话在工作间以外还能读的目录（read）：依赖的平台的文档、解开的依赖源码这类，返回真实路径。
+    会读到凭据、工厂状态目录或磁盘根的不许声明：目录里的东西会话都搜得到，写宽了等于没有护栏。"""
+    out, home = [], os.path.realpath(Path.home())
+    inside = lambda child, parent: child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+    for p in cfg["read"]:
+        real = os.path.realpath(Path(project) / Path(p).expanduser())
+        closed = [os.path.join(home, s) for s in SECRETS]
+        if inside(home, real) or any(inside(real, c) or inside(c, real) for c in closed) or ".factory" in real.split(os.sep) or os.path.isdir(os.path.join(real, ".factory")):
+            raise ValueError(f"factory.toml：read 里的 {p} 会让会话读到凭据或工厂的状态目录，写到具体的资料目录")
+        out.append(real)
+    return out
 
 
 def used(project: Path, cfg: dict) -> list[dict]:
@@ -215,7 +300,7 @@ def overview(cfg: dict, roles: bool = False, focus=()) -> str:
     if rest := [n for n in cfg["modules"] if n not in near]:
         lines.append(f"- 其余 {len(rest)} 个模块（和这次的需求不相邻，要看再查 factory.toml）：{'、'.join(rest)}")
     index = cfg.get("docs_index")
-    return "项目的模块：\n" + "\n".join(lines) + (f"\n\n文档索引在 {index}：先读它，只读和这次有关的章节，不通读文档" if index else "")
+    return "项目的模块：\n" + "\n".join(lines) + (f"\n\n文档索引在 {index}" if index else "")
 
 
 def owner(cfg: dict, path: str) -> str | None:

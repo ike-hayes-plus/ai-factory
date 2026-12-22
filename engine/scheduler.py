@@ -76,7 +76,7 @@ def _push_again(project: Path) -> None:
 
 def _notify(project: Path) -> None:
     """有新的事等用户（待决定的问题、待确认的需求）：运行用户配的通知命令，说的话在 FACTORY_MESSAGE 里。同一件事只说一次；没配就不通知。"""
-    needs = {q["id"]: q["title"] for q in questions.waiting(project)}
+    needs = {q["id"]: q["title"] for q in questions.waiting(project) if not q.get("retry_at")}      # 还会自己重试的先不打扰
     needs |= {r["id"]: f"需求待确认：{r.get('title', '')}" for r in store.every(project, "requirements") if r["state"] == "pending"}
     told = store.state(project) / "notified.json"
     known = set(store.read_json(told) or [])
@@ -101,13 +101,16 @@ def _daily_due(project: Path) -> str:
     """今天该不该做每日检查：一天最多一次，主分支比上次检查时变过才做。该做返回今天的日期。"""
     f, today = store.state(project) / "daily.json", time.strftime("%Y-%m-%d")
     last = store.read_json(f)
-    if last and last["date"] == today or any(q.get("daily") for q in questions.waiting(project)):      # 等用户定范围的，答了再查
+    if last and last.get("date") == today or any(q.get("daily") for q in questions.waiting(project)):      # 等用户定范围的，答了再查
         return ""
     cfg = config.committed(project)
     head = git.sh(project, "rev-parse", cfg["main"])[1]
     git.hide_state(project)
     used = {u["name"]: u["stamp"] for u in config.used(project, cfg)}
-    store.write_json(f, {**(last or {"head": head, "ok_head": head, "used": used, "ok_used": used}), "date": today})        # 头一回只记下现在的样子，算通过过，从明天起检查
+    first = {"head": head, "ok_head": head, "used": used, "ok_used": used}
+    store.update(f, lambda d: d.update({**first, **d, "date": today}))        # 头一回只记下现在的样子，算通过过，从明天起检查
+    if last and last.get("whole"):      # 用户要把主分支完整验一遍（factory verify）
+        return today
     # 主分支变过，或用的别的项目装出了新构件（那边改坏了这边，这边自己的门禁查不出来）
     return today if last and (head != last.get("head") or used != last.get("used", used)) else ""
 
@@ -136,9 +139,9 @@ def _overlaps(project: Path, target: str, running: set[str]) -> bool:
 
 
 def ready(project: Path) -> str:
-    """项目能不能派活：factory.toml 要已经提交到主分支、读得通，状态文件都读得出来。不能的返回原因。"""
+    """项目能不能派活：factory.toml 要已经提交到主分支、读得通、声明的外部资料目录不越界，状态文件都读得出来。不能的返回原因。"""
     try:
-        config.committed(project)
+        config.readable(project, config.committed(project))
     except (OSError, ValueError) as e:
         return f"factory.toml 读不通（看的是主分支上提交的；工作间从主分支拉，里面没有它就开不了工）：{e}"
     bad = store.broken(project)
@@ -159,12 +162,14 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     if not tidied.is_file() or tidied.read_text().strip() != time.strftime("%Y-%m-%d"):
         store.tidy(project)
         store.write_text(tidied, time.strftime("%Y-%m-%d"))
+    questions.mend(project, {j["target"] for j in store.every(project, "jobs") if j["state"] in ("queued", "running")})
     if not job.paused():        # 暂停时不替用户答问题：答完的批次会在恢复前就被放开
         questions.auto(project)
+        questions.retry(project)
     _notify(project)
     _push_again(project)
     jobs = [j for j in store.every(project, "jobs") if j["state"] in ("queued", "running")]
-    if job.paused() or any(q["scope"] == "global" for q in questions.waiting(project)):
+    if job.paused() or questions.stopping(project):
         return []           # 暂停了、花费到上限了，或环境、额度有问题：不派新活
     busy = {(j["kind"], j["target"]) for j in jobs}
     wanted = [w for w in _wanted(project) if w not in busy]
@@ -196,7 +201,7 @@ def overview(project: Path) -> dict:
     """是不是整体停下了；停下了的话，答哪个问题能放开最多批次。"""
     batches = [b for b in store.every(project, "batches") if b["state"] not in ("delivered", "withdrawn")]
     asked = questions.waiting(project)
-    world = [q for q in asked if q["scope"] == "global"]
+    world = questions.stopping(project)
     if world:
         return {"stopped": True, "why": f"环境或额度有问题，全部停下了：{world[0]['title']}", "answer_first": world[0]["id"]}
     if spent := records.over_budget():

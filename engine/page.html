@@ -47,7 +47,7 @@
   <header>
     <h1>软件工厂</h1>
     <select id="project" title="项目"></select>
-    <label class="inline" title="打开后，待决策问题自动按推荐处理：同一批最多 2 次；撤不回的、要花钱的仍然等你"><input type="checkbox" id="auto"> 我不在，按推荐定</label>
+    <label class="inline" title="打开后，待决策问题自动按推荐处理：同一个问题最多 2 次；撤不回的、要花钱的、影响业务结果而项目文档没写的，仍然等你"><input type="checkbox" id="auto"> 我不在，按推荐定</label>
     <button class="plain" id="pause"></button>
   </header>
   <div id="banner"></div>
@@ -79,7 +79,6 @@ const $ = id => document.getElementById(id);
 const STATES = { new: "等分析", analyzing: "分析中", pending: "待确认", confirmed: "等设计", designing: "设计中", running: "进行中", checking: "整体检查",
                  delivered: "已交付", held: "等你决定", waiting: "未就绪", ready: "就绪" };
 const TICKETS = { done: "完成", doing: "正在做", todo: "未开始", held: "搁置中" };
-const KINDS = { requirement: "需求", design: "设计", batch: "批次", apply: "落实决定", check: "整体检查", daily: "每日检查" };
 let project = "", shown = {};
 
 // 只用 textContent 往页面上放内容：模型写的文字不会被当成网页代码
@@ -112,8 +111,11 @@ function table(heads, rows) {
   });
   return t;
 }
+// 口令从 factory open 打开的地址里来（# 后面），存进浏览器，地址栏里抹掉
+if (location.hash.length > 1) { localStorage.setItem("factory-token", location.hash.slice(1)); history.replaceState(null, "", "/"); }
+const auth = { "X-Factory-Token": localStorage.getItem("factory-token") || "" };
 async function post(what, body) {
-  const r = await fetch("/api/" + what, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project, ...body }) });
+  const r = await fetch("/api/" + what, { method: "POST", headers: { "Content-Type": "application/json", ...auth }, body: JSON.stringify({ project, ...body }) });
   $("error").textContent = r.ok ? "" : ((await r.json()).error || "没有成功");
   if (r.ok) { shown = {}; refresh(); }
   return r.ok;
@@ -158,6 +160,7 @@ function questionCard(q, first) {
   if (q.id === first) title.append(el("span", "先答这个", "tag hot"));
   if (!q.reversible) title.append(el("span", "定了撤不回", "tag hot"));
   if (q.costs_money) title.append(el("span", "要花钱", "tag hot"));
+  if (q.business) title.append(el("span", "影响业务结果", "tag hot"));
   card.append(title, el("p", q.detail));
   q.options.forEach((o, i) => {
     const label = el("label"), radio = el("input");
@@ -169,7 +172,7 @@ function questionCard(q, first) {
     if (i === q.recommend) label.append(el("span", "推荐", "tag good"));
     card.append(label);
   });
-  card.append(el("div", `推荐理由：${q.reason}　依据：${q.basis}　代价：${q.cost}`, "soft"));
+  card.append(el("div", `推荐理由：${q.reason}　依据：${q.basis}${q.source && q.basis === "项目已有文档" ? `（${q.source.file}：“${q.source.quote}”）` : ""}　代价：${q.cost}`, "soft"));
   const note = el("input");
   note.type = "text";
   note.placeholder = "补充说明（可不填）";
@@ -182,7 +185,8 @@ function questionCard(q, first) {
 }
 
 async function refresh() {
-  const r = await fetch("/api/state?project=" + encodeURIComponent(project));
+  const r = await fetch("/api/state?project=" + encodeURIComponent(project), { headers: auth });
+  if (r.status === 401) { $("error").textContent = "这个地址没有带口令：在终端里运行 factory open 打开页面"; return; }
   const s = await r.json();
   if (!r.ok) { $("error").textContent = s.error; return; }
   project = s.project;
@@ -209,7 +213,7 @@ async function refresh() {
   $("tickets").replaceChildren(table(["批次", "工单", "状态"], s.progress.batches.filter(b => b.state !== "delivered")
     .flatMap(b => b.tickets.map(t => [`${b.id} ${b.title}`, `${t.id} ${t.title}`, TICKETS[t.status]]))));
   $("working").replaceChildren(s.working.length
-    ? table(["作业", "在做什么", "状态"], s.working.map(w => [`${KINDS[w.kind]} ${w.target}`, w.doing, w.queueing ? "在排队，已让出名额" : `${w.quiet} 秒前有动静`]))
+    ? table(["作业", "在做什么", "状态"], s.working.map(w => [`${w.kind} ${w.target}`, w.doing, w.queueing ? "在排队，已让出名额" : `${w.quiet} 秒前有动静`]))
     : el("p", "现在没有在跑的", "soft"));
   const withdraw = id => {
     if (!s.withdrawable.includes(id)) return "";
