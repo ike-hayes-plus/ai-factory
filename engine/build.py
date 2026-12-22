@@ -259,7 +259,8 @@ def runtime(cfg: dict, wt: Path) -> str:
 def fingerprint(wt: Path, cfg: dict, name: str, kind: str, changed=()) -> str:
     """模块内容、这条命令和运行环境；快测按改动挑着跑，要验的改动也算进去：同样的内容换了一批改动要验，不能拿上一批的结果跳过。"""
     picked = "".join(f"{f}\n" for f in sorted(changed)) if kind == "quick" else ""
-    return hashlib.sha256(f"{content(wt, cfg, name)}\n{cfg['modules'][name][kind]}\n{picked}\n{runtime(cfg, wt)}".encode()).hexdigest()[:32]
+    together = cfg.get("together", {}).get(kind, "")
+    return hashlib.sha256(f"{content(wt, cfg, name)}\n{cfg['modules'][name][kind]}\n{together}\n{picked}\n{runtime(cfg, wt)}".encode()).hexdigest()[:32]
 
 
 def _products(wt: Path) -> Path:
@@ -267,9 +268,13 @@ def _products(wt: Path) -> Path:
     return Path(_git(wt, "rev-parse", "--path-format=absolute", "--git-dir").strip()) / "factory-built.json"
 
 
-def _passed(project: Path, wt: Path, cfg: dict, name: str, kind: str, changed) -> bool:
+UPSTREAM = "~upstream"      # 只为下游构建的产物（项目可能跳过了检查插件）：要验它自己时得重新构建
+
+
+def _passed(project: Path, wt: Path, cfg: dict, name: str, kind: str, changed, upstream: bool = False) -> bool:
     if kind == "build":
-        return (store.read_json(_products(wt)) or {}).get(name) == fingerprint(wt, cfg, name, kind)
+        fp, built = fingerprint(wt, cfg, name, kind), (store.read_json(_products(wt)) or {}).get(name)
+        return built == fp or upstream and built == fp + UPSTREAM
     done = lambda k: bool((store.read_json(store.state(project) / "build" / f"{name}-{k}-{fingerprint(wt, cfg, name, k, changed)}.json") or {}).get("ok"))
     return done(kind) or kind == "quick" and done("test")       # 整套测试过了的内容，快测不用再跑
 
@@ -310,32 +315,117 @@ def _lost_text(lost: list[str]) -> str:
             + "\n工单没写明这些旧测试要变：不许为了过门禁削弱已有的测试，恢复它们，改代码让它们通过")
 
 
+def _seen(cfg: dict, name: str, kind: str, changed) -> set[str]:
+    """快测只拿这个模块看得到的改动（它自己的、上游的、不属于模块的）：别的模块的改动不该让它重跑。"""
+    if kind != "quick":
+        return set(changed)
+    seen = {name} | config.upstream(cfg, {name})
+    return {f for f in changed if config.users(cfg, f) & seen or config.shared(cfg, f)}
+
+
+def _skip(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, changed, allow, upstream: bool):
+    """内容没变、上次通过的：返回跳过的结果；不能跳过的返回 None。"""
+    if not _passed(project, wt, cfg, name, kind, changed, upstream):
+        return None
+    fp = fingerprint(wt, cfg, name, kind, changed)
+    stored = (store.read_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json") or {}).get("cases") or {}
+    if lost := (_lost(project, name, stored, allow) if stored else []):      # 同样的内容上次过了，可这回的工单没写明要改这些测试：照样拦
+        return False, _lost_text(lost), True, False
+    records.add(project, step=kind, module=name, job=job, ok=True, skipped=True, seconds=0, wait_seconds=0)
+    return True, "", True, False
+
+
+def _settle(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, changed, allow, baseline: bool, upstream: bool,
+            ok: bool, text: str, started: float, fp: str, seconds: int, wait: int, timed_out: bool, retry: bool, together: bool = False):
+    """一个模块跑完以后：比测试用例、记账、记通过。返回 (通过, 输出)。"""
+    cases = _cases(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started) if kind in ("test", "quick") else {}
+    if baseline and kind == "test" and cases:
+        store.write_json(_baseline(project, name), cases)
+    if ok and cases and (lost := _lost(project, name, cases, allow)):
+        ok, text = False, text + "\n\n" + _lost_text(lost)
+    # 命令自己往模块里写了 git 不忽略的文件：下次指纹对不上，同样的代码每次都白跑。记下来，报表里提示项目把生成物加进 .gitignore
+    dirtied = fingerprint(wt, cfg, name, kind, changed) != fp
+    records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=wait,
+                dirtied=dirtied, timed_out=timed_out, fingerprint=fp, retry=retry, **({"together": True} if together else {}))
+    if ok and kind == "build":
+        store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp + (UPSTREAM if upstream else "")})
+    elif ok:
+        store.write_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json",
+                         {"ok": True, "at": store.now(), "job": job, "seconds": seconds, **({"cases": cases} if cases else {})})
+    return ok, text
+
+
+FAILED_LINE = re.compile(r"^FACTORY-FAILED (\S+)\s*$", re.M)
+
+
+def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, job: str = "", *, heavy: bool = False, changed=(),
+             allow=(), baseline: bool = False, upstream=frozenset()) -> dict[str, tuple[bool, str, bool, bool]]:
+    """几个模块的同一步合成一次调用（项目配的 together 命令：mvn -pl、gradle、pnpm --filter、cargo -p、go test 这类），
+    省掉每个模块各起一次工具的开销。命令在工作间根目录跑，模块在 FACTORY_MODULES（按依赖排好）、目录在 FACTORY_PATHS，
+    只为下游构建的在 FACTORY_UPSTREAM。返回能定下来的模块的结果，没在里面的由调用方逐个跑：
+    全过的都算过；没过的，命令在输出里用 FACTORY-FAILED <模块> 说是哪几个，那几个算没过，别的这回不算数（输出是开发写的代码打的，
+    “过了”不能听它说）；说不出是哪个、超时的，全部逐个重跑。"""
+    results, todo = {}, []
+    for n in names:
+        seen = _seen(cfg, n, kind, changed)
+        if (hit := _skip(project, wt, cfg, n, kind, job, seen, allow, n in upstream)) is not None:
+            results[n] = hit
+        else:
+            todo.append(n)
+    if len(todo) < 2:
+        return results
+    picked = {n: _seen(cfg, n, kind, changed) for n in todo}
+    fps = {n: fingerprint(wt, cfg, n, kind, picked[n]) for n in todo}
+    queued = time.time()
+    limit = sum(cfg["modules"][n]["limit"] or records.limit(project, kind, n) for n in todo)
+    log = store.state(project) / "logs" / f"{kind}-together-{job or 'manual'}.log"
+    listing = log.with_suffix(".changed")
+    store.write_text(listing, "".join(f"{f}\n" for f in sorted(set().union(*picked.values()))))
+    env = {**os.environ, "FACTORY_MODULES": " ".join(todo), "FACTORY_PATHS": " ".join(cfg["modules"][n]["path"] or "." for n in todo),
+           "FACTORY_UPSTREAM": " ".join(n for n in todo if n in upstream), "FACTORY_WORKTREE": wt.name, "FACTORY_ROOT": str(wt),
+           "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES)),
+           **({"FACTORY_CHANGED": str(listing)} if kind == "quick" else {})}
+    if kind == "build":
+        store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k not in todo})
+    with channels.build(project, job, heavy) as lane:
+        env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)
+        started = time.time()
+        code, seconds, timed_out = execute(project, job, cfg["together"][kind], wt, env, limit, log, own=wt, heavy=heavy)
+        forget(wt)
+    text = log.read_text(encoding="utf-8", errors="replace")
+    if code == BROKEN or code in (126, 127) and _missing(cfg["together"][kind], wt, env):
+        raise questions.Stuck(f"几个模块一起跑的{LABEL[kind]}命令报告环境坏了，不是代码的问题：\n{text[-1500:]}", scope="global")
+    failed = set(FAILED_LINE.findall(text)) & set(todo) if code != 0 and not timed_out else set()
+    share, wait = round(seconds / len(todo)), round(started - queued)
+    if code == 0 and not timed_out:
+        for n in todo:
+            results[n] = (*_settle(project, wt, cfg, n, kind, job, picked[n], allow, baseline, n in upstream, True, text, started, fps[n],
+                                   share, wait, False, False, together=True), False, False)
+    for n in failed:
+        results[n] = (*_settle(project, wt, cfg, n, kind, job, picked[n], allow, baseline, n in upstream, False, text, started, fps[n],
+                               share, wait, False, False, together=True), False, False)
+    return results
+
+
 def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "", *, heavy: bool = False, changed=(),
-        retry: bool = False, allow=(), baseline: bool = False) -> tuple[bool, str, bool, bool]:
+        retry: bool = False, allow=(), baseline: bool = False, upstream: bool = False) -> tuple[bool, str, bool, bool]:
     """跑一个模块的构建（build）、整套测试（test）、工单用的快测（quick）或静态检查（lint）。返回 (通过, 输出, 是不是跳过的, 是不是超时停掉的)。
     FACTORY_FINGERPRINT 是这个模块连同上游内容和这条命令的指纹：别的工作间构建过同样内容的，构建命令可以按它取回产物，不用重编。
     heavy 是整批的：只用一部分构建通道、降低优先级，给工单的让路。changed 是这次要验的改动，命令从 FACTORY_CHANGED 指的文件里读得到；
     同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。retry 是有意原样再跑（超时、不稳定），报表不算白跑。命令报告环境坏了的抛出 Stuck：让谁改代码都没用，全部停下等用户处理。
     模块配了测试报告（reports）的，测试跑完比用例：原来通过的用例少了或被跳过，算没过（allow 是工单写明要改的旧测试）；
     baseline 是每日检查在主分支上跑的，整套测试的用例记成以后比的依据。"""
-    if kind == "quick":     # 只留这个模块看得到的改动（它自己的、上游的、不属于模块的）：别的模块的改动不该让它重跑
-        seen = {name} | config.upstream(cfg, {name})
-        changed = {f for f in changed if config.users(cfg, f) & seen or config.shared(cfg, f)}
+    changed = _seen(cfg, name, kind, changed)
+    if (hit := _skip(project, wt, cfg, name, kind, job, changed, allow, upstream)) is not None:
+        return hit
     fp = fingerprint(wt, cfg, name, kind, changed)
-    if _passed(project, wt, cfg, name, kind, changed):
-        stored = (store.read_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json") or {}).get("cases") or {}
-        lost = _lost(project, name, stored, allow) if stored else []
-        if lost:       # 同样的内容上次过了，可这回的工单没写明要改这些测试：照样拦
-            return False, _lost_text(lost), True, False
-        records.add(project, step=kind, module=name, job=job, ok=True, skipped=True, seconds=0, wait_seconds=0)
-        return True, "", True, False
     queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
     log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
     listing, failed = log.with_suffix(".changed"), log.with_suffix(".failed")
     store.write_text(listing, "".join(f"{f}\n" for f in sorted(changed)))
     # 只有快测拿改动清单：整套测试（test）要跑全，它的通过记录是每日兜底跳过的依据，按改动挑着跑的话兜底就失效了
     env = {**os.environ, "FACTORY_FINGERPRINT": fp, "FACTORY_WORKTREE": wt.name, "FACTORY_MODULE": name, "FACTORY_ROOT": str(wt),
-           "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES)),
+           "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES)), "FACTORY_ROLE": "upstream" if upstream else "verify",
            **({"FACTORY_CHANGED": str(listing)} if kind == "quick" else {}),
            **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
     if kind == "build":     # 构建到一半没过，产物可能半新半旧：先作废记录，成功了再记
@@ -346,23 +436,10 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
         code, seconds, timed_out = execute(project, job, cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env, limit, log,
                                            own=wt, heavy=heavy)
         forget(wt)
-    ok = code == 0
     text = log.read_text(encoding="utf-8", errors="replace")
-    cases = _cases(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started) if kind in ("test", "quick") else {}
-    if baseline and kind == "test" and cases:
-        store.write_json(_baseline(project, name), cases)
-    if ok and cases and (lost := _lost(project, name, cases, allow)):
-        ok, text = False, text + "\n\n" + _lost_text(lost)
+    ok, text = _settle(project, wt, cfg, name, kind, job, changed, allow, baseline, upstream, code == 0, text, started, fp,
+                       seconds, round(started - queued), timed_out, retry)
     failed.unlink(missing_ok=True) if ok else shutil.copy(log, failed)
-    # 命令自己往模块里写了 git 不忽略的文件：下次指纹对不上，同样的代码每次都白跑。记下来，报表里提示项目把生成物加进 .gitignore
-    dirtied = fingerprint(wt, cfg, name, kind, changed) != fp
-    records.add(project, step=kind, module=name, job=job, ok=ok, skipped=False, seconds=seconds, wait_seconds=round(started - queued),
-                dirtied=dirtied, timed_out=timed_out, fingerprint=fp, retry=retry)
-    if ok and kind == "build":
-        store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp})
-    elif ok:
-        store.write_json(store.state(project) / "build" / f"{name}-{kind}-{fp}.json",
-                         {"ok": True, "at": store.now(), "job": job, "seconds": seconds, **({"cases": cases} if cases else {})})
     if code == BROKEN or code in (126, 127) and _missing(cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env):
         raise questions.Stuck(f"模块 {name} 的{LABEL[kind]}命令报告环境坏了，不是代码的问题：\n{text[-1500:]}", scope="global")
     return ok, text, False, timed_out

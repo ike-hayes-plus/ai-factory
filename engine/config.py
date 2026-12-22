@@ -9,7 +9,7 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
-       "ignore", "affected", "common_names"}
+       "ignore", "affected", "common_names", "together", "prebuild"}
 MODULE = {"path", "deps", "build", "test", "quick", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files"}
 
 
@@ -61,6 +61,8 @@ def parse(text: str) -> dict:
             "protected": [str(p) for p in raw.get("protected", [])], "scope": raw.get("scope", ""), "runtime": raw.get("runtime", ""), "docs_index": str(raw.get("docs_index", "")),
             "ignore": [str(p) for p in raw.get("ignore", [])], "affected": str(raw.get("affected", "")),
             "common_names": [str(w) for w in raw.get("common_names", [])],
+            "together": {k: str(v) for k, v in raw.get("together", {}).items() if k in ("build", "quick", "test") and v},
+            "prebuild": bool(raw.get("prebuild", True)),
             "not_secret": [str(p) for p in raw.get("not_secret", [])]}
 
 

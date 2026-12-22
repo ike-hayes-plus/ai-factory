@@ -707,6 +707,46 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual((ok, made), (True, []))
         self.assertFalse(gate.check(self.repo, self.repo, files, allowed=["app/"] + made)[0])
 
+    def test_together_one_call(self):
+        """配了一次跑几个模块的命令（together）：连着的同一步合成一次调用，各模块分别记通过；
+        没过时命令用 FACTORY-FAILED 说是哪个，那个算没过；说不清的逐个重跑。"""
+        (self.repo / "lib").mkdir()
+        (self.repo / "lib/a.txt").write_text("库\n")
+        self.configure(TOML.replace('push = true', 'push = true\n[together]\nbuild = \'echo "$FACTORY_MODULES" >> "$BOX/many"; '
+                                    'test ! -e "$BOX/bad" || { echo "FACTORY-FAILED $(cat "$BOX/bad")"; exit 1; }\'\n')
+                       + 'build = \'echo app >> "$BOX/builds"\'\ndeps = ["lib"]\n\n[modules.lib]\npath = "lib"\nbuild = \'echo lib >> "$BOX/builds"\'\ntest = "true"\n')
+        engine_git.hide_state(self.repo)
+        (self.repo / "lib/a.txt").write_text("库改了\n")
+        self.assertTrue(gate.check(self.repo, self.repo, {"lib/a.txt"})[0])
+        self.assertEqual((self.lines("many"), self.lines("builds")), (["lib app"], []))
+        self.assertTrue(gate.check(self.repo, self.repo, {"lib/a.txt"})[0])           # 内容没变：都跳过
+        self.assertEqual(self.lines("many"), ["lib app"])
+        (self.repo / "lib/a.txt").write_text("又改了\n")
+        (self.box / "bad").write_text("lib")
+        ok, text = gate.check(self.repo, self.repo, {"lib/a.txt"})
+        self.assertEqual((ok, "[lib 构建] 没过" in text, self.lines("builds")), (False, True, []))
+        (self.box / "bad").write_text("说不清")      # 说不出是哪个：逐个跑
+        self.assertTrue(gate.check(self.repo, self.repo, {"lib/a.txt"})[0])
+        self.assertEqual(self.lines("builds"), ["lib", "app"])
+
+    def test_upstream_role(self):
+        """只为下游构建的上游拿到 FACTORY_ROLE=upstream（项目可以跳过检查插件）；之后要验它自己时，这份产物不算数，重新构建。
+        prebuild = false 的不先构建上游。"""
+        (self.repo / "lib").mkdir()
+        (self.repo / "lib/a.txt").write_text("库\n")
+        lib = '\n[modules.lib]\npath = "lib"\nbuild = \'echo "lib $FACTORY_ROLE" >> "$BOX/builds"\'\ntest = "true"\n'
+        self.configure(TOML + 'deps = ["lib"]\n' + lib)
+        engine_git.hide_state(self.repo)
+        (self.repo / "app/src/a.txt").write_text("好\n")
+        self.assertTrue(gate.check(self.repo, self.repo, {"app/src/a.txt"})[0])
+        self.assertTrue(gate.check(self.repo, self.repo, {"lib/a.txt"})[0])
+        self.assertEqual(self.lines("builds"), ["lib upstream", "lib verify"])
+        self.configure(TOML.replace('push = true', 'push = true\nprebuild = false') + 'deps = ["lib"]\n' + lib)
+        engine_git.hide_state(self.repo)
+        (self.repo / "app/src/a.txt").write_text("又改了\n")
+        self.assertTrue(gate.check(self.repo, self.repo, {"app/src/a.txt"})[0])
+        self.assertEqual(self.lines("builds"), ["lib upstream", "lib verify"])
+
     def test_module_files(self):
         """模块的文件：嵌套的子模块的不算；factory/ 不算；整个仓库一个模块时根目录的说明和许可证不算，模块里的文本、图片照算。"""
         cfg = config.parse('main = "main"\n[modules.p]\npath = "p"\ntest = "x"\n[modules.c]\npath = "p/c"\ntest = "x"\n')

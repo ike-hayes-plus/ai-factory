@@ -20,7 +20,16 @@ main = "main"            # 主分支
 
 # docs_index = "docs/README.md"   # 可选：文档的索引。会话先读它，只读相关章节，大仓库不用先把文档扫一遍
 
+# prebuild = false   # 可选：要验的模块依赖的模块不用先构建（Cargo、Go 这类自己会编依赖的）。默认先构建
+# [together]        # 可选：几个模块的同一步合成一次调用，省掉每个模块各起一次工具（Maven、Gradle 每次启动要好几秒）。
+# build = 'mvn -q -o install -DskipTests -pl "$(echo $FACTORY_PATHS | tr " " ,)"'
+# quick = 'bash tools/quick-many.sh'
+#   # 在工作间根目录跑。FACTORY_MODULES 是模块名、FACTORY_PATHS 是目录（按依赖排好，空格隔开），FACTORY_UPSTREAM 是其中只为下游构建的。
+#   # 没过时在输出里写 FACTORY-FAILED <模块名>（一行一个），工厂只认这几个没过；说不出是哪个的，逐个模块重跑。
+#   # 各模块还要配自己的命令：逐个重跑、只有一个模块要跑时用它。
+
 # 每个模块：目录、依赖的模块、构建命令、单元测试命令。命令在模块目录里执行。
+# 只为下游构建的上游，命令拿到 FACTORY_ROLE=upstream（要验它自己时是 verify）：可以跳过 SpotBugs、Checkstyle 这类检查插件，之后要验它时会重新构建。
 # desc 是一句话说明这个模块管什么（可选）：需求、设计会话照它找要看的模块，不用先翻目录。
 # 工厂按模块内容的指纹决定跳过还是重跑，所以不用在命令里自己做增量判断。
 # 格式和规范检查不用构建的写进 lint，要先编译才能查的（如 SpotBugs）写进 build（配了 quick 的模块，test 只在每日检查跑），不过就不能提交。

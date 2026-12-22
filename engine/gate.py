@@ -95,34 +95,48 @@ def allowed(batch: dict, ticket: str = "", key: str = "allowed_paths") -> list[s
 
 
 def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-            every: bool = False, allow=(), baseline: bool = False) -> tuple[bool, str, str]:
+            every: bool = False, allow=(), baseline: bool = False, upstream=frozenset()) -> tuple[bool, str, str]:
     """按顺序跑这些模块的这些步骤。返回 (通过, 说明, 第一个没过的模块)。
     工单的遇到没过的就停，开发改一处验一处。整批的（heavy）和静态检查（every，几分钟就跑完）一轮把错报全：测试没过的接着跑别的模块，
     构建没过的只跳过它自己的测试和依赖它的模块——一轮只报一个模块，修一轮暴露下一个，一批要排十几轮整批门禁。"""
     with build.steady(wt):
-        return _run_plan(project, wt, cfg, plan, job, heavy, changed, every, allow, baseline)
+        return _run_plan(project, wt, cfg, plan, job, heavy, changed, every, allow, baseline, upstream)
 
 
 def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-              every: bool, allow=(), baseline: bool = False) -> tuple[bool, str, str]:
-    lines, failures, broken = [], [], set()
-    for name, kind in plan:
-        if not cfg["modules"][name][kind]:
-            continue
+              every: bool, allow=(), baseline: bool = False, upstream=frozenset()) -> tuple[bool, str, str]:
+    lines, failures, broken, early = [], [], set(), {}
+    plan = [(n, k) for n, k in plan if cfg["modules"][n][k]]
+    for i, (name, kind) in enumerate(plan):
         stopped = broken & ({name} | config.upstream(cfg, {name}))
         if stopped:
             lines.append(f"[{name} {build.LABEL[kind]}] {'、'.join(sorted(stopped))} 没构建出来，没跑")
             continue
-        ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline)
+        if kind in cfg["together"] and (name, kind) not in early:
+            # 项目配了一次跑几个模块的命令：接下来连着的同一步合成一次调用；定不下来的（说不清哪个没过）照常逐个跑
+            group = []
+            for n, k in plan[i:]:
+                if k != kind:
+                    break
+                if not broken & ({n} | config.upstream(cfg, {n})):
+                    group.append(n)
+            done = build.run_many(project, wt, cfg, group, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline,
+                                  upstream=upstream)
+            early |= {(n, kind): done.get(n) for n in group}
+        hit = early.pop((name, kind), None)
+        ok, out, skipped, timed_out = hit or build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow,
+                                                       baseline=baseline, upstream=name in upstream)
         flaky = False
         if timed_out:
             # 超时多半是机器忙，不是代码错：再跑一次，还超时才算没过，交给接手的人时说明是超时
-            ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True)
+            ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True,
+                                                      upstream=name in upstream)
             out += "\n（连续两次超时：先看是不是测试本身太慢或卡住，不一定是代码逻辑错）" if timed_out else ""
         elif not ok and heavy and kind in ("test", "quick"):
             # 整批门禁和每日检查的测试没过：原样再跑一次，过了的是不稳定的测试，不让模型白修一轮、不替用户提修复需求，记进报表。
             # 自测和工单门禁不重跑：开发要拿到真报错
-            ok, again, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True)
+            ok, again, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True,
+                                                      upstream=name in upstream)
             flaky, out = ok, out if ok else again
             if flaky:
                 records.add(project, step="flaky", module=name, kind=kind, job=job)
@@ -150,13 +164,25 @@ def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str 
     if code != 0:       # 上次通过的提交不在了（主分支被改写过）：改了什么说不清，按改到全部根文件处理
         out = "\n".join(f for f in git.sh(wt, "ls-files")[1].splitlines() if config.shared(cfg, f)) or "factory.toml"
     files = set(out.splitlines())
-    names = {n for n in (config.owner(cfg, f) for f in files) if n}
+    names = {n for f in files for n in config.users(cfg, f)}
     common = sorted(f for f in files if config.shared(cfg, f) or code != 0)
     if common:
         names |= _scope(project, wt, cfg, common, wide, job, daily=True)
     names |= config.downstream(cfg, names)
-    plan = [(n, k) for n in config.ordered(cfg, names | config.upstream(cfg, names)) for k in (("lint", "build", "test") if n in names else ("build",))]
-    return _verify(project, wt, cfg, plan, job, True, set(), baseline=True)
+    plan, feeding = _plan(cfg, names, set(), lambda n: ("lint", "build", "test"))
+    return _verify(project, wt, cfg, plan, job, True, set(), baseline=True, upstream=feeding)
+
+
+PHASE = {"lint": 0, "build": 1, "quick": 2, "test": 2}
+
+
+def _plan(cfg: dict, names: set[str], compiled: set[str], steps) -> tuple[list[tuple[str, str]], set[str]]:
+    """要验的模块（names）跑 steps 给的几步，只构建的下游（compiled）只构建，它们依赖的模块先构建出来（feeding：只为下游构建，
+    命令拿到 FACTORY_ROLE=upstream，可以跳过检查插件）。项目说上游不用先构建的（prebuild = false：Cargo、Go 这类自己会编依赖），不排它们。
+    配了一次跑几个模块的命令（together）的，同一步排在一起：先全部静态检查，再全部构建，再全部测试，好合成一次调用。"""
+    feeding = config.upstream(cfg, names | compiled) - names - compiled if cfg["prebuild"] else set()
+    plan = [(n, k) for n in config.ordered(cfg, names | compiled | feeding) for k in (steps(n) if n in names else ("build",))]
+    return (sorted(plan, key=lambda p: PHASE[p[1]]) if cfg["together"] else plan), feeding
 
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, assertions: list[str] = (),
@@ -194,10 +220,8 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     ok, text, _ = _verify(project, wt, cfg, [(n, "lint") for n in config.ordered(cfg, names)], job, whole, files, every=True)
     if not ok:
         return False, text
-    test = lambda n: "quick" if cfg["modules"][n]["quick"] else "test"
-    plan = [(n, k) for n in config.ordered(cfg, names | compiled | config.upstream(cfg, names | compiled))
-            for k in (("build", test(n)) if n in names else ("build",))]
-    return _verify(project, wt, cfg, plan, job, whole, files, allow=assertions)[:2]
+    plan, feeding = _plan(cfg, names, compiled, lambda n: ("build", "quick" if cfg["modules"][n]["quick"] else "test"))
+    return _verify(project, wt, cfg, plan, job, whole, files, allow=assertions, upstream=feeding)[:2]
 
 
 SCOPE_SECONDS = 300     # 范围命令、下游命令、整理命令最长跑多久
