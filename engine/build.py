@@ -116,22 +116,24 @@ def _groups(files, cfg: dict) -> tuple[dict[str, list[str]], set[str]]:
 
 
 def content(wt: Path, cfg: dict, name: str) -> str:
-    """模块内容的指纹：git 管理的文件和没提交的改动，加上不属于任何模块的非文档文件（config.shared）和它依赖的模块。
-    被忽略的生成物不算，不看文件时间。"""
-    return _content(_snapshot(wt), cfg, name)
+    """模块内容的指纹：git 管理的文件和没提交的改动，加上不属于任何模块的非文档文件（config.shared）和它依赖的模块
+    （上游自己的测试用例不算，config.case；检查别的模块的模块要看它们的测试，照算）。被忽略的生成物不算，不看文件时间。"""
+    return _content(_snapshot(wt), cfg, name, True, cfg["modules"][name]["checks"])
 
 
-def _content(snap: dict, cfg: dict, name: str) -> str:
-    if name not in snap["content"]:
+def _content(snap: dict, cfg: dict, name: str, cases: bool, deep: bool) -> str:
+    """cases 是算不算它自己的测试用例，deep 是算不算它上游的。"""
+    key = (name, cases, deep)
+    if key not in snap["content"]:
         files, m = snap["files"], cfg["modules"][name]
         if "groups" not in snap:
             snap["groups"] = _groups(files, cfg)
-        mine = sorted(set(snap["groups"][0][name]) | snap["groups"][1])
+        mine = sorted({f for f in snap["groups"][0][name] if cases or not config.case(cfg, name, f)} | snap["groups"][1])
         h = hashlib.sha256("".join(f"{f}\0{files[f]}\n" for f in mine).encode())
         for dep in sorted(m["deps"]):
-            h.update(f"{_content(snap, cfg, dep)}{cfg['modules'][dep]['build']}".encode())
-        snap["content"][name] = h.hexdigest()
-    return snap["content"][name]
+            h.update(f"{_content(snap, cfg, dep, deep, deep)}{cfg['modules'][dep]['build']}".encode())
+        snap["content"][key] = h.hexdigest()
+    return snap["content"][key]
 
 
 FACTORY = Path(__file__).resolve().parent.parent
@@ -339,11 +341,26 @@ def runtime(cfg: dict, wt: Path) -> str:
     return _probe(command, wt) if command else ""
 
 
-def fingerprint(wt: Path, cfg: dict, name: str, kind: str, changed=()) -> str:
-    """模块内容、这条命令和运行环境；快测按改动挑着跑，要验的改动也算进去：同样的内容换了一批改动要验，不能拿上一批的结果跳过。"""
+def _committed(wt: Path, commit: str) -> dict:
+    """某个提交的快照，和 _snapshot 一样的写法。"""
+    rows = (e.split("\t", 1) for e in _git(wt, "ls-tree", "-r", "-z", commit).split("\0") if e)
+    return {"files": {path: meta.split()[2] + ("x" if meta.startswith("100755") else "") for meta, path in rows}, "content": {}}
+
+
+def originals(wt: Path, cfg: dict, names: set[str]) -> dict[str, str]:
+    """这些模块在拉出工作间时的主分支上的构建指纹。改动影响不到它们，那时的产物照样能给下游用，不用因为上游变了就重编一遍。"""
+    if not names:
+        return {}
+    snap = _committed(wt, _git(wt, "merge-base", cfg["main"], "HEAD").strip())
+    return {n: fingerprint(wt, cfg, n, "build", snap=snap) for n in names}
+
+
+def fingerprint(wt: Path, cfg: dict, name: str, kind: str, changed=(), snap: dict | None = None) -> str:
+    """模块内容、这条命令和运行环境；快测按改动挑着跑，要验的改动也算进去：同样的内容换了一批改动要验，不能拿上一批的结果跳过。
+    snap 是要算的那份内容，不给就是工作间现在的。"""
     picked = "".join(f"{f}\n" for f in sorted(changed)) if kind in PICKED else ""
     together = cfg.get("together", {}).get(kind, "")
-    return hashlib.sha256(f"{content(wt, cfg, name)}\n{cfg['modules'][name][kind]}\n{together}\n{picked}\n{runtime(cfg, wt)}\n{_uses(cfg, wt, name)}\n{cfg['setup']}\n{sorted(cfg['env'].items())}"
+    return hashlib.sha256(f"{_content(snap or _snapshot(wt), cfg, name, True, cfg['modules'][name]['checks'])}\n{cfg['modules'][name][kind]}\n{together}\n{picked}\n{runtime(cfg, wt)}\n{_uses(cfg, wt, name)}\n{cfg['setup']}\n{sorted(cfg['env'].items())}"
                           .encode()).hexdigest()[:32]
 
 
@@ -375,13 +392,52 @@ def _proof(project: Path, name: str, kind: str, fp: str) -> Path:
     return store.state(project) / "build" / f"{name}-{kind}-{fp}.json"
 
 
-def unneeded(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], changed, upstream) -> set[str]:
-    """哪些模块这次不用构建：后面没有要真跑的步骤用到它的产物，而且同样的内容构建通过过（只为下游构建的不用凭据）。"""
+def roled(wt: Path, cfg: dict, name: str) -> bool:
+    """这个模块的构建命令分不分 FACTORY_ROLE（看命令和它直接提到的脚本）。不分的，只编译和完整构建是一回事，分开跑反而多构建一次。
+    看不出来的当作不分：照常完整构建，只会慢，不会漏。"""
+    return _mentions(wt, cfg, name, "FACTORY_ROLE")
+
+
+def mixes(wt: Path, cfg: dict, name: str) -> bool:
+    """合成一次的构建命令认不认 FACTORY_ROLES：认的，要验的和只为它们构建的能放进同一次调用，不用按依赖切成很多次。"""
+    return _mentions(wt, cfg, name, "FACTORY_ROLES")
+
+
+def _mentions(wt: Path, cfg: dict, name: str, word: str) -> bool:
+    commands = " ".join([cfg["modules"][name]["build"], cfg["together"].get("build", ""), cfg["setup"]])
+    if word in commands:
+        return True
+    paths = {p.lstrip("/") for p in re.findall(r"[\w./-]+", re.sub(r"\$\{?FACTORY_ROOT\}?", "", commands)) if "/" in p or "." in p}
+    return any(f.is_file() and word in f.read_text(encoding="utf-8", errors="replace")
+               for p in paths for f in (wt / p, wt / cfg["modules"][name]["path"] / p) if not f.is_absolute() or wt in f.parents)
+
+
+def ready(project: Path, wt: Path, cfg: dict, name: str, kind: str, changed, upstream: bool) -> bool:
+    """这个模块这一步不用再跑：同样的内容通过过，要用的产物也在。"""
+    return _passed(project, wt, cfg, name, kind, _seen(cfg, name, kind, changed), upstream)
+
+
+def standing(wt: Path, cfg: dict) -> set[str]:
+    """本工作间里产物就是现在内容的模块。变基前记下来，变基后给 carry 用。"""
+    built = store.read_json(_products(wt)) or {}
+    return {n for n in built if n in cfg["modules"] and built[n].removesuffix(UPSTREAM) == fingerprint(wt, cfg, n, "build")}
+
+
+def carry(wt: Path, cfg: dict, names: set[str]) -> None:
+    """变基带进来的改动影响不到的模块：变基前的产物接着给下游用。只当下游要的产物，要验它们自己时照样重新构建。"""
+    if names := names & set(cfg["modules"]):
+        store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), **{n: fingerprint(wt, cfg, n, "build") + UPSTREAM for n in names}})
+
+
+def unneeded(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], changed, upstream, light) -> set[str]:
+    """哪些模块这次不用构建：后面没有要真跑的步骤用到它的产物，而且同样的内容构建通过过（只为下游构建的不用凭据）。
+    light 是只编译、不跑检查插件的（_passed 的 upstream）。"""
     needed, out = set(), set()
+    built = lambda n, fp: _proof(project, n, "build", fp).is_file() or n in light and _proof(project, n, "build", fp + UPSTREAM).is_file()
     for n, kind in reversed(plan):
-        if kind == "build" and n not in needed and (n in upstream or _proof(project, n, kind, fingerprint(wt, cfg, n, kind)).is_file()):
+        if kind == "build" and n not in needed and (n in upstream or built(n, fingerprint(wt, cfg, n, kind))):
             out.add(n)
-        elif not _passed(project, wt, cfg, n, kind, _seen(cfg, n, kind, changed), n in upstream):
+        elif not _passed(project, wt, cfg, n, kind, _seen(cfg, n, kind, changed), n in light):
             needed |= config.upstream(cfg, {n}) | ({n} if kind not in ("build", "lint") else set())
     return out
 
@@ -450,7 +506,8 @@ def _silent(wt: Path, cfg: dict, name: str) -> bool:
 
 
 def _settle(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, changed, allow, baseline: bool, upstream: bool,
-            ok: bool, text: str, started: float, fp: str, seconds: int, wait: int, timed_out: bool, retry: bool, whole: bool, together: bool = False):
+            ok: bool, text: str, started: float, fp: str, seconds: int, wait: int, timed_out: bool, retry: bool, whole: bool, together: bool = False,
+            original: str = ""):
     """一个模块跑完以后：比测试用例、记账、记通过。返回 (通过, 输出)。"""
     cases = _cases(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started) if kind in ("test", "quick", "full") else {}
     if kind in ("test", "quick", "full"):
@@ -468,7 +525,8 @@ def _settle(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, 
                 **({} if ok or timed_out else {"why": records.reasons(text)}), **({"together": True} if together else {}))
     if ok and kind == "build":
         store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), name: fp + (UPSTREAM if upstream else "")})
-    if ok and not (kind == "build" and upstream):       # 只为下游构建的可能跳过了检查插件，不算它自己通过
+    fp += UPSTREAM if kind == "build" and upstream else ""      # 可能跳过了检查插件：只算编译得过，不算它自己通过
+    if ok and not original:     # 可能取的是主分支上的产物，没真编过现在的内容：不留凭据
         store.write_json(_proof(project, name, kind, fp),
                          {"ok": True, **({"cases": cases} if cases else {})})
     return ok, text
@@ -505,16 +563,18 @@ FAILED_LINE = re.compile(r"^FACTORY-FAILED (\S+)\s*$", re.M)
 
 
 def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, job: str = "", *, heavy: bool = False, changed=(),
-             allow=(), baseline: bool = False, upstream: bool = False) -> dict[str, tuple[bool, str, bool, bool]]:
+             allow=(), baseline: bool = False, upstream=frozenset(), original=None) -> dict[str, tuple[bool, str, bool, bool]]:
     """几个模块的同一步合成一次调用（项目配的 together 命令：mvn -pl、gradle、pnpm --filter、cargo -p、go test 这类），
-    省掉每个模块各起一次工具的开销。命令在工作间根目录跑，模块在 FACTORY_MODULES（按依赖排好）、目录在 FACTORY_PATHS，
-    FACTORY_ROLE 和逐个跑时一样（upstream 是这几个模块都只为下游构建）。返回能定下来的模块的结果，没在里面的由调用方逐个跑：
+    省掉每个模块各起一次工具的开销。命令在工作间根目录跑，模块在 FACTORY_MODULES（按依赖排好）、目录在 FACTORY_PATHS、
+    指纹在 FACTORY_FINGERPRINTS（一一对应，同样内容的产物可以按它取回，和逐个跑时的 FACTORY_FINGERPRINT 一样），
+    FACTORY_ROLE 和逐个跑时一样（upstream 是这几个模块都只为下游构建，有一个要验的就是 verify），FACTORY_ROLES 是每个模块各自的。
+    original 是改动影响不到的模块在主分支上的指纹（originals）：FACTORY_ORIGINALS 一一对应给出，没有的是 -；没有同样内容的产物时可以取那一份。返回能定下来的模块的结果，没在里面的由调用方逐个跑：
     全过的都算过；没过的，命令在输出里用 FACTORY-FAILED <模块> 说是哪几个，那几个算没过，别的这回不算数（输出是开发写的代码打的，
     “过了”不能听它说）；说不出是哪个、超时的，全部逐个重跑。"""
     results, todo = {}, []
     for n in names:
         seen = _seen(cfg, n, kind, changed)
-        if (hit := _skip(project, wt, cfg, n, kind, job, seen, allow, upstream)) is not None:
+        if (hit := _skip(project, wt, cfg, n, kind, job, seen, allow, n in upstream)) is not None:
             results[n] = hit
         elif not _before(project, n, kind, job, fingerprint(wt, cfg, n, kind, seen))[1]:       # 没过过的由 run 处理
             todo.append(n)
@@ -528,12 +588,15 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
     listing = log.with_suffix(".changed")
     store.write_text(listing, "".join(f"{f}\n" for f in sorted(set().union(*picked.values()))))
     env = {**os.environ, "FACTORY_MODULES": " ".join(todo), "FACTORY_PATHS": " ".join(cfg["modules"][n]["path"] or "." for n in todo),
-           "FACTORY_ROLE": "upstream" if upstream else "verify", "FACTORY_ROOT": str(wt),
+           "FACTORY_FINGERPRINTS": " ".join(fps[n] for n in todo), "FACTORY_ROOT": str(wt),
+           "FACTORY_ROLE": "upstream" if set(todo) <= set(upstream) else "verify", "FACTORY_ROLES": " ".join("upstream" if n in upstream else "verify" for n in todo),
+           "FACTORY_ORIGINALS": " ".join((original or {}).get(n, "-") for n in todo),
            "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES)),
            **({"FACTORY_CHANGED": str(listing)} if kind in PICKED else {})}
     if kind == "build":
         store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k not in todo})
-    with channels.build(project, job, heavy) as lane:
+    light = kind == "lint" and not any(cfg["modules"][n]["heavy_lint"] for n in todo)      # 和逐个跑时一样：静态检查不排队
+    with channels.reading(project, job) if light else channels.build(project, job, heavy) as lane:
         env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)
         started = time.time()
         code, seconds, timed_out = execute(project, job, cfg["together"][kind], wt, env, limit, log, own=wt, heavy=heavy)
@@ -546,19 +609,20 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
         records.add(project, step=kind, module="几个模块一起", job=job, ok=False, skipped=False, seconds=seconds, wait_seconds=round(started - queued), timed_out=timed_out)
     if code == 0 and not timed_out:
         for n in todo:
-            results[n] = (*_settle(project, wt, cfg, n, kind, job, picked[n], allow, baseline, upstream, True, text, started, fps[n],
-                                   share, wait, False, False, heavy, together=True), False, False)
+            results[n] = (*_settle(project, wt, cfg, n, kind, job, picked[n], allow, baseline, n in upstream, True, text, started, fps[n],
+                                   share, wait, False, False, heavy, together=True, original=(original or {}).get(n, "")), False, False)
     for n in failed:
-        results[n] = (*_settle(project, wt, cfg, n, kind, job, picked[n], allow, baseline, upstream, False, text, started, fps[n],
+        results[n] = (*_settle(project, wt, cfg, n, kind, job, picked[n], allow, baseline, n in upstream, False, text, started, fps[n],
                                share, wait, False, False, heavy, together=True), False, False)
-        store.write_json(_before(project, n, kind, job, fps[n])[0], {"final": False, "text": results[n][1]})
+        store.write_json(_before(project, n, kind, job, fps[n])[0], {"final": light, "text": results[n][1]})
     return results
 
 
 def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "", *, heavy: bool = False, changed=(),
-        retry: bool = False, allow=(), baseline: bool = False, upstream: bool = False) -> tuple[bool, str, bool, bool]:
+        retry: bool = False, allow=(), baseline: bool = False, upstream: bool = False, original: str = "") -> tuple[bool, str, bool, bool]:
     """跑一个模块的构建（build）、整套测试（test）、快测（quick）、合入前完整检查（full）或静态检查（lint）。返回 (通过, 输出, 是不是跳过的, 是不是超时停掉或被系统结束的)。
-    FACTORY_FINGERPRINT 是这个模块连同上游内容和这条命令的指纹：别的工作间构建过同样内容的，构建命令可以按它取回产物，不用重编。
+    FACTORY_FINGERPRINT 是这个模块连同上游内容和这条命令的指纹：别的工作间构建过同样内容的，构建命令可以按它取回产物，不用重编；
+    取不到、而改动影响不到它的，可以取 FACTORY_ORIGINAL（主分支上那份的指纹，没有就是 -）。
     heavy 是整批的：只用一部分构建通道、降低优先级，给工单的让路。changed 是这次要验的改动，命令从 FACTORY_CHANGED 指的文件里读得到；
     同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。retry 是有意原样再跑（超时、不稳定），报表不算白跑。命令报告环境坏了的抛出 Stuck：让谁改代码都没用。
     同一个作业里同样的内容没过的，再来只独占着重跑一次（过了是测试不稳定），还没过就直接给上次的输出，不一遍遍地跑。
@@ -580,6 +644,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     # 只有快测和完整检查拿改动清单：整套测试（test）要跑全，它的通过记录是每日兜底跳过的依据，按改动挑着跑的话兜底就失效了
     env = {**os.environ, "FACTORY_FINGERPRINT": fp, "FACTORY_MODULE": name, "FACTORY_ROOT": str(wt),
            "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES)), "FACTORY_ROLE": "upstream" if upstream else "verify",
+           "FACTORY_ORIGINAL": original or "-",
            **({"FACTORY_CHANGED": str(listing)} if kind in PICKED else {}),
            **({"FACTORY_LAST_FAILURE": str(failed)} if failed.is_file() else {})}
     if kind == "build":     # 构建到一半没过，产物可能半新半旧：先作废记录，成功了再记
@@ -595,7 +660,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     broken(cfg["modules"][name][kind], wt, wt / cfg["modules"][name]["path"], code, text, f"模块 {name} 的{LABEL[kind]}命令")     # 环境坏了的不记成没过
     timed_out = timed_out or code in KILLED or _interrupted(cfg, code, text)
     ok, text = _settle(project, wt, cfg, name, kind, job, changed, allow, baseline, upstream, code == 0, text, started, fp,
-                       seconds, round(started - queued), timed_out, retry, heavy)
+                       seconds, round(started - queued), timed_out, retry, heavy, original=original)
     if ok:
         failed.unlink(missing_ok=True)
         said.unlink(missing_ok=True)

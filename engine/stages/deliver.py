@@ -60,10 +60,15 @@ class Early:
         return self.result if self.result and git.sh(self.job.wt, "rev-parse", "HEAD")[1] == self.head else None
 
 
+def together(job) -> bool:
+    """整批门禁和评审能不能同时跑。"""
+    return not records.tight() and not review.runs(job, store.load(job.project, "batches", job.target))
+
+
 def start(job) -> Early | None:
     """额度够用时整批门禁和评审同时开始（规格 1.2：额度够用先缩短时间）；可能不够时先门禁、过了再评审，没过就省下这一轮评审。
     评审要把项目跑起来核对的，和门禁在同一个工作间里会抢端口和产物，不同时跑。"""
-    return None if records.tight() or review.runs(job, store.load(job.project, "batches", job.target)) else Early(job)
+    return Early(job) if together(job) else None
 
 
 def wide(job) -> bool | None:
@@ -72,11 +77,11 @@ def wide(job) -> bool | None:
     return said[-1] if said else None
 
 
-def _gate(job, full: bool = False) -> tuple[bool, str]:
-    """跑一次整批门禁。full 是合入前那一次，变基后再验不跑完整检查。"""
+def _gate(job, full: bool = False, **how) -> tuple[bool, str]:
+    """跑一次整批门禁。full 是合入前那一次，变基后再验不跑完整检查（how 见 gate.check 的 since、built）。"""
     batch = store.load(job.project, "batches", job.target)
     tried = (batch.get("gate_fixes" if full else "rebase_fixes") or {}).get("count", 0)
-    return develop.gated(job, git.batch_files(job.wt, job.cfg["main"]), not tried, whole=True, full=full, wide=wide(job), assertions=gate.allowed(batch, key="assertions"))
+    return develop.gated(job, git.batch_files(job.wt, job.cfg["main"]), not tried, whole=True, full=full, wide=wide(job), assertions=gate.allowed(batch, key="assertions"), **how)
 
 
 def _again(job, field: str, text: str, doing: str) -> int:
@@ -108,16 +113,16 @@ def verified(job, doing: str, early: Early | None = None) -> bool:
     return False
 
 
-def _rebased(job, base: str) -> bool:
+def _rebased(job, base: str, built: set[str]) -> bool:
     """变基后再验。整批门禁变基前已经过了，这时没过多半是合冲突留下的，或主分支新进来的改动和本批对不上：
     占着合入通道当场修，最多 develop.FIXES 次，修不过才找用户。改动只许在本批白名单里。
     本批的改动和评审过的那份一样（只是换了位置），直接合；合冲突或当场修动过的，让出通道、只复审动过的那几个文件再来：
-    没评审过的代码不进主分支。这里只跑快测；动过的回去以后整批门禁会按内容再验。"""
+    没评审过的代码不进主分支。本批改动没变的，头一回只验主分支新进来的改动也影响得到的模块。这里只跑快测；动过的回去以后整批门禁会按内容再验。"""
     main = job.cfg["main"]
-    for _ in range(develop.FIXES + 1):
+    for turn in range(develop.FIXES + 1):
         job.beat("变基后再验")
         git.clean(job.wt)       # 架构合冲突时新建又没提交的文件不算：合进去的只有提交了的
-        ok, text = _gate(job)
+        ok, text = _gate(job, **({"since": base, "built": built} if not turn and review.unchanged(job) else {}))
         if ok:
             if review.unchanged(job):
                 return True
@@ -191,7 +196,7 @@ def run(job, early: Early | None = None) -> tuple[bool, str, str]:
     early 是和评审同时跑的整批门禁，代码没再动过就用它的结果。"""
     if not verified(job, "整批门禁", early):
         return False, "", ""
-    done, pushing, notice = land(job, lambda base: _rebased(job, base))
+    done, pushing, notice = land(job, lambda base, built: _rebased(job, base, built))
     if old := store.load(job.project, "batches", job.target).get("inherited"):
         fixing = "、".join(sorted({r for m, r in requirement.mending(job.project).items() if m in old}))
         notice = "；".join(n for n in (notice, f"模块 {'、'.join(old)} 有主分支上本来就没过的检查，没算在这一批头上" + (f"，由 {fixing} 修" if fixing else "")) if n)
@@ -200,8 +205,8 @@ def run(job, early: Early | None = None) -> tuple[bool, str, str]:
     return done, pushing, notice
 
 
-def land(job, verified=lambda base: True) -> tuple[bool, str, str]:
-    """把作业的分支推送并合进主分支。verified(变基前主分支的位置) 在变基之后调用，返回 False 就先不合。
+def land(job, verified=lambda base, built: True) -> tuple[bool, str, str]:
+    """把作业的分支推送并合进主分支。verified(变基前主分支的位置, 变基前现成的产物) 在变基之后调用，返回 False 就先不合。
     返回 (合入了没有, 推送的问题, 合入后命令的问题)：推送没成算全局问题（结构 7.5），合入后命令没成只提醒。"""
     main, branch = job.cfg["main"], f"factory/{job.target}"
     job.beat("等合入")
@@ -220,10 +225,11 @@ def land(job, verified=lambda base: True) -> tuple[bool, str, str]:
             job.beat("变基")
             base = git.sh(job.wt, "merge-base", "HEAD", main)[1].strip()
             onto = git.sh(job.project, "rev-parse", main)[1]
+            built = build.standing(job.wt, job.cfg)
             why = git.rebase(job.wt, main, lambda files: design.resolve(job, files))
             if why:
                 raise questions.Stuck(f"变基到 {main} 没成：{why}")
-            if not verified(base):
+            if not verified(base, built):
                 return False, "", ""
             mine = git.batch_files(job.wt, main)
             if clash := git.blocking(job.project, main, mine):

@@ -11,7 +11,9 @@ from pathlib import Path
 
 box = Path(os.environ["BOX"])
 prompt = sys.stdin.read()      # 工厂从标准输入给提示
-resumed = "--resume" in sys.argv
+resumed, handed = "--resume" in sys.argv, "--fork-session" in sys.argv
+if handed and (box / "gone").exists():       # 要接的会话已经没了
+    sys.exit("No conversation found with session ID")
 role = re.search(r"^name: (\w+)", sys.argv[sys.argv.index("--append-system-prompt") + 1], re.M)[1]
 kind, key = ("batches", os.environ["FACTORY_BATCH"]) if os.environ.get("FACTORY_BATCH") else ("requirements", os.environ["FACTORY_REQUIREMENT"])
 batch = json.loads((Path(os.environ["FACTORY_PROJECT"]) / ".factory" / kind / f"{key}.json").read_text())      # 批次，或需求
@@ -24,7 +26,7 @@ else:
     script = batch.get(f"{role}_script") or [[]]
 
 with open(box / "calls", "a") as f:
-    f.write(f"{who} {'resume' if resumed else 'new'}{' leftover' if '没做完的改动' in prompt else ''}{' decided' if '做过的决定' in prompt else ''}{' scenarios' if '验收场景' in prompt else ''}\n")
+    f.write(f"{who} {'resume' if resumed else 'new'}{' handed' if handed else ''}{' leftover' if '没做完的改动' in prompt else ''}{' decided' if '做过的决定' in prompt else ''}{' scenarios' if '验收场景' in prompt else ''}\n")
 n = sum(line.split()[0] == who for line in (box / "calls").read_text().splitlines())
 
 
@@ -92,5 +94,9 @@ sid = sys.argv[sys.argv.index("--resume") + 1] if resumed else f"s{os.getpid()}"
 with open(box / "sessions", "a") as f:
     f.write(sid + "\n")
 times = (box / "sessions").read_text().split().count(sid)
+if handed:      # 另开一份：换个会话号，用量接着原来的累计
+    sid = f"s{os.getpid()}"
+    with open(box / "sessions", "a") as f:
+        f.write(f"{sid}\n" * times)
 emit({"type": "result", "is_error": False, "result": final, "num_turns": 1, "session_id": sid,
       "modelUsage": {"fake": {"inputTokens": times, "outputTokens": 10 * times, "costUSD": 0.5 * times}}})

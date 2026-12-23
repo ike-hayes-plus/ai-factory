@@ -56,7 +56,8 @@
   <h2>提需求</h2>
   <div class="card">
     <textarea id="text" placeholder="用自己的话描述要做什么。工厂理解后会放到下面的待确认需求池，你确认了才开工。"></textarea>
-    <div class="row"><label class="inline">返工已交付的需求<select id="redo"><option value="">不是返工</option></select></label></div>
+    <div class="row"><label class="inline">返工已交付的需求<select id="redo"><option value="">不是返工</option></select></label>
+      <label class="inline" title="工厂会追查哪一步没拦住，留下提醒；能加检查根治的，提成改进等你确认"><input type="checkbox" id="mistake"> 我在指出工厂做错了</label></div>
     <div class="row"><button id="submit">提交</button><span class="soft" id="analysing"></span></div>
   </div>
 
@@ -141,7 +142,7 @@ function keepBox(boxes) {
 function decidedCard([standing, auto]) {
   const card = el("div", null, "card");
   if (standing.length) {
-    card.append(el("h3", "以后都照此办的"));
+    card.append(el("h3", "以后都照此办的，和你指出过的错"));
     standing.forEach(text => {
       const row = el("div", null, "row"), drop = el("button", "删掉", "plain");
       drop.onclick = () => post("forget", { text });
@@ -269,7 +270,7 @@ async function refresh() {
     })));
 }
 
-$("submit").onclick = async () => { if (await post("requirement", { text: $("text").value, redo: $("redo").value })) { $("text").value = ""; $("redo").value = ""; } };
+$("submit").onclick = async () => { if (await post("requirement", { text: $("text").value, redo: $("redo").value, mistake: $("mistake").checked })) { $("text").value = ""; $("redo").value = ""; $("mistake").checked = false; } };
 $("auto").onchange = e => post("auto", { on: e.target.checked });
 $("project").onchange = e => { project = e.target.value; shown = {}; refresh(); };
 refresh();

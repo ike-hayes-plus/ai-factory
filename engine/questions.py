@@ -94,16 +94,33 @@ def forget(project: Path, text: str) -> None:
         for where, files in (s.get("wide") or {}).items():
             s["wide"][where] = {f: w for f, w in files.items() if _scope(where, f, w) != text}
     store.update(store.state(project) / "settings.json", edit)
+    for r in lessons(project):
+        if _lesson(r) == text:
+            store.change(project, "requirements", r["id"], lambda x: x["lesson"].update(dropped=True))
 
 
 def _scope(where: str, file: str, wide: bool) -> str:
     return f"{'每日检查' if where == 'daily' else '整批门禁'}碰到改了 {file} → {'验全部模块' if wide else '只验改到的模块'}"
 
 
+LESSON_LONG = 200       # 一条提醒最多多少字
+
+
+def lessons(project: Path) -> list[dict]:
+    """用户指出过、还要提醒的错（带着 lesson 的需求）。用户删掉的、又犯一次换成了新提醒的、拦它的检查已经合入的（rooted）不再提醒。"""
+    found = [r for r in store.every(project, "requirements") if r.get("lesson")]
+    again = {r["lesson"].get("same_as") for r in found}
+    return [r for r in found if not r["lesson"].get("dropped") and r["id"] not in again and not (r["lesson"]["rooted"] and r["state"] == "delivered")]
+
+
+def _lesson(r: dict) -> str:
+    return f"{r['id']} 你指出过的错 → {r['lesson']['text']}"
+
+
 def kept(project: Path) -> list[str]:
-    """用户能看能删的全部长期决定：给会话看的（told），和门禁自己照着办的验证范围。"""
+    """用户能看能删的全部长期决定：给会话看的（told）、指出过的错的提醒，和门禁自己照着办的验证范围。"""
     s = store.read_json(store.state(project) / "settings.json") or {}
-    return [*(s.get("standing") or []), *(_scope(where, f, w) for where, files in (s.get("wide") or {}).items() for f, w in files.items())]
+    return [*(s.get("standing") or []), *map(_lesson, lessons(project)), *(_scope(where, f, w) for where, files in (s.get("wide") or {}).items() for f, w in files.items())]
 
 
 def told(project: Path) -> str:
@@ -127,8 +144,9 @@ def _apply(project: Path, q: dict) -> dict:
     """把一个答过的问题落到等它的批次或需求上。答案记下了、没来得及落就断了的，由 mend 再来一遍，重复做结果一样。"""
     qid, choice, note, by = q["id"], q["choice"], q["note"], q["by"]
     option = q["options"][choice]
+    note = "；".join(x for x in (option.get("note", ""), note.strip()) if x)       # 选项自带的说明：会话只看得到决定，看不到问题的细节
     decision = {"question": q["title"], "decision": option["label"], "note": note, "id": qid,
-                **({"items": q["items"]} if q.get("items") and note.strip() else {}),
+                **({"items": q["items"]} if q.get("items") and note else {}),
                 **({"wide": option["wide"]} if "wide" in option else {})}       # 要不要验全部模块：门禁按它定范围
     if option.get("grant"):     # 用户同意改受保护的路径：记到需求的授权里
         rid = q["requirement"] or (store.load(project, "batches", q["batch"]) or {}).get("requirement", "")

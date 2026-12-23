@@ -22,14 +22,14 @@ MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构�
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
        "ignore", "affected", "common_names", "together", "prebuild", "uses", "limits", "rules_files",
        "remote", "env", "setup", "discover", "containers", "read", "rules", "numbers", "defaults", "lookup", "interrupted", "pages"}
-STEPS = {"build", "test", "quick", "full"}        # 能几个模块合成一次调用的步骤
+STEPS = {"lint", "build", "test", "quick", "full"}        # 能几个模块合成一次调用的步骤
 USES = {"project", "version", "modules"}
 RULES = {"paths", "file", "for"}
 READERS = {"code", "review", "design"}         # 规则给谁看：写代码的、评审的、做设计的
 RULES_LONG = 6000       # 一份规则超过这么多字符就提醒精简：又长又全的，写代码的抓不住重点，每张工单都多花额度
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
 MODULE = {"path", "deps", "build", "test", "quick", "full", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
-          "heavy_lint", "business"}
+          "heavy_lint", "lint_alone", "business"}
 
 
 def committed(project: Path) -> dict:
@@ -61,6 +61,7 @@ def load(root: Path, fresh: str = "") -> dict:
         cfg["modules"] = {n: {**m, "deps": [d for d in m["deps"] if d not in gone]} for n, m in cfg["modules"].items() if n not in gone}
     if missing := [f"{n}（{m['path']}）" for n, m in cfg["modules"].items() if m["path"] and not (Path(root) / m["path"]).is_dir()]:
         raise ValueError("factory.toml：这些模块的目录不存在：" + "、".join(missing))
+    cfg["_root"] = str(root)        # stray 要看目录里有没有构建清单
     return cfg
 
 
@@ -108,7 +109,7 @@ def parse(text: str) -> dict:
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
                       "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
                       "inputs": [str(p) for p in m.get("inputs", [])], "sync": str(m.get("sync", "")),
-                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False)), "business": bool(m.get("business", False))}
+                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False)), "lint_alone": bool(m.get("lint_alone", False)), "business": bool(m.get("business", False))}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]
@@ -236,13 +237,49 @@ def note(path: str) -> bool:
     return path.lower().endswith(DOCS) or bool(LICENSE.search(path))
 
 
+CASE = re.compile(r"(^|/)(test_[^/]*|[^/]*(Test|Tests|IT|_test|_spec))\.[^/.]+$")      # 名字像测试用例的：还得放在测试目录里才算
+CASE_ANYWHERE = re.compile(r"(_test\.go|\.(test|spec|cy|e2e)\.[^/.]+)$")      # 放在哪都是测试用例的
+HELPER = re.compile(r"abstract|(?<!data)base|util|helper|support|fixture|common|mock|stub", re.I)     # 测试的基类、工具：别的模块可能在用
+
+
+def case(cfg: dict, name: str, path: str) -> bool:
+    """这个文件是模块 name 自己的测试用例，下游用不到：改了它，下游不用重来。拿不准的一律不算：测试目录里的工具、基类、数据
+    （下游可能经测试包引用），主代码里名字像测试的（@SliceTest、LoadTest）。"""
+    rest = path[len(cfg["modules"][name]["path"]):].lstrip("/")
+    if HELPER.search(rest.rsplit("/", 1)[-1]) or DATA.search(rest) or "main" in rest.split("/")[:-1]:
+        return False
+    return bool(CASE_ANYWHERE.search(rest) or CASE.search(rest) and re.search(r"(^|/)(tests?|__tests__|spec)/", rest))
+
+
+UNITS = ("pom.xml", "build.gradle", "build.gradle.kts", "package.json", "pyproject.toml", "Cargo.toml", "go.mod")      # 有它的目录自己是一个构建单元
+
+
+def stray(cfg: dict, path: str) -> bool:
+    """没登记成模块的构建单元自己的测试（登记漏了的、示例工程的）：登记了的模块构建、测试都用不到它，把它们全验一遍也验不到它。
+    只认最近的构建单元；它下面还有登记了的模块的不算（根目录、父目录的公共测试代码，下面的模块可能在用），
+    整个单元就叫 tests 这类的也不算（多半是给别人用的测试工具）。主代码和构建清单不算：登记了的模块可能依赖它。
+    只有从工作间读的配置（load）判断得了，别的照旧从严。"""
+    if not cfg.get("_root") or not TEST_FILE.search(path) or owner(cfg, path) is not None:
+        return False
+    known, unit = cfg.setdefault("_units", {}), path
+    while "/" in unit:
+        unit = unit.rsplit("/", 1)[0]
+        if unit not in known:
+            known[unit] = any((Path(cfg["_root"]) / unit / f).is_file() for f in UNITS)
+        if known[unit]:
+            return bool(TEST_FILE.search(path[len(unit) + 1:])) and not any(m["path"].startswith(unit + "/") for m in cfg["modules"].values())
+    return False
+
+
 def shared(cfg: dict, path: str, owned: bool = True) -> bool:
     """不属于任何模块、又不是文档的文件（根构建配置、共用的质量规则这类）：可能影响全部模块，影响到哪些程序判断不了。
     默认从严：没声明成模块的都算，免得改坏了没人验。工厂写的需求和设计文档（PAPERS）不算；
-    项目声明了不影响任何模块的（ignore，比如 .github/、只给人用的脚本）、只影响某几个模块的（模块的 inputs）不算。"""
+    项目声明了不影响任何模块的（ignore，比如 .github/、只给人用的脚本）、只影响某几个模块的（模块的 inputs）不算；
+    没登记的构建单元自己的测试（stray）也不算。"""
     return ((not owned or owner(cfg, path) is None) and not note(path) and not paper(path)
             and path not in OWN and not matches(path, cfg.get("ignore", []))
-            and not any(_inputs(m) and matches(path, _inputs(m)) for m in cfg["modules"].values()))
+            and not any(_inputs(m) and matches(path, _inputs(m)) for m in cfg["modules"].values())
+            and not stray(cfg, path))
 
 
 def _index(cfg: dict) -> dict[str, str]:

@@ -132,15 +132,18 @@ def _start(project: Path, kind: str, target: str) -> str:
     return key
 
 
-def _paths(b: dict) -> list[str]:
-    return [p.rstrip("/") for t in b.get("tickets", []) if t.get("status") != "done" for p in t.get("allowed_paths", [])]
-
-
-def _overlaps(project: Path, target: str, running: set[str]) -> bool:
-    """这一批还没做的工单，和在做的批次要改的路径有没有重叠。重叠的晚点派，合入时少冲突；只是排序，不挡着。"""
-    mine = _paths(store.load(project, "batches", target) or {})
-    theirs = [p for b in running for p in _paths(store.load(project, "batches", b) or {})]
-    return any(git.within(a, [b]) or git.within(b, [a]) for a in mine for b in theirs)
+def _clash(project: Path, cfg: dict, target: str, running: set[str]) -> tuple[str, bool]:
+    """这一批和在做的批次要改的地方撞没撞上，返回 (写明要改同一个文件的那一批, 路径有没有重叠)。
+    同一个文件一定会撞：排成先后，不等合入时再合冲突、重验。只是目录重叠的说不准（整个目录授权、各改各的文件很常见）：往后放，有空线照样同时做。
+    做完的工单也算：还没合入。搁置的批次不算在做：别的先做，它接着做之前会先跟上主分支。
+    谁都要往里加一行的不算：登记编号的地方（numbers）、整理命令写的（sync_files），两边都是新增的会自动合。"""
+    common = [*cfg["numbers"], *(p for m in cfg["modules"].values() for p in m["sync_files"])]
+    paths = lambda bid: {p.rstrip("/") for t in (store.load(project, "batches", bid) or {}).get("tickets", []) for p in t.get("allowed_paths", [])
+                         if not config.matches(p.rstrip("/"), common)}
+    folder = lambda p: (project / p).is_dir() or not (project / p).is_file() and not Path(p).suffix         # 还没建出来的，没有后缀的当目录
+    mine, theirs = paths(target), {b: paths(b) for b in sorted(running - {target})}
+    return (next((b for b, ps in theirs.items() if any(not folder(p) for p in mine & ps)), ""),
+            any(git.within(p, [q]) or git.within(q, [p]) for p in mine for ps in theirs.values() for q in ps))
 
 
 def ready(project: Path) -> str:
@@ -182,7 +185,7 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     busy = {(j["kind"], j["target"]) for j in jobs}
     wanted = [w for w in _wanted(project) if w not in busy]
     running = {j["target"] for j in jobs if j["kind"] == "batch"}
-    # 和在做的批次改同样文件的往后放；做到一半（占着工作间）的批次先做完，再开新的
+    # 和在做的批次路径重叠的往后放；做到一半（占着工作间）的批次先做完，再开新的
     begun = lambda w: w[0] == "batch" and bool((store.load(project, "batches", w[1]) or {}).get("worktree"))
     # 同样条件下，等着它的批次多的先派（被依赖的先做）
     waiting_on: dict[str, int] = {}
@@ -193,13 +196,20 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     # 排队等构建的已经够把通道占满：新批次开了也只是接着排，先不开；不用构建的、做到一半的照派
     crowded = len(channels.waiting(low=False)) >= channels.BUILD_LANES
     wanted = [w for w in wanted if not crowded or w[0] != "batch" or begun(w)]
-    wanted.sort(key=lambda w: (w[0] == "batch" and _overlaps(project, w[1], running), not begun(w),
-                               -waiting_on.get(w[1], 0) if w[0] == "batch" else 0))
+    cfg = config.committed(project) if wanted else {}
+    wanted.sort(key=lambda w: (w[0] == "batch" and _clash(project, cfg, w[1], running)[1], not begun(w), -waiting_on.get(w[1], 0) if w[0] == "batch" else 0))
     # 等通道的作业不占名额；它一等到就接着做，不用再排，所以这里只管新派的
-    started = []
-    for kind, target in wanted[:max(0, capacity - sum(1 for j in jobs if j.get("holds_slot", True)))]:
+    started, room = [], capacity - sum(1 for j in jobs if j.get("holds_slot", True))
+    for kind, target in wanted:
+        if len(started) >= room:
+            break
+        if kind == "batch" and (other := _clash(project, cfg, target, running)[0]):
+            if (store.load(project, "batches", target) or {}).get("note") != (why := f"和在做的 {other} 要改同一个文件，等它做完再做"):
+                store.change(project, "batches", target, {"note": why})
+            continue
         started.append(_start(project, kind, target))
         if kind == "batch":
+            running.add(target)
             b = store.load(project, "batches", target) or {}
             records.add(project, step="dispatch", batch=target, seconds=0, wait_seconds=round(time.time() - b.get("ready_at", time.time())))
     if daily and (today := _daily_due(project)):        # 每日检查只构建和测试，不开会话，不占名额；机器忙不忙由构建通道管

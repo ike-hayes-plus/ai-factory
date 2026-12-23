@@ -43,7 +43,7 @@ def act(project: Path, what: str, body: dict) -> None:
     if what == "requirement":
         if not str(body.get("text") or "").strip():
             raise ValueError("需求不能是空的")
-        requirement.submit(project, body["text"], str(body.get("redo") or ""))
+        requirement.submit(project, body["text"], str(body.get("redo") or ""), bool(body.get("mistake")))
     elif what == "confirm":
         requirement.confirm(project, body["id"], body["answers"], [int(n) for n in body.get("always") or []])
     elif what == "withdraw":

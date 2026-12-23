@@ -148,13 +148,13 @@ DECLARED = re.compile(r"^(?:(?:export|default|public|internal|open|abstract|fina
 CONSTANT = re.compile(r"^(\w{4,})\s*(?::[^=\n]+)?=(?!=)", re.M)     # Python、Ruby 顶格写的常量
 
 
-def _reached(wt: Path, cfg: dict, below: set[str], files: set[str]) -> set[str]:
+def _reached(wt: Path, cfg: dict, below: set[str], files: set[str], base: str = "") -> set[str]:
     """这些下游里，哪些用到了改动（files）：提到了改过的文件的名字或里面声明的名字（整词），或提到了改动所在模块里直接用它的文件。
     再往外不找：隔了几层的，接口改坏了中间那层先编不过，行为变了由每日检查兜底；一层层找下去，几乎改什么都会把下游全拉进来。
     别人不提它自己名字的，换成提得到的：实现类换成它的接口、父类，入口文件（index、__init__）换成所在的目录。
     改过的文件按改之前和现在的内容一起取名字：改了名、删了的，下游用的还是旧名字。取不出能搜的名字的代码文件，当成下游全用到了。
-    项目可以在 common_names 里补自己的常见名。"""
-    base = git.sh(wt, "merge-base", cfg["main"], "HEAD")[1]
+    项目可以在 common_names 里补自己的常见名。base 是改动从哪里算起，不给就是拉出工作间的地方。"""
+    base = base or git.sh(wt, "merge-base", cfg["main"], "HEAD")[1]
     common = COMMON | {w.lower() for w in cfg.get("common_names", [])}
     near = below | {n for f in files for n in config.users(cfg, f)}
     where = sorted({cfg["modules"][n]["path"] or "." for n in near})
@@ -225,12 +225,12 @@ def clip(text: str, most: int = 12000) -> str:
 
 
 def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-            allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset()) -> tuple[bool, str, list[str]]:
+            allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset(), light=frozenset(), original=None) -> tuple[bool, str, list[str]]:
     """按顺序跑这些模块的这些步骤。返回 (通过, 说明, 没过的和没验成的模块)。
     一轮把错报全：测试没过的接着跑别的模块，构建没过的只跳过它自己的测试和依赖它的模块。只报第一个的，修一轮暴露下一个，轮数成倍地多。
     只编译看有没有编坏的下游（compiled）例外：要验的模块已经没过，改完它们得重编，先不编，早点把错交出去。"""
     with build.steady(wt):
-        return _run_plan(project, wt, cfg, plan, job, heavy, changed, allow, baseline, upstream, compiled)
+        return _run_plan(project, wt, cfg, plan, job, heavy, changed, allow, baseline, upstream, compiled, light, original)
 
 
 CUT = "……（报错太多，这里没列全）"
@@ -245,10 +245,13 @@ def _short(out: str, share: int) -> str:
 
 
 def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-              allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset()) -> tuple[bool, str, list[str]]:
+              allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset(), light=frozenset(), original=None) -> tuple[bool, str, list[str]]:
+    """light 是下游里只编译、不跑检查插件的（构建命令分 FACTORY_ROLE 的，见 build.roled）；要验它们自己时再完整构建。
+    original 是只为下游构建、改动又影响不到的模块在主分支上的构建指纹（build.originals）：可以直接用那时的产物。"""
     lines, failures, broken, early, unrun = [], [], set(), {}, []
+    light, original = upstream | light, original or {}
     plan = [(n, k) for n, k in plan if cfg["modules"][n][k]]
-    spared = build.unneeded(project, wt, cfg, plan, changed, upstream)
+    spared = build.unneeded(project, wt, cfg, plan, changed, upstream, light)
     for name in sorted(spared):
         records.add(project, step="build", module=name, job=job, ok=True, skipped=True, seconds=0, wait_seconds=0)
         lines.append(f"[{name} {build.LABEL['build']}] 同样的内容构建通过过，这次也没有要用它产物的，跳过")
@@ -263,30 +266,35 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
             lines += [f"[{name} {build.LABEL[kind]}] 改到的模块没过，先不编译下游"] if name in compiled else []
             continue
         if kind in cfg["together"] and (name, kind) not in early:
-            # 项目配了一次跑几个模块的命令：接下来连着的同一步合成一次调用（只为下游构建的和要验的分开）；定不下来的（说不清哪个没过）照常逐个跑
+            # 项目配了一次跑几个模块的命令：接下来连着的同一步合成一次调用（要跑检查的和不用跑的分开）；定不下来的（说不清哪个没过）照常逐个跑
             group = []
             for n, k in plan[i:]:
-                if k != kind or (n in upstream) != (name in upstream):
+                if k != kind:
+                    break
+                # 只为下游构建的（不是要看有没有编坏的下游）能和要验的放进同一次，前提是命令分得清各自的角色
+                if (n in light) != (name in light) and not (kind == "build" and (n if n in light else name) in upstream and build.mixes(wt, cfg, n)):
+                    if build.ready(project, wt, cfg, n, kind, changed, n in light):        # 已经有了，不用跑，不隔断
+                        continue
                     break
                 if not broken & ({n} | config.upstream(cfg, {n})):
                     group.append(n)
             done = build.run_many(project, wt, cfg, group, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline,
-                                  upstream=name in upstream)
+                                  upstream=light, original=original)
             early |= {(n, kind): done.get(n) for n in group}
         hit = early.pop((name, kind), None)
         ok, out, skipped, timed_out = hit or build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow,
-                                                       baseline=baseline, upstream=name in upstream)
+                                                       baseline=baseline, upstream=name in light, original=original.get(name, ""))
         flaky = False
         if timed_out:
             # 超时、被系统结束多半是机器忙，不是代码错：再跑一次，还这样才算没过，交给接手的人时说明
             ok, out, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True,
-                                                      upstream=name in upstream)
+                                                      upstream=name in light, original=original.get(name, ""))
             out += "\n（连续两次超时、被系统结束或像是环境的问题：先看是不是测试本身太慢、卡住或太占内存，不一定是代码逻辑错）" if timed_out else ""
         elif not ok and heavy and kind in ("test", "quick", "full"):
             # 整批门禁和每日检查的测试没过：原样再跑一次，过了的是不稳定的测试，不让模型白修一轮、不替用户提修复需求，记进报表。
             # 自测和工单门禁当场不重跑：开发要拿到真报错
             ok, again, skipped, timed_out = build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True,
-                                                      upstream=name in upstream)
+                                                      upstream=name in light, original=original.get(name, ""))
             flaky, out = ok, out if ok else again
             if flaky:
                 records.add(project, step="flaky", module=name, kind=kind, job=job)
@@ -326,24 +334,83 @@ def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str 
 PHASE = {"lint": 0, "build": 1, "quick": 2, "full": 2, "test": 2}
 
 
-def _plan(cfg: dict, names: set[str], compiled: set[str], steps) -> tuple[list[tuple[str, str]], set[str]]:
+def _plan(cfg: dict, names: set[str], compiled: set[str], steps, light=frozenset()) -> tuple[list[tuple[str, str]], set[str]]:
     """要验的模块（names）跑 steps 给的几步，只构建的下游（compiled）只构建，它们依赖的模块先构建出来（feeding：只为下游构建，
     命令拿到 FACTORY_ROLE=upstream，可以跳过检查插件）。项目说上游不用先构建的（prebuild = false：Cargo、Go 这类自己会编依赖），不排它们。
     配了一次跑几个模块的命令（together）的，同一步排在一起：先全部静态检查，再全部构建，再全部测试，好合成一次调用。"""
     feeding = config.upstream(cfg, names | compiled) - names - compiled if cfg["prebuild"] else set()
-    plan = [(n, k) for n in config.ordered(cfg, names | compiled | feeding) for k in (steps(n) if n in names else ("build",))]
+    order = config.ordered(cfg, names | compiled | feeding)
+    if cfg["together"].get("build"):
+        order = min((_grouped(cfg, order, feeding | light, first) for first in (True, False)), key=lambda o: sum((a in feeding | light) != (b in feeding | light) for a, b in zip(o, o[1:])))
+    plan = [(n, k) for n in order for k in (steps(n) if n in names else ("build",))]
     return (sorted(plan, key=lambda p: PHASE[p[1]]) if cfg["together"] else plan), feeding
 
 
+def _grouped(cfg: dict, order: list[str], light: set[str], first: bool) -> list[str]:
+    """只编译的和要验的不能合进同一次调用：交错着排，一次就切成很多次。不违反依赖的前提下把同一类的排到一起；
+    first 是先排只编译的那一类。order 是按依赖排好的。"""
+    waits = {n: config.upstream(cfg, {n}) & set(order) - {n} for n in order}
+    out, left, turn = [], list(order), first
+    while left:
+        done = set(out)
+        for n in [n for n in left if (n in light) == turn]:
+            if waits[n] <= done:
+                out.append(n)
+                done.add(n)
+        left, turn = [n for n in left if n not in done], not turn
+    return out
+
+
+def _checkers(cfg: dict, names: set[str]) -> set[str]:
+    """检查别的模块的模块（架构规则、接口兼容、登记核对这类，checks）：它依赖的模块改了就跟着验，它的快测按改动挑要跑的检查。"""
+    return {n for n, m in cfg["modules"].items() if m["checks"] and config.upstream(cfg, {n}) & names}
+
+
+def _using(project: Path, wt: Path, cfg: dict, names: set[str], files: set[str], whole: bool, job: str, base: str = "") -> set[str]:
+    """依赖这些模块的（whole 是全部下游，不然是直接依赖的）里，哪些用到了改动。"""
+    below = (config.downstream(cfg, names) if whole else {n for n, m in cfg["modules"].items() if set(m["deps"]) & names}) - names
+    # 测试和不归模块的文档，下游用不到：文档里提到的类名不是它声明的，拿去搜会把下游几乎全拉进来
+    code = {f for f in files if not config.TEST_FILE.search(f) and (config.users(cfg, f) or not f.lower().endswith(config.DOCS))}
+    if below and cfg["affected"]:         # 项目自己说影响到哪些下游（按模块路径引用、搜名字会漏的）
+        said = _ask(project, wt, cfg, cfg["affected"], sorted(files), job, "affected")
+        return below if said is None else said & below
+    return _reached(wt, cfg, below, code, base) if below else below
+
+
+COMMENT = re.compile(r"\s*(//|/?\*|#|--|<!--|$)")
+
+
+def _adds(wt: Path, files: set[str]) -> bool:
+    """没提交的改动是不是全是新增：测试和文档以外的文件，没有改掉或删掉已有的行（空行、注释不算）。"""
+    code = sorted(f for f in files if not config.TEST_FILE.search(f) and not f.lower().endswith(config.DOCS))
+    failed, diff = git.sh(wt, "diff", "HEAD", "-U0", "--no-renames", "--no-ext-diff", "--", *code) if code else (0, "")
+    return not failed and "\nBinary files" not in diff and not any(not COMMENT.match(l[1:]) for l in diff.splitlines() if l.startswith("-") and not l.startswith("--- "))
+
+
+def _arrived(project: Path, wt: Path, cfg: dict, since: str, job: str) -> set[str] | None:
+    """变基带进来的改动（主分支 since 以后的）影响到哪些模块，和整批门禁一样判断；说不清的（改到公共文件、项目配置）是 None。"""
+    code, out = git.sh(wt, "diff", "--name-only", "--no-renames", since, cfg["main"])
+    files = set(out.splitlines())
+    if code or any(config.shared(cfg, f) or f in config.OWN for f in files):
+        return None
+    names = {n for f in files for n in config.users(cfg, f)}
+    names |= _checkers(cfg, names)
+    return names | _using(project, wt, cfg, names, files, True, job, since)
+
+
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, assertions: list[str] = (),
-          whole: bool = False, full: bool = False, wide: bool | None = None, job: str = "", excused=frozenset()) -> tuple[bool, str]:
+          whole: bool = False, full: bool = False, wide: bool | None = None, job: str = "", excused=frozenset(),
+          since: str = "", built=frozenset(), soon: bool = False) -> tuple[bool, str]:
     """files 是要验的改动。allowed 给了就查白名单和已有断言（工单）；whole 是整批：依赖它们的模块也一起验。
-    依赖它们的模块只管用到了改动的（_reached）：工单门禁编译直接依赖的那些（接口、签名改坏了当场拦住），整批的构建并跑测试。
-    excused 是静态检查在主分支上本来就没过的模块（develop.gated）：不为它们停在静态检查这一步。
+    依赖它们的模块只管用到了改动的（_reached）：工单门禁只编译直接依赖的那些（接口、签名改坏了当场拦住），整批的完整构建、跑检查和测试。
+    excused 是静态检查在主分支上本来就没过的模块（develop.gated）：不为它们停在静态检查这一步，整批的不再查它们的静态检查。
     改到不属于任何模块的非文档文件（根构建配置这类，config.shared）的，影响到哪些模块程序判断不了：
     项目配了范围命令（scope）的按它说的加进来；没配或它说不清的，按用户的决定（wide），没决定过就停下问。
     要验的模块依赖的模块先构建出来，本工作间里已有同样内容的产物就跳过。
     模块配了快测的用快测（工单和整批都是，改了什么测什么），整套测试由每日检查兜底。配了静态检查的先跑它。
+    since 是变基后再验、本批改动没变时给的，变基前主分支的位置：这一批在那上面已经验过，只再验主分支新进来的改动也影响得到的模块；
+    影响不到的，变基前的产物（built，见 build.standing）接着用。
+    soon 是整批门禁马上接着跑（最后一张工单）：改动全是新增、没动已有代码的，不先单独编译一遍下游，它们紧接着就会完整构建，同样的内容不编两遍。
     full 是合入前那一次（整批门禁）：本批改到的模块配了完整检查（full：整套测试、覆盖率、变异测试这类，漏了代价大的）的，用它代替快测。"""
     build.forget(wt)        # 会话、合冲突都可能改过文件
     cfg = _config(project, wt, job)
@@ -359,24 +426,36 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     if whole and common:
         names |= _scope(project, wt, cfg, common, wide, job)
     direct = set(names)
-    # 检查别的模块的模块（架构规则、接口兼容、登记核对这类，checks）：它依赖的模块改了就跟着验，它的快测按改动挑要跑的检查
-    names |= {n for n, m in cfg["modules"].items() if m["checks"] and config.upstream(cfg, {n}) & names}
-    below = (config.downstream(cfg, names) if whole else {n for n, m in cfg["modules"].items() if set(m["deps"]) & names}) - names
-    # 测试和不归模块的文档，下游用不到：文档里提到的类名不是它声明的，拿去搜会把下游几乎全拉进来
-    code = {f for f in files if not config.TEST_FILE.search(f) and (config.users(cfg, f) or not f.lower().endswith(config.DOCS))}
-    if below and cfg["affected"]:         # 项目自己说影响到哪些下游（按模块路径引用、搜名字会漏的）
-        said = _ask(project, wt, cfg, cfg["affected"], sorted(files), job, "affected")
-        below = below if said is None else said & below
-    elif below:
-        below = _reached(wt, cfg, below, code)
+    names |= _checkers(cfg, names)
+    later = soon and not whole and _adds(wt, files)
+    below = set() if later else _using(project, wt, cfg, names, files, whole, job)
+    affected = names | below       # 改动影响得到的；工单门禁只编译直接依赖的，再往下的后面另找
     names, compiled = (names | below, set()) if whole else (names, below)
-    # 静态检查不用构建、不排队，几分钟就能报出格式和规范问题：先把要验的模块都查完、一次报全，没过就不进构建排队
-    ok, text, bad = _verify(project, wt, cfg, [(n, "lint") for n in config.ordered(cfg, names)], job, whole, files)
-    if not ok and not set(bad) <= excused:
-        return False, text
+    if since and (arrived := _arrived(project, wt, cfg, since, job)) is not None:
+        names &= arrived
+        build.carry(wt, cfg, set(built) - arrived)
+    # 静态检查不用构建、不排队，几分钟就能报出格式和规范问题：先把要验的模块都查完、一次报全，工单没过就不进构建排队。
+    # 整批不停在这一步，和构建、测试的错一轮报全：修一轮要重评审、重排队，分两轮露出来比多跑一次构建贵得多
+    # 只看自己文件的（lint_alone），没改到它就不用查：上游变了结果也不会变
+    lints = [(n, "lint") for n in config.ordered(cfg, names) if not (whole and n in excused) and (n in direct or not cfg["modules"][n]["lint_alone"])]
+    if not whole:
+        ok, text, bad = _verify(project, wt, cfg, lints, job, whole, files)
+        if not ok and not set(bad) <= excused:
+            return False, text
+        lints = []
     test = lambda n: "full" if full and n in direct and cfg["modules"][n]["full"] else "quick" if cfg["modules"][n]["quick"] else "test"
-    plan, feeding = _plan(cfg, names, compiled, lambda n: ("build", test(n)))
-    ok, text, _ = _verify(project, wt, cfg, plan, job, whole, files, allow=assertions, upstream=feeding, compiled=compiled)
+    light = {n for n in compiled if build.roled(wt, cfg, n)}
+    plan, feeding = _plan(cfg, names, compiled, lambda n: ("build", test(n)), light)
+    # 只为下游构建的模块里，改动影响不到的用主分支上现成的产物
+    spare = feeding - affected
+    if spare and not whole:
+        spare -= _using(project, wt, cfg, names, files, True, job)
+    ok, text, _ = _verify(project, wt, cfg, lints + plan, job, whole, files, allow=assertions, upstream=feeding, compiled=compiled, light=light,
+                          original=build.originals(wt, cfg, spare))
+    if later:
+        text = f"用到改动的下游没在这里编译，整批门禁接着完整构建\n{text}"
+    if loose := sorted(f for f in files if config.stray(cfg, f) and not config.users(cfg, f)):
+        text = f"{'、'.join(loose)} 是没登记成模块的工程自己的测试，没有验；要验就把那个目录登记进 factory.toml\n{text}"
     # 工单里改到不属于任何模块的：说明白没验，不能让人以为验过了
     return ok, f"{'、'.join(common)} 不属于任何模块，这里没验，整批门禁按影响到的模块验\n{text}" if common and not whole else text
 
@@ -702,7 +781,8 @@ def main() -> int:
                 notes = f"\n\n改到的文件还要守下面的规则，开工时没给过，对照改一遍：\n\n{rules}" if rules else ""
             elif over := violations(wt, files, mine, cfg["main"], tests, cfg=cfg):
                 notes = "\n\n下面这些要在回复的 allow、assertions 里补上才算数，补不了的改回去：\n" + "\n".join(f"- {v}" for v in over)
-            ok, text = check(Path(project), wt, files, allowed=mine if ticket else None, assertions=tests, job=job)
+            ok, text = check(Path(project), wt, files, allowed=mine if ticket else None, assertions=tests, job=job,
+                             soon=bool(os.environ.get("FACTORY_SOON")))
     except Enough:
         ok, text = True, ("自测还没跑完（在排队，或构建本来就久），到这里为止没有验完的由工厂接着验：没过会带着报错回来找你。"
                           "这不是没过。不要再跑、不要等，通读一遍改动就结束。")

@@ -175,6 +175,17 @@ def _proofs(d: dict) -> dict[str, list[dict]]:
     return out
 
 
+def _misjudged(name: str, wrong: dict[str, tuple[str, str]]) -> questions.Stuck:
+    """评审说验收场景写错了：由用户定以哪个为准，选一项就算定了，这几条不再问。场景是用户确认过的，不自动按推荐定（business）。"""
+    said = "\n".join(f"- 〔{k}〕{text}\n  评审说：{why}" for k, (text, why) in wrong.items())
+    return questions.Stuck(said, {
+        "title": f"{name} 有 {len(wrong)} 条验收场景可能写错了，以哪个为准", "detail": f"这些验收场景和需求或别的场景矛盾，照着改会改错：\n{said}", "items": sorted(wrong),
+        "options": [{"label": "场景写错了，照评审说的", "effect": "按评审指出的核对，代码不用照写错的场景改", "change": False, "note": f"这几条场景写错了，以评审说的为准：\n{said}"},
+                    {"label": "场景没错，照原文", "effect": "按场景原文核对，没做到的让开发改", "change": False, "note": f"这几条场景没写错，照原文核对，没做到的是阻断项：{'、'.join(wrong)}"}],
+        "recommend": 0, "basis": questions.BASES[2], "reason": "评审对照需求和代码看出来的；两边都不对的，在补充说明里写清应该是什么",
+        "cost": "评审再核对一次这几条", "reversible": True, "costs_money": False, "business": True})
+
+
 def _settled(owners: list[dict]) -> dict[str, set[str]]:
     """用户答过“验收场景写错了”的：问题编号 → 答的是哪几条。只有这几条能拿它当依据，别的问题的答案不算。"""
     return {d["id"]: set(d["items"]) for o in owners for d in o.get("decisions") or [] if d.get("items")}
@@ -284,8 +295,7 @@ def _verdict(job, prompt: str, resume: str, step: str, name: str, runs: bool, it
     if data:
         wrong = {c["id"]: c["wrong"] for c in data["checked"] if isinstance(c, dict) and c.get("id") in needed and c.get("wrong")}
         if wrong:
-            raise questions.Stuck("这些验收场景和需求或别的场景矛盾，照着改会改错。在补充说明里写清以哪个为准，再重试：\n"
-                                  + "\n".join(f"- {items[k]}\n  {why}" for k, why in wrong.items()), items=sorted(wrong))
+            raise _misjudged(name, {k: (items[k], why) for k, why in sorted(wrong.items())})
         real = _grounded(data["blocking"], items)
         extra = [b.get("problem") for b in data["blocking"] if isinstance(b, dict) and not _grounded([b], items)]
         failed = {b["violates"] for b in real}

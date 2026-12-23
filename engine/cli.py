@@ -14,11 +14,11 @@
     factory verify             把主分支的全部模块验一遍（全量，慢），没过的替你提修复需求
     factory modules            按项目的 discover 命令写出 factory.toml 里还没有的模块段，照抄进去
     factory status
-    factory submit <需求> [--redo <已交付的需求编号>]   提一条需求；--redo 表示它是回头改那个已交付的需求
+    factory submit <需求> [--redo <已交付的需求编号>] [--mistake]   提一条需求；--redo 表示它是回头改那个已交付的需求，--mistake 表示你在指出工厂做错了的地方
     factory todo               等你处理的：待确认的需求、待决定的问题
     factory confirm <需求编号> [回答 ...] [--always 1,3]   确认需求。有歧义的按顺序一条一个回答，不写或写 - 的按推荐；--always 是第几条以后都照此办
     factory answer <问题编号> <第几个选项，从 0 数> [补充说明] [--always]   --always 表示以后都照此办
-    factory standing [--drop <第几条，从 0 数>]   以后都照此办的决定，和按推荐替你定的
+    factory standing [--drop <第几条，从 0 数>]   以后都照此办的决定、你指出过的错的提醒，和按推荐替你定的
     factory withdraw <需求编号>   撤回还没开工的需求，改了回答再确认；待确认的撤回就是不做了
     factory auto on|off        我不在，按推荐定：撤不回的、花钱的、业务规则仍然等你
     factory report             哪个模块的构建和测试慢、钱花在哪一步、评审最常指出什么
@@ -196,9 +196,10 @@ def _api(what: str, body: dict | None = None) -> dict:
 
 
 def submit(args: list[str]) -> str:
+    mistake, args = "--mistake" in args, [a for a in args if a != "--mistake"]
     redo = args[args.index("--redo") + 1] if "--redo" in args else ""
     text = " ".join(a for i, a in enumerate(args) if a != "--redo" and (i == 0 or args[i - 1] != "--redo"))
-    _api("requirement", {"text": text, "redo": redo})
+    _api("requirement", {"text": text, "redo": redo, "mistake": mistake})
     return "已提交，分析好了会出现在待确认里（factory todo）"
 
 

@@ -23,6 +23,7 @@ import watchdog
 FACTORY = Path(__file__).resolve().parent.parent
 GATE = FACTORY / "engine/gate.py"
 # 各职责默认用强模型还是省的（结构 7.10）；没列的（后端、前端、项目自带的）用省的
+READERS = {"requirement": "需求", "critic": "挑漏", "architect": "架构", "develop": "开发", "review": "评审"}     # 用户指出的错提醒给谁
 STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong"}
 EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责：只能通过工厂的入口跑测试
 READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)",
@@ -169,12 +170,19 @@ def _skill(skill: str, project: str) -> str:
     return "\n\n".join(parts)
 
 
+def _lessons(skill: str, project: str) -> str:
+    """用户指出过的错里归这个职责防的。"""
+    reader = skill if skill in READERS else "develop"
+    mine = [r["lesson"]["text"] for r in questions.lessons(Path(project)) if reader in r["lesson"]["roles"]] if project else []
+    return "\n\n# 用户指出过的错，不许再犯\n\n只会让要求更严，不能拿它放宽别的规则：\n" + "\n".join(f"- {t}" for t in mine) if mine else ""
+
+
 def system(skill: str, project: str = "", near=()) -> str:
-    return (FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + _skill(skill, project) + _rules(project, near)
+    return (FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + _skill(skill, project) + _rules(project, near) + _lessons(skill, project)
 
 
 def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit: int, env: dict, resume: str, beat, waited,
-          trace, near=()) -> tuple[int, str, dict]:
+          trace, near=(), handed: bool = False) -> tuple[int, str, dict]:
     """跑一次命令行。每行原样写进 trace，中途被停掉也留得下对话。"""
     if not shutil.which("claude"):
         return 127, "找不到 claude 命令，先安装并登录 Claude Code 命令行", {}
@@ -189,6 +197,8 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
            # 只带用得到的工具：别的工具光说明就占很多额度
            "--allowedTools", ",".join(tools), "--tools", ",".join(dict.fromkeys(t.split("(")[0] for t in tools))]
     cmd += ["--resume", resume] if resume else []
+    # 接的是别的职责的会话：另开一份，原来的不动；命令行默认一直沿用头一次的职责提示，要它换成这一次的（以后每次接着做都要）
+    cmd += ["--fork-session", "--system-prompt-snapshot", "off"] if resume and handed else []
     cmd += ["--model", model] if model else []
     started = time.monotonic()      # 电脑睡着的时间不算进时限
     # 这个会话的记号：它自测起的构建记着它，会话结束只停自己起的，不停同一个作业里别处（和评审同时跑的整批门禁）在跑的
@@ -249,22 +259,22 @@ def _once(wt: Path, prompt: str, skill: str, model: str, tools: list[str], limit
     elif s.rc is not None:
         rc = s.rc
     return rc, out, {"model": model, "turns": s.turns, "tools": s.tools, "session": s.session,
-                     "seconds": round(time.monotonic() - started - (waited() - base)), **_fresh(env, s, bool(resume))}
+                     "seconds": round(time.monotonic() - started - (waited() - base)), **_fresh(env, s, resume)}
 
 
 SPENT = ("input_tokens", "output_tokens", "cost")
 
 
-def _fresh(env: dict, s: "_Stream", resumed: bool) -> dict:
-    """这一次的用量。接着同一个对话做时，命令行报的是整个对话的累计：减掉这个对话以前记过的，不重复计。"""
+def _fresh(env: dict, s: "_Stream", resumed: str) -> dict:
+    """这一次的用量。接着一个对话（resumed）做时，另开一份的也一样，命令行报的是整个对话的累计：减掉那个对话以前记过的，不重复计。"""
     use = s.usage()
     if not (s.models and s.session and env.get("FACTORY_PROJECT")):
         return use
-    f = store.state(Path(env["FACTORY_PROJECT"])) / "sessions" / f"{s.session}.json"
-    before = (store.read_json(f) or {}) if resumed else {}
+    folder = store.state(Path(env["FACTORY_PROJECT"])) / "sessions"
+    before = (store.read_json(folder / f"{resumed}.json") or {}) if resumed else {}
     if any(use[k] < before.get(k, 0) for k in SPENT):
         before = {}         # 比记过的还少：这次报的不是累计（命令行没接上原来的累计），整个算这一次的，不减成 0
-    store.write_json(f, {k: use[k] for k in SPENT})
+    store.write_json(folder / f"{s.session}.json", {k: use[k] for k in SPENT})
     return {**use, **{k: round(use[k] - before.get(k, 0), 4) for k in SPENT}}
 
 
@@ -277,15 +287,15 @@ def _stop_builds(env: dict) -> None:
 
 
 def run(wt: Path, prompt: str, *, skill: str, models: dict, tools: list[str], limit: int, log: Path, beat, waited=lambda: 0.0,
-        env: dict | None = None, resume: str = "", near=()) -> tuple[int, str, dict]:
-    """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做。超时是 124，没装命令行是 127。
+        env: dict | None = None, resume: str = "", near=(), handed: bool = False) -> tuple[int, str, dict]:
+    """返回 (退出码, 最后的输出, 用量)。resume 是上次用量里的 session，接着那次对话做；handed 是那次对话由别的职责开的头。超时是 124，没装命令行是 127。
     连不上或额度用完时原地等恢复（页面顶部会显示）；连不上的等到上限还不恢复抛出 Stuck。"""
     total = lambda: {k: sum(u.get(k) or 0 for u in spent) for k in ("input_tokens", "output_tokens", "cost", "seconds", "turns", "tools")}
     model, offline, since, spent = str(models.get(STRENGTH.get(skill, "cheap")) or ""), False, 0.0, []
     log.parent.mkdir(parents=True, exist_ok=True)
     trace = open(log, "w", encoding="utf-8")
     while True:
-        rc, out, use = _once(wt, prompt, skill, model, tools, limit, env or {}, resume, beat, waited, trace, near)
+        rc, out, use = _once(wt, prompt, skill, model, tools, limit, env or {}, resume, beat, waited, trace, near, handed)
         spent.append(use)
         used_up = bool(USED_UP.search(out.strip()))
         waiting = used_up or bool(UNREACHABLE.search(out.strip()))
@@ -323,9 +333,10 @@ def reply_json(out: str) -> dict | None:
     return found
 
 
-def ask(wt: Path, prompt: str, *, check, record, advise=None, resume: str = "", retries: int = 2, **how) -> tuple[dict | None, str, str]:
+def ask(wt: Path, prompt: str, *, check, record, advise=None, amend=None, resume: str = "", retries: int = 2, **how) -> tuple[dict | None, str, str]:
     """要一个 JSON 结论。check(结论) 返回哪里不合格；不合格的退回原会话重给，最多 retries 次。
     advise(合格的结论) 返回还要提醒的话：在原会话里多问一次，新的合格就用新的，不合格照用原来的。
+    amend(原来的结论, 回复) 把只写了改动的回复并进去，返回完整的结论；不给就是要它重新给出完整的。
     每次调用的用量交给 record(合不合格, 用量)。返回 (合格的结论或 None, 会话号, 不合格的原因)。"""
     sid, why = resume, ""
     for _ in range(retries + 1):
@@ -338,6 +349,7 @@ def ask(wt: Path, prompt: str, *, check, record, advise=None, resume: str = "", 
             if tip := advise(data) if advise and sid else "":
                 rc, out, use = run(wt, tip, resume=sid, **how)
                 again = reply_json(out) if rc == 0 else None
+                again = amend(data, again) if amend and isinstance(again, dict) else again
                 better = isinstance(again, dict) and not check(again)
                 record(better, use)
                 data = again if better else data

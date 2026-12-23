@@ -19,6 +19,8 @@ TOLD = 800      # 做完一张工单时说的话留末尾多少字，给同一�
 STOP = re.compile(r"^\W*FACTORY_STOP[:：]\s*(.+?)\W*$", re.M)
 ALREADY = re.compile(r"^\W*FACTORY_ALREADY[:：]\s*(.+?)\W*$", re.M)
 TOOLS = session.READ_ONLY + session.EDIT
+HANDED = ("设计定稿了，现在由你接着写代码：职责换成开发，以现在的规矩和下面的工单为准。前面读过的代码不重新通读，要改的文件改之前再看一眼。"
+          "工作间现在是 {wt}，前面出现的别的工作间路径不再用。")
 
 
 def _prompt(job, batch: dict, t: dict, leftover: bool) -> str:
@@ -162,22 +164,39 @@ def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> Non
         _work(job, t, message, problem, resume)
 
 
+def _last(job, batch: dict, tid: str) -> bool:
+    """这一批只剩这张工单，做完整批门禁马上和评审同时跑（deliver.start）。"""
+    from stages import deliver
+    return all(t["status"] == "done" for t in batch["tickets"] if t["id"] != tid) and deliver.together(job)
+
+
 def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
     tid, batch = t["id"], store.load(job.project, "batches", job.target)
     patch = store.state(job.project) / "patches" / f"{tid}.patch"
     if lost := git.restore_patch(job.wt, patch):
         problem += f"\n上次存下的半截改动打不回去，照着它重做：\n{lost[-4000:]}"
     env = {"FACTORY_PROJECT": str(job.project), "FACTORY_BATCH": batch["id"], "FACTORY_TICKET": tid, "FACTORY_JOB": job.id}
+    if soon := not problem and _last(job, batch, tid):
+        env["FACTORY_SOON"] = "1"
+    design_session = "" if resume or problem else t.get("design_session", "")      # 设计的会话还没交接过：接着它写
     last = ""
     for attempt in range(1, FIXES + 2):
         prompt = (f"工单 {tid} 还有下面的问题。一次改完，同类问题在本工单的改动里一并查，改完运行 `python3 {session.GATE}` 自测。\n\n```\n{gate.clip(problem)}\n```"
                   + (f"\n\n{questions.decided(batch)}" if attempt == 1 else "") if resume
                   else _prompt(job, batch, t, bool(git.changed(job.wt))) + (f"\n\n要解决的问题：\n{gate.clip(problem)}" if problem else ""))
+        go = lambda prompt, resume: session.run(
+            job.wt, prompt, skill=t["role"], models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, "ticket"), near=t["allowed_paths"],
+            env=env, resume=resume, handed=bool(t.get("design_session")), log=store.state(job.project) / "logs" / f"{tid}-{job.id}-{attempt}.log",
+            beat=lambda doing, **more: job.beat(f"{tid} {doing}", **more), waited=job.waited)
         try:
-            rc, out, use = session.run(job.wt, prompt, skill=t["role"], models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, "ticket"),
-                                       near=t["allowed_paths"],
-                                       env=env, resume=resume, log=store.state(job.project) / "logs" / f"{tid}-{job.id}-{attempt}.log",
-                                       beat=lambda doing, **more: job.beat(f"{tid} {doing}", **more), waited=job.waited)
+            if design_session:
+                rc, out, use = go(f"{HANDED.format(wt=job.wt)}\n\n{prompt}", design_session)
+                if rc not in (0, 124) and not use.get("tools"):      # 接不上（会话没了、命令行太旧）：照常新开一个
+                    design_session, t = "", {**t, "design_session": ""}
+                    _set(job, tid, design_session="")
+            if not design_session:
+                rc, out, use = go(prompt, resume)
+            design_session = ""
         except questions.Stuck:     # 命令行用不了、断网太久：半截改动存起来，恢复后接着做
             git.save_patch(job.wt, patch)
             raise
@@ -199,7 +218,7 @@ def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
             job.beat(f"{tid} 过门禁")
             ok, files, made, problem = gate.sync(job.project, job.wt, files, job.id)
             if ok:
-                ok, problem = gated(job, files, attempt == 1, allowed=t["allowed_paths"] + made, assertions=t.get("assertions") or [])
+                ok, problem = gated(job, files, attempt == 1, allowed=t["allowed_paths"] + made, assertions=t.get("assertions") or [], soon=soon)
             if ok and rc != 0:      # 门禁过了、会话却没正常结束（多半是超时）：不能拿“通过”的清单当问题去修
                 ok, problem = False, "上次会话没有正常结束（多半是超时），代码已经过了门禁。逐条核对验收标准做完没有，没做完的接着做，做完就结束。"
         records.add(job.project, step="ticket", batch=batch["id"], ticket=tid, attempt=attempt, ok=ok, files=len(files), **use)

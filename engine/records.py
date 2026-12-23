@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
+import questions
 import store
 
 BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60, "lint": 5 * 60}      # 没有历史时的起步值，秒；没列的步骤是 40 分钟；finish 是一批写完到合入（评审、门禁、合入）
@@ -373,6 +374,12 @@ def report(project: Path) -> str:
     lines += [f"  {rid} {minutes(v['lead']) if v['lead'] else '—'} {v['cost']:.2f} {v['asked']} {v['redone']}" for rid, v in per_requirement(project).items()]
     lines += ["花费（折合美元）：步骤 金额"] + [f"  {say(k)} {v:.2f}" for k, v in cost.most_common() if v]
     lines += ["评审指出最多的（值得写进 [[rules]] 规则文件的）：次数 违反了哪一处"] + [f"  {n} {v}" for v, n in found.most_common(10)]
+    if wrong := [r for r in store.every(project, "requirements") if r.get("lesson")]:
+        live = {r["id"] for r in questions.lessons(project)}
+        lines += ["你指出过的错：编号 现在怎样 为什么没拦住"]
+        lines += [f"  {r['id']} {'还在提醒' if r['id'] in live else '你删掉了' if r['lesson'].get('dropped') else '已有检查拦着' if r['lesson']['rooted'] and r['state'] == 'delivered' else '又犯过'} {r['lesson']['why']}" for r in wrong]
+        if engine := [f"  {r['id']} {r['lesson']['factory']}" for r in wrong if r["lesson"].get("factory")]:
+            lines += ["其中要改工厂本身的（工厂不改自己的规矩和检查，由你定）："] + engine
     lines += ["评审的建议（没要求改，要做就提一条需求）："]
     lines += [f"  {b['id']} {s}" for b in store.every(project, "batches") for s in (b.get("review") or {}).get("suggestions") or []]
     return "\n".join(lines)

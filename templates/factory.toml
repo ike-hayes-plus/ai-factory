@@ -44,8 +44,10 @@ main = "main"
 # prebuild = false                 # 上游不用先构建（Cargo、Go 自己会编依赖）
 # discover = "bash tools/modules.sh"       # 从构建工具读出模块和依赖：{"模块名": {"path": "目录", "deps": [...]}}。
 #                                  # factory modules 用它生成下面的模块段，每日检查用它核对
-# [together]                       # 几个模块的同一步（build、quick、full、test）合成一次调用，在根目录跑
-# build = 'make build DIRS="$FACTORY_PATHS"'       # 另有 FACTORY_MODULES、FACTORY_ROLE（见下面）；
+# [together]                       # 几个模块的同一步（lint、build、quick、full、test）合成一次调用，在根目录跑
+# build = 'make build DIRS="$FACTORY_PATHS"'       # 另有 FACTORY_MODULES、FACTORY_ROLE（见下面），
+#                                  # 和模块一一对应的 FACTORY_FINGERPRINTS、FACTORY_ORIGINALS、FACTORY_ROLES（每个模块各自的角色：
+#                                  # 命令认它，要验的和只要产物的就能合成一次，少起很多次）；
 #                                  # 没过时输出 FACTORY-FAILED <模块名>，一行一个，说不出的逐个重跑
 # [[uses]]                         # 用别的项目装进本机的构件。那边装出新的，这边补一次检查
 # project = "../platform"
@@ -70,8 +72,10 @@ main = "main"
 # - 几条线同时跑：并行数用 FACTORY_CPUS，端口和库名用 FACTORY_LANE 错开，本地仓库放在工作间里。
 # - 脚本放在本仓库里。
 # 命令拿得到 FACTORY_ROOT（工作间）、FACTORY_MODULE；构建和测试另有 FACTORY_FINGERPRINT（同样内容可以按它取回产物）、
-# FACTORY_LAST_FAILURE（上次没过的输出），合成一次调用时这两个没有；
-# 命令里有管道的，哪一段没过都算没过（接 head 会让前面的提前断开，也算没过）；FACTORY_ROLE=upstream 是只为下游构建，可以跳过检查插件。
+# FACTORY_ORIGINAL（只要产物、改动又影响不到的，是它在主分支上的指纹：取不到同样内容的就取这一份，不用因为上游变了重编；没有是 -。
+#   产物里打包进了上游代码的别用）。产物库放在项目外、每个项目一个目录（比如 ~/.cache 下）：沙箱不许写项目主目录；
+# FACTORY_LAST_FAILURE（上次没过的输出，合成一次调用时没有）；
+# 命令里有管道的，哪一段没过都算没过（接 head 会让前面的提前断开，也算没过）；FACTORY_ROLE=upstream 是只要产物、只看编不编得过，可以跳过检查插件。
 # sync、quick、full 拿得到 FACTORY_CHANGED（装着改到的文件的清单，一行一个）；test 没有，它要跑全。
 
 # [defaults]                       # 各模块都一样的写在这里，模块里写了的以模块为准
@@ -86,6 +90,7 @@ test = "make test"                 # 整套测试：每日检查跑；没配 qui
 # quick = "bash tools/quick.sh"    # 快测：按 FACTORY_CHANGED 只跑相关的，拿不准就跑全部
 # full = "bash tools/full.sh"      # 合入前完整检查，给弄坏了代价大的模块：整批门禁改到它时代替快测
 # lint = "make lint"               # 不用构建的检查，最先跑、不排队。和构建一样重的加 heavy_lint = true
+# lint_alone = true                # 静态检查只看本模块自己的文件（格式、命名这类），不看依赖的类型：没改到它就不用重查
 # sync = "make fmt"                # 整理：格式化、更新锁文件、生成代码。门禁前自动跑，写出的一起提交
 # sync_files = ["app.lock"]        # 整理命令写到模块目录外的文件
 # inputs = ["tools/gen/**"]        # 模块目录外、只影响它的文件

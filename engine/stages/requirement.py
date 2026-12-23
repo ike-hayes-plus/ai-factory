@@ -14,12 +14,12 @@ import store
 from stages import design
 
 
-def submit(project: Path, text: str, redo: str = "") -> str:
-    """提一条需求。redo 是它返工的已交付需求（交付了不符合预期、回头再改的），报表里按它数返工。"""
+def submit(project: Path, text: str, redo: str = "", mistake: bool = False) -> str:
+    """提一条需求。redo 是它返工的已交付需求（交付了不符合预期、回头再改的），报表里按它数返工。mistake 是用户在指出工厂做错了的地方。"""
     if redo and (store.load(project, "requirements", redo) or {}).get("state") != "delivered":
         raise ValueError(f"{redo} 不是已交付的需求")
     _no_secret(text)
-    return store.create(project, "requirements", "R", {"text": text.strip(), "state": "new", "redo": redo})
+    return store.create(project, "requirements", "R", {"text": text.strip(), "state": "new", "redo": redo, "mistake": mistake})
 
 
 def _no_secret(*texts: str) -> None:
@@ -28,9 +28,9 @@ def _no_secret(*texts: str) -> None:
         raise ValueError("里面有像密钥的内容，会被写进需求文档提交进仓库：去掉再提，密钥放进环境变量或密钥文件")
 
 
-def _ask(job, skill: str, prompt: str, check, advise=None) -> dict:
+def _ask(job, skill: str, prompt: str, check, advise=None, amend=None) -> dict:
     data, _, why = session.ask(
-        job.project, prompt, check=check, advise=advise, skill=skill, models=job.cfg["models"], tools=session.READ_ONLY, limit=records.limit(job.project, skill),
+        job.project, prompt, check=check, advise=advise, amend=amend, skill=skill, models=job.cfg["models"], tools=session.READ_ONLY, limit=records.limit(job.project, skill),
         env={"FACTORY_PROJECT": str(job.project), "FACTORY_REQUIREMENT": job.target},
         log=store.state(job.project) / "logs" / f"{job.target}-{skill}-{job.id}.log", beat=lambda doing, **more: job.beat(f"{records.STEPS[skill]} {doing}", **more),
         record=lambda ok, use: records.add(job.project, step=skill, requirement=job.target, ok=ok, **use))
@@ -43,9 +43,44 @@ def _points(items) -> bool:
     return isinstance(items, list) and all(isinstance(i, dict) and all(i.get(k) for k in ("point", "question", "recommend", "reason")) for i in items)
 
 
+def _trail(project: Path, r: dict) -> str:
+    """用户指出错时给会话追查用的经过：说到的（没说到就是最近交付的）需求当时的场景、批次、工单和评审。状态目录会话自己读不到。"""
+    said = set(re.findall(r"\b[RB]-\d+\b", r["text"])) | {r.get("redo")}
+    batches = [b for b in store.every(project, "batches") if b["state"] != "withdrawn"]
+    known = [x for x in store.every(project, "requirements") if x["id"] != r["id"]]
+    named = [x for x in known if x["id"] in said or any(b["id"] in said and b.get("requirement") == x["id"] for b in batches)]
+    out = []
+    for x in named:
+        scenarios = store.state(project) / "scenarios" / f"{x['id']}.md"
+        out.append(f"### {x['id']} {x.get('title', '')}\n用户原话：{x['text']}\n验收场景：\n" + (scenarios.read_text(encoding="utf-8") if scenarios.is_file() else "没有留下"))
+        for b in (b for b in batches if b.get("requirement") == x["id"]):
+            out.append(f"批次 {b['id']}（提交标题以工单号开头，`git log` 查得到）：\n" + "\n".join(f"- {t['id']} {t.get('title', '')}；验收：{'；'.join(t.get('acceptance') or [])}" for t in b["tickets"])
+                       + "".join(f"\n- 评审的建议：{s}" for s in (b.get("review") or {}).get("suggestions") or []))
+    recent = [f"- {x['id']} {x.get('title', '')}" for x in known if x["state"] == "delivered"][-10:]
+    return gate.clip("\n\n".join(out)) if out else "最近交付的需求：\n" + "\n".join(recent) if recent else "还没有交付过需求"
+
+
+def _lesson_flaws(d: dict, r: dict, before: set[str]) -> list[str]:
+    """用户指出的错追查得合不合格。返工也算指出了错；用户只是改了主意的，lesson 给 null。"""
+    x = d.get("lesson")
+    if x is None:
+        return ["缺 lesson：用户在指出工厂做错了，要追查为什么没拦住"] if r.get("mistake") else []
+    if not isinstance(x, dict) or not all(isinstance(x.get(k), str) and x[k].strip() for k in ("why", "text")) or not isinstance(x.get("factory", ""), str):
+        return ["lesson 要有 why、text，factory 是字符串"]
+    return [why for bad, why in (
+        (len(x["text"]) > questions.LESSON_LONG, f"lesson 的 text 每个会话都要带，不超过 {questions.LESSON_LONG} 字"),
+        (not isinstance(x.get("roles"), list) or not x["roles"] or not set(map(str, x["roles"])) <= set(session.READERS), f"lesson 的 roles 从这些里选，至少一个：{'、'.join(session.READERS)}"),
+        (not isinstance(x.get("rooted"), bool), "lesson 的 rooted 是 true 或 false"),
+        (x.get("rooted") is True and not d.get("clear"), "rooted 写了 true，clear 里要有加检查或测试的那一条"),
+        (bool(x.get("same_as")) and x["same_as"] not in before, f"same_as 只能是以前指出过的错：{'、'.join(sorted(before)) or '现在没有'}"),
+        (bool(x.get("same_as")) and not x.get("rooted") and not x.get("factory", "").strip(), "同样的错又被指出，只加提醒已经证明没用：加一道会自动拦住它的检查或测试（rooted），原因在工厂本身的写进 factory"),
+    ) if bad]
+
+
 def run(job) -> None:
-    """分析一个需求，放进待确认池。"""
+    """分析一个需求，放进待确认池。用户指出错的，追查出的提醒马上生效；没有要改的，到此为止。"""
     r, modules = store.load(job.project, "requirements", job.target), job.cfg["modules"]
+    wrong, before = bool(r.get("mistake") or r.get("redo")), {x["id"]: x["lesson"]["text"] for x in store.every(job.project, "requirements") if x.get("lesson") and x["id"] != r["id"]}
     earlier = {x["id"] for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"])}
     # 用的别的项目（[[uses]]）还没交付的需求：这边要用它将来装出的构件的，写成“项目名:R-001”，那边交付了才设计
     elsewhere = {f"{u['name']}:{x['id']}": x.get("title", "") for u in config.used(job.project, job.cfg)
@@ -53,7 +88,10 @@ def run(job) -> None:
 
     def flaws(d: dict) -> list[str]:
         strings = lambda v: isinstance(v, list) and all(isinstance(s, str) and s.strip() for s in v)
-        return [why for bad, why in (
+        learned = _lesson_flaws(d, r, set(before)) if wrong else []
+        if nothing(d):
+            return learned
+        return learned + [why for bad, why in (
             (not d.get("title"), "缺 title"),
             (not strings(d.get("clear")) or not _points(d.get("unclear")), "clear 是字符串列表；unclear 每项要有 point、question、recommend、reason"),
             (not d.get("clear") and not d.get("unclear"), "clear 和 unclear 不能都空"),
@@ -66,6 +104,10 @@ def run(job) -> None:
             (not strings(d.get("depends", [])) or not set(d.get("depends", [])) <= earlier | set(elsewhere),
              f"depends 只能从比它早提的需求、用的别的项目还没交付的需求里选：{'、'.join(sorted(earlier) + sorted(elsewhere)) or '现在没有'}"),
         ) if bad] or (design.ticket_flaws(here, d["ticket"], "ticket", job.target) + uncovered(d) if small(d) else [])
+
+    def nothing(d: dict) -> bool:
+        """用户指出的错，项目里没有要改的，留下提醒就够了。"""
+        return bool(r.get("mistake")) and not any(d.get(k) for k in ("clear", "unclear", "scenarios", "grants", "modules", "new_modules"))
 
     def small(d: dict) -> bool:
         """一张工单就做完的小需求：需求职责给了工单，并且没有要问的、要授权的、要等的，不是返工，代码只动一个模块，不碰业务规则。"""
@@ -89,13 +131,22 @@ def run(job) -> None:
     found = _ask(job, "requirement", "\n\n".join(p for p in [
         f"用户提的需求（{r['id']}）：\n{r['text']}",
         f"这是回头改已交付的 {r['redo']}（factory/requirements/{r['redo']}.md）：先弄清上次为什么没做对。" if r.get("redo") else "",
+        "用户在指出工厂做错了的地方：按技能里“用户指出的错”一节追查，给出 lesson。" if r.get("mistake") else "这是返工：按技能里“用户指出的错”一节追查，给出 lesson；用户只是改了主意的给 null。" if wrong else "",
+        "当时的经过：\n" + _trail(job.project, r) if wrong else "",
+        "以前指出过的错（又犯了的写进 same_as）：\n" + "\n".join(f"- {k} {t}" for k, t in before.items()) if wrong and before else "",
         config.overview(job.cfg),
         "受保护的路径（要改到的必须列进 grants 并写明 paths，没列的后面不许改）：" + "、".join(job.cfg["protected"]) if job.cfg["protected"] else "",
         "比它早提、还没交付的需求：\n" + "\n".join(others) if others else "",
         "用的别的项目还没交付的需求（要用它们将来装出的构件的，写进 depends）：\n" + "\n".join(f"- {k} {t}" for k, t in elsewhere.items()) if elsewhere else "",
         questions.told(job.project), questions.decided(r),
         f"开发职责（ticket 的 role 从这里选）：{'、'.join(sorted(session.roles(job.project)))}"] if p), flaws,
-        advise=lambda d: design.missed(here, [d["ticket"]]) if small(d) else "")
+        advise=lambda d: tip + design.only_changes([d["ticket"]]) if not nothing(d) and small(d) and (tip := design.missed(here, [d["ticket"]])) else "",
+        amend=design.amended(lambda d: [d["ticket"]]))
+    if wrong and found.get("lesson"):
+        store.change(job.project, "requirements", r["id"], {"lesson": found["lesson"]})
+    if nothing(found):
+        store.change(job.project, "requirements", r["id"], {"state": "delivered", "title": found.get("title") or r["text"][:40], "delivered": store.now(), "note": "已记成提醒，项目里没有要改的"})
+        return
     unclear = [{**u, "by": "requirement"} for u in found["unclear"]]
     # 小需求不单独开挑漏和设计：多开两个会话花的时间比写代码还长，漏没漏由评审对照用户原话查（review._gaps，规格 5.1）
     missed = {"missed": []} if small(found) else _ask(job, "critic", "\n\n".join([
