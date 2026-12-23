@@ -266,12 +266,17 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
         if failures and name in upstream | compiled and not any(name in config.upstream(cfg, {n}) for n, _ in plan[i:] if n not in upstream | compiled):
             lines += [f"[{name} {build.LABEL[kind]}] 改到的模块没过，先不编译下游"] if name in compiled else []
             continue
-        if kind in cfg["together"] and (name, kind) not in early:
+        if kind in cfg["together"] and (name, kind) not in early and kind not in cfg["modules"][name]["alone"]:
             # 项目配了一次跑几个模块的命令：接下来连着的同一步合成一次调用（要跑检查的和不用跑的分开）；定不下来的（说不清哪个没过）照常逐个跑
-            group = []
+            group, waits = [], set()
             for n, k in plan[i:]:
                 if k != kind:
                     break
+                if kind in cfg["modules"][n]["alone"]:      # 用自己的命令的单独跑，不隔断别的；依赖它的等它跑完再合
+                    waits.add(n)
+                    continue
+                if waits & config.upstream(cfg, {n}):
+                    continue
                 # 只为下游构建的（不是要看有没有编坏的下游）能和要验的放进同一次，前提是命令分得清各自的角色
                 if (n in light) != (name in light) and not (kind == "build" and (n if n in light else name) in upstream and build.mixes(wt, cfg, n)):
                     if build.ready(project, wt, cfg, n, kind, changed, n in light):        # 已经有了，不用跑，不隔断

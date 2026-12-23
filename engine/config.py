@@ -109,7 +109,9 @@ def parse(text: str) -> dict:
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
                       "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
                       "inputs": [str(p) for p in m.get("inputs", [])], "sync": str(m.get("sync", "")),
-                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False)), "lint_alone": bool(m.get("lint_alone", False)), "business": bool(m.get("business", False))}
+                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False)), "lint_alone": bool(m.get("lint_alone", False)), "business": bool(m.get("business", False)),
+                      # 没用 [defaults] 里那条、写了自己的命令的步骤：和别的模块不是一种工具，不合进 [together]
+                      "alone": [k for k in sorted(STEPS) if raw.get("defaults", {}).get(k) and m.get(k) != raw["defaults"][k]]}
                for name, m in raw.get("modules", {}).items()}
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]

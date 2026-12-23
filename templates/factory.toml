@@ -45,6 +45,7 @@ main = "main"
 # discover = "bash tools/modules.sh"       # 从构建工具读出模块和依赖：{"模块名": {"path": "目录", "deps": [...]}}。
 #                                  # factory modules 用它生成下面的模块段，每日检查用它核对
 # [together]                       # 几个模块的同一步（lint、build、quick、full、test）合成一次调用，在根目录跑
+#                                  # 工具不一样的（后端项目里的前端）别用 [defaults] 的命令，自己写一条，就不会合进来
 # build = 'make build DIRS="$FACTORY_PATHS"'       # 另有 FACTORY_MODULES、FACTORY_ROLE（见下面），
 #                                  # 和模块一一对应的 FACTORY_FINGERPRINTS、FACTORY_ORIGINALS、FACTORY_ROLES（每个模块各自的角色：
 #                                  # 命令认它，要验的和只要产物的就能合成一次，少起很多次）；

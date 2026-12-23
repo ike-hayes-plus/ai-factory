@@ -1011,6 +1011,16 @@ class FactoryTest(unittest.TestCase):
         self.assertIn("[b 静态检查] 没过", text)
         self.assertEqual((self.lines("many"), self.lines("lints")), (["a b c", "a b c"], ["a", "c"]))
 
+    def test_together_leaves_own_command(self):
+        """没用 [defaults] 的命令、自己另写了一条的模块（后端项目里的前端）不塞进合并调用，单独跑；夹在中间也不隔断别的，依赖它的等它跑完。"""
+        deps = {"a": [], "b": [], "c": [], "d": ["b"]}
+        self.configure('main = "main"\n[together]\nbuild = \'echo "$FACTORY_MODULES" >> "$BOX/runs"\'\n[defaults]\nbuild = \'echo "逐个 $FACTORY_MODULE" >> "$BOX/runs"\'\ntest = "true"\n'
+                       + "".join(f'[modules.{n}]\npath = "{n}"\ndeps = {json.dumps(d)}\n' + ('build = \'echo "自己的 b" >> "$BOX/runs"\'\n' if n == "b" else "") for n, d in deps.items()),
+                       **{f"{n}/f": "1\n" for n in deps})
+        engine_git.hide_state(self.repo)
+        self.assertTrue(gate.check(self.repo, self.repo, {f"{n}/f" for n in deps})[0])
+        self.assertEqual(self.lines("runs"), ["a c", "自己的 b", "逐个 d"])
+
     def test_upstream_role(self):
         """只为下游构建的上游拿到 FACTORY_ROLE=upstream（项目可以跳过检查插件）；之后要验它自己时，这份产物不算数，重新构建。
         prebuild = false 的不先构建上游。"""
