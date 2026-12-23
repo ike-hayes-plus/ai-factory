@@ -17,6 +17,7 @@
 
 ```text
 README.md                 怎么安装、怎么用
+CLAUDE.md                 改这个工厂的规矩
 ACCEPTANCE-SPEC.md        验收规格
 STRUCTURE-SPEC.md         本文
 skills/<职责>/SKILL.md    requirement、critic、architect、review；developer 是开发的通用部分，backend、frontend 只写各自的补充
