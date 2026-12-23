@@ -1,6 +1,7 @@
 """开一次 Claude 会话（规格 3、5.4、5.6）：放进技能和红线、选模型、挂护栏、管时限、报动静、记用量、连不上时原地等。"""
 import json
 import os
+import posixpath
 import queue
 import re
 import shlex
@@ -13,6 +14,7 @@ import time
 from pathlib import Path
 
 import config
+import decisions
 import git
 import questions
 import records
@@ -24,7 +26,7 @@ FACTORY = Path(__file__).resolve().parent.parent
 GATE = FACTORY / "engine/gate.py"
 # 各职责默认用强模型还是省的（结构 7.10）；没列的（后端、前端、项目自带的）用省的
 READERS = {"requirement": "需求", "critic": "挑漏", "architect": "架构", "develop": "开发", "review": "评审"}     # 用户指出的错提醒给谁
-STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong"}
+STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong", "rulebook": "strong"}
 EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责：只能通过工厂的入口跑测试
 READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)",
              f"Bash(python3 {GATE} lookup:*)"]
@@ -99,24 +101,68 @@ class _Stream:
                 "output_tokens": pick("output_tokens"), "cost": 0.0}
 
 
+ABOVE = ("~/", "/")      # 仓库外的文件写成主目录下的路径：换了用户名、换了电脑还认得出
+
+
+def _with_imports(files: list, read, beside) -> dict:
+    """这些规则文件和它们用 @路径 引入的（引入的还能再引入），文件 → 内容。命令行自己会展开，会话不加载设置时不会，由这里补上。
+    代码块、反引号里的不算；read 读不到的给 None，beside(文件, 路径) 算出引入的是哪个，不许读的给 None。"""
+    out, todo = {}, list(files)
+    while todo:
+        f = todo.pop(0)
+        if f is None or f in out or (text := read(f)) is None:
+            continue
+        out[f] = text
+        plain = re.sub(r"(?ms)^[ \t]*```.*?^[ \t]*```|`[^`\n]*`", " ", text)
+        todo[:0] = [beside(f, p.rstrip(".,;:，。；：、）)")) for p in re.findall(r"(?:^|(?<=\s))@(\S+)", plain)]
+    return out
+
+
+def committed_rules(project: Path, main: str, files: list[str]) -> dict[str, str]:
+    """主分支上的这些规则文件，连同引入的。只认仓库里的：仓库外的路径由提交的人写，可能指到凭据。"""
+    def read(f: str) -> str | None:
+        code, text = git.sh(project, "cat-file", "blob", f"{main}:{f}")
+        return text if code == 0 else None
+
+    def beside(f: str, p: str) -> str | None:
+        to = posixpath.normpath(posixpath.join(posixpath.dirname(f), p))
+        return None if to.startswith(("../", "/", "~")) else to
+    return _with_imports(files, read, beside)
+
+
+def above(project: Path) -> list[Path]:
+    """项目仓库以外、每个会话都带的 CLAUDE.md：用户全局的，项目所在的上级目录的，连同它们引入的。"""
+    home, files = Path.home(), [Path.home() / ".claude/CLAUDE.md"]
+    files += [d / "CLAUDE.md" for d in reversed(Path(project).resolve().parents) if home in (d, *d.parents)]
+    return list(_with_imports(files, lambda f: f.read_text(encoding="utf-8", errors="replace") if f.is_file() else None,
+                              lambda f, p: Path(os.path.normpath(f.parent / os.path.expanduser(p)))))
+
+
+def beyond(project: Path, entries: list[dict]) -> dict[str, str]:
+    """上面这些文件的内容，去掉用户说过不带的句子（entries 是 decisions 里的）。"""
+    home = str(Path.home())
+    out = {str(f).replace(home, "~", 1): f.read_text(encoding="utf-8", errors="replace") for f in above(project)}
+    for e in entries:
+        if e["kind"] == "ignored" and e["from"] in out:
+            out[e["from"]] = out[e["from"]].replace(e["text"], "")
+    return out
+
+
 def _rules(project: str, near=()) -> str:
     """项目的规矩（CLAUDE.md）：会话不加载设置（--setting-sources ""）时命令行也不读它们，由这里放进提示。
     读用户全局的、项目所在的上级目录的，和项目主分支上提交的：根目录的、项目声明的规范文件（rules_files，比如 AGENTS.md），
     再加 near（开发工单允许改的路径）沿途各级目录里的 CLAUDE.md（web/CLAUDE.md 这类只管那个目录的）。工作间里开发改过的不算。"""
     if not project:
         return ""
-    root, out = Path(project).resolve(), []
-    files = [Path.home() / ".claude/CLAUDE.md"] + [d / "CLAUDE.md" for d in reversed(root.parents) if Path.home() in (d, *d.parents)]
-    out += [f"## {f}\n\n{f.read_text(encoding='utf-8')}" for f in files if f.is_file()]
+    root = Path(project).resolve()
+    out = [f"## {f}\n\n{text}" for f, text in beyond(root, decisions.entries(root)).items()]
     try:
         cfg = config.committed(root)
     except ValueError:
         return "\n\n# 项目的规矩\n\n" + "\n\n".join(out) if out else ""
     dirs = sorted({"/".join(p.strip("/").split("/")[:i]) for p in near for i in range(1, len(p.strip("/").split("/")) + 1)})
     wanted = ["CLAUDE.md", *cfg["rules_files"], *(f"{d}/CLAUDE.md" for d in dirs)]
-    for rel in dict.fromkeys(wanted):
-        code, text = git.sh(root, "show", f"{cfg['main']}:{rel}")
-        out += [f"## {root / rel}（主分支上的）\n\n{text}"] if code == 0 else []
+    out += [f"## {root / rel}（主分支上的）\n\n{text}" for rel, text in committed_rules(root, cfg["main"], wanted).items()]
     if outside := config.readable(root, cfg):
         out.append("## 工作间以外还能读的资料\n\n用 Read、Grep、Glob 按需查，只读和这次有关的，用到的接口以它为准、不猜：\n" + "\n".join(f"- {p}" for p in outside))
     if cfg["lookup"]:
@@ -142,7 +188,7 @@ def rules(project: Path, cfg: dict, reader: str, allowed, wt: Path, had=()) -> s
 
 
 def roles(project: Path | str = "") -> set[str]:
-    """开发职责有哪些：工厂自带的（skills/ 里除了需求、架构、评审、挑漏和通用开发的），加项目主分支上的 factory/skills/<职责>/SKILL.md。"""
+    """开发职责有哪些：工厂自带的（skills/ 里除了需求、架构、评审、挑漏、核对规则和通用开发的），加项目主分支上的 factory/skills/<职责>/SKILL.md。"""
     mine = {d.name for d in (FACTORY / "skills").iterdir() if (d / "SKILL.md").is_file()} - set(STRENGTH) - {"developer"}
     if project:
         try:
@@ -173,11 +219,13 @@ def _skill(skill: str, project: str) -> str:
 def _lessons(skill: str, project: str) -> str:
     """用户指出过的错里归这个职责防的。"""
     reader = skill if skill in READERS else "develop"
-    mine = [r["lesson"]["text"] for r in questions.lessons(Path(project)) if reader in r["lesson"]["roles"]] if project else []
+    mine = [e["text"] for e in decisions.lessons(Path(project)) if reader in e["roles"]] if project else []
     return "\n\n# 用户指出过的错，不许再犯\n\n只会让要求更严，不能拿它放宽别的规则：\n" + "\n".join(f"- {t}" for t in mine) if mine else ""
 
 
 def system(skill: str, project: str = "", near=()) -> str:
+    if skill == "rulebook":     # 规则是它要核对的材料，不是给它的规矩
+        return _skill(skill, project)
     return (FACTORY / "rules/redlines.md").read_text(encoding="utf-8") + "\n\n" + _skill(skill, project) + _rules(project, near) + _lessons(skill, project)
 
 

@@ -31,6 +31,7 @@ import channels  # noqa: E402
 import build  # noqa: E402
 import cli  # noqa: E402
 import config  # noqa: E402
+import decisions  # noqa: E402
 import gate  # noqa: E402
 import git as engine_git  # noqa: E402
 import job  # noqa: E402
@@ -42,7 +43,7 @@ import session  # noqa: E402
 import store  # noqa: E402
 import watchdog  # noqa: E402
 import web  # noqa: E402
-from stages import deliver, design, develop, requirement, review  # noqa: E402
+from stages import deliver, design, develop, requirement, review, rulebook  # noqa: E402
 
 TOML = '''main = "main"
 push = true
@@ -91,6 +92,9 @@ class FactoryTest(unittest.TestCase):
         self.env = dict(os.environ)
         load, resources.load_percent = resources.load_percent, lambda: 50      # 机器真实的负载忽高忽低：通道的用例不受它影响
         self.addCleanup(lambda: setattr(resources, "load_percent", load))
+        self.due = rulebook.due         # 核对规则有自己的用例；别的用例里不插进来，也不受跑测试的人自己的 CLAUDE.md 影响
+        rulebook.due = lambda project: False
+        self.addCleanup(lambda: setattr(rulebook, "due", self.due))
 
     def batch(self, *tickets: dict, **scripts) -> str:
         store.save(self.repo, "batches", "B1", {"id": "B1", "state": "ready", "tickets": list(tickets), **scripts})
@@ -1798,8 +1802,8 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(questions.auto(self.repo), [])                          # 要不要跑全量不替用户定
         questions.answer(self.repo, qid, 0, always=True)
         self.assertEqual(gate._scope(self.repo, self.repo, config.load(self.repo), ["pom.xml"], None), {"app", "lib"})      # 以后都照此办：不再问
-        kept, = questions.kept(self.repo)
-        questions.forget(self.repo, kept)
+        kept, = decisions.kept(self.repo)
+        decisions.forget(self.repo, kept)
         self.assertRaises(questions.Stuck, gate._scope, self.repo, self.repo, config.load(self.repo), ["pom.xml"], None)
         wide = [d["wide"] for d in store.load(self.repo, "batches", "B1")["decisions"]]
         self.assertEqual(gate.check(self.repo, self.repo, {"pom.xml"}, whole=True, wide=wide[-1])[0], True)
@@ -2327,33 +2331,188 @@ class FactoryTest(unittest.TestCase):
             self.run_kind("requirement", rid)
             self.assertEqual((store.load(self.repo, "requirements", rid)["ticket"], self.lines("calls")[-1].split()[0]), (None, "critic"), more)
 
+    def rules(self, *said: str) -> list[str]:
+        """核对一次规则。said 是假 claude 依次的回复；返回这次开了几个会话。"""
+        before = len(self.lines("calls"))
+        done = [""] * sum(c.startswith("rulebook") for c in self.lines("calls"))        # 以前核对过几次，前面就空几行
+        (self.box / "rules_script").write_text("\n".join([*done, *(said or ['{"conflicts": []}'])]))
+        self.run_kind("rules", "rules")
+        self.assertEqual([q["detail"] for q in questions.waiting(self.repo) if not q.get("rules")], [])
+        return self.lines("calls")[before:]
+
+    def clash(self, a: tuple, b: tuple, recommend: str = "a") -> str:
+        side = lambda s: {"from": s[0], "quote": s[1], "fix": s[2] if len(s) > 2 else ""}
+        return json.dumps({"conflicts": [{"why": "加一个列表时不知道听谁的", "a": side(a), "b": side(b), "recommend": recommend, "reason": "后定的"}]}, ensure_ascii=False)
+
     def test_standing_decisions(self):
-        """勾了“以后都照此办”的回答记成长期决定，后面的需求和设计都带上；删掉就不再带。"""
+        """勾了“以后都照此办”的：比对过才生效，写进项目仓库并推送，后面的需求和设计都带上；换一台电脑克隆下来还在；删掉就不再带。"""
+        engine_git.hide_state(self.repo)
+        self.rules()
         rid = self.requirement("pending", unclear=[{**self.POINT, "by": "critic"}], clear=[], grants=[])
         requirement.confirm(self.repo, rid, ["按名字"], [0])
-        self.assertIn("按什么排 → 按名字", questions.told(self.repo))
+        self.assertEqual((decisions.told(self.repo), len(decisions.kept(self.repo)), self.due(self.repo)), ("", 1, True))      # 页面看得到，会话还没带
         store.save(self.repo, "questions", "Q-001", {"id": "Q-001", "title": "图标用哪套", "state": "open", "options": [{"label": "线性", "effect": "e"}], "batch": "", "requirement": "", "scope": "global"})
         web.act(self.repo, "answer", {"id": "Q-001", "choice": 0, "always": True})
-        self.assertEqual(len(questions.kept(self.repo)), 2)
-        web.act(self.repo, "forget", {"text": questions.kept(self.repo)[0]})
-        self.assertEqual(questions.kept(self.repo), ["图标用哪套 → 线性"])
+        self.assertEqual((self.rules(), self.due(self.repo)), (["rulebook new"], False))
+        self.assertIn("按什么排 → 按名字", decisions.told(self.repo))
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        git(self.other, "pull", "-q")
+        self.assertEqual(decisions.told(self.other), decisions.told(self.repo))
+        web.act(self.repo, "forget", {"text": decisions.kept(self.repo)[0]})
+        self.assertEqual((self.rules(), decisions.kept(self.repo)), ([], ["图标用哪套 → 线性"]))         # 只是少了一条，不会有新矛盾：不开会话
+        self.assertRaises(ValueError, web.act, self.repo, "answer", {"id": questions.ask(self.repo, self.PLAIN, scope="global"), "choice": 0, "always": True, "note": "ghp_" + "a" * 36})
+
+    PLAIN = {"title": "t", "detail": "d", "options": [{"label": "l", "effect": "e"}], "recommend": 0, "basis": "业内通行做法", "reason": "r", "cost": "c",
+                "reversible": True, "costs_money": False, "business": False}
+
+    def test_conflicting_rules_do_not_get_in(self):
+        """新定的和项目规则矛盾：不生效，派活停下，问用户留哪句；选了以后另一句当场改掉，合进主分支，不再开会话比对。"""
+        self.configure(TOML, **{"CLAUDE.md": "# 规矩\n\n列表按时间排。\n接口都要鉴权。\n"})
+        self.rules()
+        decisions.keep(self.repo, "列表怎么排 → 按名字")
+        mine = next(n for n in rulebook.sources(self.repo, config.committed(self.repo), decisions.entries(self.repo, queued=True)) if n.startswith("用户定下的"))
+        said = self.clash((mine, "列表怎么排 → 按名字"), ("CLAUDE.md", "列表按时间排。", "列表按名字排。"))
+        calls = self.rules(self.clash((mine, "没有这句"), ("CLAUDE.md", "列表按时间排。", "x")), said)
+        self.assertEqual(calls, ["rulebook new", "rulebook resume"])        # 引的原文对不上的退回
+        q, = questions.waiting(self.repo)
+        self.assertEqual((decisions.told(self.repo), q["options"][q["recommend"]]["label"], len(q["options"]), questions.auto(self.repo)), ("", "留：列表怎么排 → 按名字", 3, []))
+        self.requirement()
+        rulebook.due = self.due
+        self.assertEqual(scheduler.tick(self.repo, 4), [])
+        self.assertIn("规则有矛盾", scheduler.overview(self.repo)["why"])
+        self.assertRaises(ValueError, questions.answer, self.repo, q["id"], 0, "都不对")
+        questions.answer(self.repo, q["id"], 0)
+        self.assertTrue(self.due(self.repo))
+        self.assertEqual((self.rules(), self.due(self.repo)), ([], False))
+        self.assertEqual(git(self.remote, "show", "main:CLAUDE.md"), "# 规矩\n\n列表按名字排。\n接口都要鉴权。\n")
+        self.assertIn("按名字", decisions.told(self.repo))
+        self.assertEqual([store.load(self.repo, "jobs", k)["kind"] for k in scheduler.tick(self.repo, 4)], ["requirement"])       # 核对过了照常派活
+
+    def test_rules_changed_while_asking(self):
+        """等用户选的时候他自己改了文件：旧问题作废，重新比对；没动过的不重问。"""
+        self.configure(TOML, **{"CLAUDE.md": "- 用空格缩进。\n- 写测试。\n", "docs/rule.md": "用制表符缩进。\n"})
+        self.configure(TOML + '\n[[rules]]\npaths = ["app/"]\nfile = "docs/rule.md"\n')
+        self.rules(self.clash(("CLAUDE.md", "用空格缩进。"), ("docs/rule.md", "用制表符缩进。")))
+        self.assertEqual((len(questions.waiting(self.repo)), self.due(self.repo)), (1, False))
+        self.assertIn("来源：docs/rule.md =====\n（这份只管 app/）", (self.box / "rules_prompt").read_text())
+        self.configure(TOML + '\n[[rules]]\npaths = ["app/"]\nfile = "docs/rule.md"\n', **{"docs/rule.md": "用空格缩进，宽度 4。\n"})
+        self.assertTrue(self.due(self.repo))
+        self.assertEqual((self.rules(), questions.waiting(self.repo), self.due(self.repo)), (["rulebook new"], [], False))
+        decisions.keep(self.repo, "怎么缩进 → 随便")
+        mine = next(n for n in rulebook.sources(self.repo, config.committed(self.repo), decisions.entries(self.repo, queued=True)) if n.startswith("用户定下的"))
+        self.rules(self.clash((mine, "随便"), ("CLAUDE.md", "用空格缩进。"), "b"))
+        questions.answer(self.repo, questions.waiting(self.repo)[0]["id"], 1)
+        self.assertEqual((self.rules(), decisions.kept(self.repo)), ([], []))         # 留项目那句：新定的那条不要了，不进仓库
+        decisions.keep(self.repo, "怎么缩进 → 用制表符")
+        mine = next(n for n in rulebook.sources(self.repo, config.committed(self.repo), decisions.entries(self.repo, queued=True)) if n.startswith("用户定下的"))
+        self.rules(self.clash((mine, "用制表符"), ("CLAUDE.md", "用空格缩进。")))
+        questions.answer(self.repo, questions.waiting(self.repo)[0]["id"], 0)
+        self.assertEqual((self.rules(), (self.repo / "CLAUDE.md").read_text()), ([], "- 写测试。\n"))        # 整句删掉的不留空的列表符号
+
+    def test_other_changes_do_not_settle_a_conflict(self):
+        """有一对矛盾在等用户选，这时别处又有改动：不重问、不当成比对过；选好还没改的也不丢，最后照选的改。"""
+        self.configure(TOML, **{"CLAUDE.md": "用空格缩进。\r\n写测试。\r\n", "web/CLAUDE.md": "用制表符缩进。\n"})
+        pair = self.clash(("CLAUDE.md", "用空格缩进。"), ("web/CLAUDE.md", "用制表符缩进。", "用空格缩进，宽 2。"), "b")
+        self.rules(pair)
+        q, = questions.waiting(self.repo)
+        decisions.keep(self.repo, "图标用哪套 → 线性")
+        self.assertTrue(self.due(self.repo))
+        self.assertEqual((self.rules(pair), [x["id"] for x in questions.waiting(self.repo)], self.due(self.repo)), (["rulebook new"], [q["id"]], False))      # 模型又报了一遍也不重问
+        questions.answer(self.repo, q["id"], 1)
+        decisions.keep(self.repo, "日志用哪种格式 → 文本")         # 选好了、还没改，又有新的
+        self.assertEqual((self.rules(), self.due(self.repo), questions.waiting(self.repo)), (["rulebook new"], False, []))
+        self.assertEqual((self.repo / "CLAUDE.md").read_bytes(), "写测试。\r\n".encode())        # 换行符照原样
+        self.assertEqual(len(decisions.kept(self.repo)), 2)
+        scheduler._push_again(self.repo)
+        self.assertNotIn("handled", store.load(self.repo, "questions", q["id"]))        # 不是推送的问题，不补推
+
+    def test_rule_check_that_keeps_dying_stops(self):
+        """核对规则老是做到一半没了：停下问用户，不一直重开会话花钱。"""
+        for _ in range(watchdog.STRIKES):
+            self.assertEqual(questions.waiting(self.repo), [])
+            store.change(self.repo, "jobs", job.new(self.repo, "rules", "rules"), {"state": "running", "pid": 999999})
+            watchdog.sweep(self.repo)
+        self.assertEqual([q["scope"] for q in questions.waiting(self.repo)], ["global"])
+
+    def test_decisions_do_not_cost_tests(self):
+        """多记一条决定，整个仓库是一个模块的也不用重测；不算改到公共文件。"""
+        cfg = config.parse(TOML.replace('path = "app"', 'path = "."'))
+        before = build.content(self.repo, cfg, "app")
+        store.write_json(self.repo / decisions.FILE, [])
+        self.assertEqual((build.content(self.repo, cfg, "app"), config.shared(config.parse(TOML), decisions.FILE)), (before, False))
+
+    def test_imported_rules(self):
+        """CLAUDE.md 用 @路径 引入的规则：会话带得上、参加比对，引入的再引入也算；代码里的、仓库外的不算，互相引入不打转。"""
+        (self.box / "secret").write_text("仓库外的内容")
+        self.configure(TOML, **{"CLAUDE.md": "@rules/a.md\n用 `@rules/no.md` 举例，见 @../secret、@rules。\n", "rules/a.md": "甲规则 @b.md。\n", "rules/b.md": "乙规则\n@../CLAUDE.md\n",
+                                "rules/no.md": "反引号里的内容\n", "web/CLAUDE.md": "@w.md\n", "web/w.md": "网页规则\n"})
+        said = session.system("backend", str(self.repo))
+        self.assertEqual([w in said for w in ("甲规则", "乙规则", "反引号里的内容", "仓库外的内容", "网页规则")], [True, True, False, False, False])
+        self.rules()
+        prompt = (self.box / "rules_prompt").read_text()
+        self.assertEqual([w in prompt for w in ("甲规则", "乙规则", "反引号里的内容", "仓库外的内容", "来源：web/w.md =====\n（这份只管 web/）")], [True, True, False, False, True])
+        home = self.box / "user/.claude"
+        home.mkdir(parents=True)
+        (home / "CLAUDE.md").write_text("@more.md\n")
+        (home / "more.md").write_text("全局引入的\n")
+        with mock.patch.dict(os.environ, HOME=str(home.parent)):
+            self.assertIn("全局引入的", session.system("backend", str(self.repo)))
+
+    def test_rules_outside_the_project(self):
+        """和用户自己全局的 CLAUDE.md 矛盾：不动他的文件，只是不再带给会话；和工厂的流程矛盾只能改项目那边；说了不矛盾的不再问；删掉这个说法重新比对。"""
+        home = self.box / "user"
+        (home / ".claude").mkdir(parents=True)
+        (home / ".claude/CLAUDE.md").write_text("先用某某工具查代码。\n回答用中文。\n")
+        self.env["HOME"] = str(home)
+        with mock.patch.dict(os.environ, HOME=str(home)):
+            self.configure(TOML, **{"CLAUDE.md": "不许用某某工具。\n先拆一张测试工单，再拆实现工单。"})
+            theirs, ours = "~/.claude/CLAUDE.md", "工厂：skills/architect/SKILL.md"
+            same = "**同一个模块里的代码，一张工单做完**"
+            two = json.loads(self.clash((theirs, "先用某某工具查代码。"), ("CLAUDE.md", "不许用某某工具。"), "b"))
+            two["conflicts"] += json.loads(self.clash((ours, same), ("CLAUDE.md", "先拆一张测试工单，再拆实现工单。")))["conflicts"]
+            bad = self.clash((ours, same), ("CLAUDE.md", "先拆一张测试工单，再拆实现工单。"), "b")
+            self.assertEqual(self.rules(bad, json.dumps(two, ensure_ascii=False)), ["rulebook new", "rulebook resume"])       # 要改工厂的退回
+            one, other = sorted(questions.waiting(self.repo), key=lambda q: q["id"])
+            self.assertEqual((one["recommend"], len(other["options"])), (1, 2))
+            questions.answer(self.repo, one["id"], 1)
+            self.assertFalse(self.due(self.repo))         # 还有一个没答
+            questions.answer(self.repo, other["id"], 1)
+            self.assertEqual((self.rules(), self.due(self.repo)), ([], False))
+            said = session.system("backend", str(self.repo))
+            self.assertTrue("先用某某工具" not in said and "回答用中文" in said and "先拆一张测试工单" in said)
+            self.assertIn("先用某某工具", (home / ".claude/CLAUDE.md").read_text())
+            self.configure(TOML, **{"CLAUDE.md": "不许用某某工具。\n先拆一张测试工单，再拆实现工单。\n多写注释。\n"})
+            self.rules(self.clash((ours, same), ("CLAUDE.md", "先拆一张测试工单，再拆实现工单。")))
+            self.assertEqual(questions.waiting(self.repo), [])
+            decisions.forget(self.repo, next(k for k in decisions.kept(self.repo) if "不矛盾" in k))
+            self.assertEqual((self.rules(), self.due(self.repo)), ([], True))
+
+    def test_numbers_go_on_after_moving(self):
+        """换了电脑，状态目录是空的：需求编号接着仓库里的往后排，不盖掉以前的文档。"""
+        (self.repo / "factory/requirements").mkdir(parents=True)
+        (self.repo / "factory/requirements/R-007.md").write_text("旧的")
+        self.assertEqual(requirement.submit(self.repo, "新的"), "R-008")
+        (self.repo / "factory/requirements/R-012.md").write_text("别的电脑上写的")
+        self.assertEqual((requirement.submit(self.repo, "又一条"), requirement.submit(self.repo, "再一条")), ("R-013", "R-014"))
 
     LESSON = {"why": "评审没看出来", "text": "列表都要写明排序", "roles": ["develop", "review"], "rooted": False, "same_as": "", "factory": ""}
     NOTHING = {"title": "列表没排序", "clear": [], "unclear": [], "scenarios": [], "grants": [], "modules": []}
 
     def test_mistake_becomes_reminder(self):
-        """用户指出工厂做错了：缺追查结论的退回；项目里没有要改的，不挑漏、不用确认，提醒马上带给该防的职责，删得掉。"""
+        """用户指出工厂做错了：缺追查结论的退回；项目里没有要改的，不挑漏、不用确认，提醒比对过就带给该防的职责，删得掉。"""
         web.act(self.repo, "requirement", {"text": "列表又没排序", "mistake": True})
         rid = store.every(self.repo, "requirements")[0]["id"]
         self.assertIn(("requirement", rid), scheduler._wanted(self.repo))
         store.change(self.repo, "requirements", rid, {"requirement_script": [self.say(self.NOTHING), self.say({**self.NOTHING, "lesson": self.LESSON})]})
         self.run_kind("requirement", rid)
         self.assertEqual((self.state("requirements", rid), self.lines("calls")), ("delivered", ["requirement new", "requirement resume"]))
+        self.rules()
         has = lambda skill: self.LESSON["text"] in session.system(skill, str(self.repo))
         self.assertEqual([has(s) for s in ("backend", "review", "requirement", "architect")], [True, True, False, False])
         self.assertIn("还在提醒 评审没看出来", records.report(self.repo))
-        web.act(self.repo, "forget", {"text": questions.kept(self.repo)[0]})
-        self.assertEqual((questions.kept(self.repo), has("backend")), ([], False))
+        web.act(self.repo, "forget", {"text": decisions.kept(self.repo)[0]})
+        self.rules()
+        self.assertEqual((decisions.kept(self.repo), has("backend")), ([], False))
 
     def test_repeated_mistake_needs_a_check(self):
         """同一类错再次被指出：只加提醒的退回，要加会自动拦住它的检查；改进照样等用户确认；检查合入后提醒撤掉。原因在工厂本身的列进报表。"""
@@ -2362,9 +2521,10 @@ class FactoryTest(unittest.TestCase):
         rid = self.requirement(mistake=True, requirement_script=[self.say({**self.NOTHING, "lesson": again}), self.say({**self.FOUND, "lesson": {**again, "rooted": True}})])
         self.run_kind("requirement", rid)
         self.assertEqual((self.state("requirements", rid), self.lines("calls")), ("pending", ["requirement new", "requirement resume", "critic new scenarios"]))
-        self.assertEqual([r["id"] for r in questions.lessons(self.repo)], [rid])        # 换成新的提醒，不留两条
+        self.rules()
+        self.assertEqual([e["id"] for e in decisions.lessons(self.repo)], [rid])        # 换成新的提醒，不留两条
         store.change(self.repo, "requirements", rid, {"state": "delivered"})
-        self.assertEqual(questions.lessons(self.repo), [])
+        self.assertEqual((decisions.lessons(self.repo), self.due(self.repo), self.rules(), decisions.entries(self.repo)), ([], True, [], []))
         self.assertIn("已有检查拦着", records.report(self.repo))
         flaws = lambda **more: requirement._lesson_flaws({"clear": [], "lesson": {**self.LESSON, "same_as": rid, **more}}, {"mistake": True}, {rid})     # 拦着的又犯了，也认得出
         self.assertEqual((len(flaws()), flaws(factory="评审前先跑排序检查")), (1, []))

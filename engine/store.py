@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -95,13 +96,21 @@ def create(project: Path, kind: str, prefix: str, data: dict) -> str:
     """新建一项。编号记在计数文件里一直往下排，删过文件也不会和已有的撞号。"""
     folder = state(project) / kind
     with locked(folder):
-        key = f"{prefix}-{next_number(folder, prefix):03d}"
+        key = f"{prefix}-{next_number(folder, prefix, _used(project) if prefix == "R" else ()):03d}"
         save(project, kind, key, {"id": key, **data})
         return key
 
 
-def next_number(folder: Path, prefix: str) -> int:
-    """取下一个编号（调用方要先锁住 folder）。计数文件没了的，从已有编号里最大的往后排。"""
+def _used(project: Path) -> list[int]:
+    """项目仓库里已经用过的编号（需求文档、指出过的错）。换了电脑、几台电脑轮着用，本机的计数是旧的：照它排会盖掉别处写的。"""
+    folder = Path(project) / "factory"
+    decided = folder / "decisions.json"
+    said = " ".join([f.stem for f in folder.glob("requirements/*.md")] + ([decided.read_text(encoding="utf-8", errors="replace")] if decided.is_file() else []))
+    return [int(n) for n in re.findall(r"\bR-(\d+)\b", said)]
+
+
+def next_number(folder: Path, prefix: str, used=()) -> int:
+    """取下一个编号（调用方要先锁住 folder）。计数文件没了的，从已有编号里最大的往后排；used 是别处用过的，也要跳过。"""
     counter = folder / f".next-{prefix}"
     try:
         n = int(counter.read_text())
@@ -110,6 +119,7 @@ def next_number(folder: Path, prefix: str) -> int:
                  if f.stem.rsplit("-", 1)[-1].isdigit()]
         taken += [int(f.name[len(prefix):]) for f in folder.glob(f"{prefix}*") if f.name[len(prefix):].isdigit()]
         n = max(taken, default=0) + 1
+    n = max([n - 1, *used]) + 1
     write_text(counter, str(n + 1))
     return n
 

@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import config
+import decisions
 import gate
 import git
 import questions
@@ -358,7 +359,7 @@ def plan(job, document: str) -> bool:
         return (f"\n  要改：{' '.join(paths)}" if paths else "") + (f"\n  要新增：{'；'.join(new)}" if new else "")
     news = "\n\n".join(p for p in [
         "这些需求用户不做了，设计文档里专为它们写的内容删掉（整份都是的写进 obsolete）：\n" + "\n".join(f"- {x['id']} {x.get('title', '')}：{x['design_doc']}" for x in undone) if undone else "",
-        questions.told(project), questions.decided(r),
+        decisions.told(project), questions.decided(r),
         "这个需求的批次都交付了，整体检查发现下面的问题，出修正批次：\n" + "\n".join(f"- {f.get('file', '')} {f['problem']}（违反：{f['violates']}）" for f in r["findings"])
         if r.get("findings") else "",
         "未完成的批次：\n" + "\n".join(f"- {b['id']} {b.get('title', '')}（{b['state']}）：" + "；".join(f"{t['title']}[{t['status']}]" for t in b["tickets"]) + busy(b)

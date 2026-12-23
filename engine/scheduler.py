@@ -14,6 +14,7 @@ from pathlib import Path
 
 import channels
 import config
+import decisions
 import git
 import job
 import questions
@@ -22,7 +23,7 @@ import resources
 import session
 import store
 import watchdog
-from stages import requirement
+from stages import requirement, rulebook
 
 EVERY = 3       # 隔几秒过一遍
 LOCK = threading.Lock()     # 调度和页面上的操作一个一个来：不会一边撤回一边把它派出去
@@ -69,7 +70,7 @@ def _wanted(project: Path) -> list[tuple[str, str]]:
 def _push_again(project: Path) -> None:
     """全局问题答完了：之前合入了没推上去的，补推。"""
     for q in store.every(project, "questions"):
-        if q["scope"] == "global" and q["state"] == "answered" and not q["batch"] and not q["requirement"] and not q.get("handled"):
+        if q["scope"] == "global" and q["state"] == "answered" and not q["batch"] and not q["requirement"] and not q.get("handled") and not q.get("rules"):
             main = config.committed(project)["main"]
             state, out = git.push(project, main, main)
             store.change(project, "questions", q["id"], {"handled": True})
@@ -152,6 +153,10 @@ def ready(project: Path) -> str:
         config.readable(project, config.committed(project))
     except (OSError, ValueError) as e:
         return f"factory.toml 读不通（看的是主分支上提交的；工作间从主分支拉，里面没有它就开不了工）：{e}"
+    try:
+        decisions.entries(project)
+    except ValueError as e:
+        return str(e)
     full = any(q.get("unready") and "磁盘快满了" in q["detail"] for q in questions.waiting(project))      # 停下以后多腾出 2 G 才放开，免得在线上来回停、反复通知
     if shutil.disk_usage(project).free >> 30 < FREE_DISK + 2 * full:
         return f"磁盘快满了，腾出 {FREE_DISK + 2} G 以上会自己接着开工（清一下别的东西，或旧的工作间、构建缓存）"
@@ -180,8 +185,16 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     _notify(project)
     _push_again(project)
     jobs = [j for j in store.every(project, "jobs") if j["state"] in ("queued", "running")]
-    if job.paused() or questions.stopping(project) or _offline(project):
+    stopping = questions.stopping(project)
+    if job.paused() or _offline(project) or any(not q.get("rules") for q in stopping):
         return []           # 暂停了、花费到上限了，或环境、额度有问题：不派新活
+    # 规则变了先核对有没有互相矛盾的，核对过了才派活：在跑的不停
+    if any(j["kind"] == "rules" for j in jobs):
+        return []
+    if rulebook.due(project):
+        return [_start(project, "rules", "rules")] if capacity > sum(1 for j in jobs if j.get("holds_slot", True)) else []
+    if stopping:
+        return []
     busy = {(j["kind"], j["target"]) for j in jobs}
     wanted = [w for w in _wanted(project) if w not in busy]
     running = {j["target"] for j in jobs if j["kind"] == "batch"}
@@ -238,7 +251,7 @@ def overview(project: Path) -> dict:
     asked = questions.waiting(project)
     world = questions.stopping(project)
     if world:
-        return {"stopped": True, "why": f"环境或额度有问题，全部停下了：{world[0]['title']}", "answer_first": world[0]["id"]}
+        return {"stopped": True, "why": ("规则有矛盾，你选好留哪句才派新活：" if world[0].get("rules") else "环境或额度有问题，全部停下了：") + world[0]["title"], "answer_first": world[0]["id"]}
     if spent := records.over_budget():
         return {"stopped": True, "why": spent, "answer_first": ""}
     if _offline(project):

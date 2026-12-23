@@ -9,7 +9,7 @@ import git
 import store
 
 LEAST = 6       # 引用的原文去掉空白后至少几个字：再短的到处都对得上，证明不了什么
-OURS = (*config.PAPERS, "factory.toml", ".factory/")       # 工厂自己的会话写的文档、项目配置：不能拿来证明代码做到了
+OURS = (*config.PAPERS, "factory.toml", config.DECISIONS, ".factory/")       # 工厂自己的会话写的文档、项目配置：不能拿来证明代码做到了
 
 
 def flat(text) -> str:

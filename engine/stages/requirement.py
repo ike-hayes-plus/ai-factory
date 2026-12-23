@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import config
+import decisions
 import gate
 import git
 import questions
@@ -18,11 +19,11 @@ def submit(project: Path, text: str, redo: str = "", mistake: bool = False) -> s
     """提一条需求。redo 是它返工的已交付需求（交付了不符合预期、回头再改的），报表里按它数返工。mistake 是用户在指出工厂做错了的地方。"""
     if redo and (store.load(project, "requirements", redo) or {}).get("state") != "delivered":
         raise ValueError(f"{redo} 不是已交付的需求")
-    _no_secret(text)
+    no_secret(text)
     return store.create(project, "requirements", "R", {"text": text.strip(), "state": "new", "redo": redo, "mistake": mistake})
 
 
-def _no_secret(*texts: str) -> None:
+def no_secret(*texts: str) -> None:
     """用户写的话会存进状态文件、提交进需求文档、交给每个会话：里面有密钥的不收。"""
     if any(gate.SECRET.search(t.encode()) for t in texts):
         raise ValueError("里面有像密钥的内容，会被写进需求文档提交进仓库：去掉再提，密钥放进环境变量或密钥文件")
@@ -68,7 +69,8 @@ def _lesson_flaws(d: dict, r: dict, before: set[str]) -> list[str]:
     if not isinstance(x, dict) or not all(isinstance(x.get(k), str) and x[k].strip() for k in ("why", "text")) or not isinstance(x.get("factory", ""), str):
         return ["lesson 要有 why、text，factory 是字符串"]
     return [why for bad, why in (
-        (len(x["text"]) > questions.LESSON_LONG, f"lesson 的 text 每个会话都要带，不超过 {questions.LESSON_LONG} 字"),
+        (bool(gate.SECRET.search(x["text"].encode())), "lesson 的 text 会提交进仓库，里面不能有密钥"),
+        (len(x["text"]) > decisions.LESSON_LONG, f"lesson 的 text 每个会话都要带，不超过 {decisions.LESSON_LONG} 字"),
         (not isinstance(x.get("roles"), list) or not x["roles"] or not set(map(str, x["roles"])) <= set(session.READERS), f"lesson 的 roles 从这些里选，至少一个：{'、'.join(session.READERS)}"),
         (not isinstance(x.get("rooted"), bool), "lesson 的 rooted 是 true 或 false"),
         (x.get("rooted") is True and not d.get("clear"), "rooted 写了 true，clear 里要有加检查或测试的那一条"),
@@ -78,9 +80,10 @@ def _lesson_flaws(d: dict, r: dict, before: set[str]) -> list[str]:
 
 
 def run(job) -> None:
-    """分析一个需求，放进待确认池。用户指出错的，追查出的提醒马上生效；没有要改的，到此为止。"""
+    """分析一个需求，放进待确认池。用户指出错的，追查出的提醒比对过就生效；没有要改的，到此为止。"""
     r, modules = store.load(job.project, "requirements", job.target), job.cfg["modules"]
     wrong, before = bool(r.get("mistake") or r.get("redo")), {x["id"]: x["lesson"]["text"] for x in store.every(job.project, "requirements") if x.get("lesson") and x["id"] != r["id"]}
+    before |= {e["id"]: e["text"] for e in decisions.lessons(job.project, queued=True) if e["id"] != r["id"]}
     earlier = {x["id"] for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"])}
     # 用的别的项目（[[uses]]）还没交付的需求：这边要用它将来装出的构件的，写成“项目名:R-001”，那边交付了才设计
     elsewhere = {f"{u['name']}:{x['id']}": x.get("title", "") for u in config.used(job.project, job.cfg)
@@ -138,12 +141,13 @@ def run(job) -> None:
         "受保护的路径（要改到的必须列进 grants 并写明 paths，没列的后面不许改）：" + "、".join(job.cfg["protected"]) if job.cfg["protected"] else "",
         "比它早提、还没交付的需求：\n" + "\n".join(others) if others else "",
         "用的别的项目还没交付的需求（要用它们将来装出的构件的，写进 depends）：\n" + "\n".join(f"- {k} {t}" for k, t in elsewhere.items()) if elsewhere else "",
-        questions.told(job.project), questions.decided(r),
+        decisions.told(job.project), questions.decided(r),
         f"开发职责（ticket 的 role 从这里选）：{'、'.join(sorted(session.roles(job.project)))}"] if p), flaws,
         advise=lambda d: tip + design.only_changes([d["ticket"]]) if not nothing(d) and small(d) and (tip := design.missed(here, [d["ticket"]])) else "",
         amend=design.amended(lambda d: [d["ticket"]]))
     if wrong and found.get("lesson"):
         store.change(job.project, "requirements", r["id"], {"lesson": found["lesson"]})
+        decisions.queue(job.project, {"add": {"kind": "lesson", "id": r["id"], **{k: found["lesson"].get(k) for k in ("text", "roles", "rooted", "same_as")}}})
     if nothing(found):
         store.change(job.project, "requirements", r["id"], {"state": "delivered", "title": found.get("title") or r["text"][:40], "delivered": store.now(), "note": "已记成提醒，项目里没有要改的"})
         return
@@ -154,7 +158,7 @@ def run(job) -> None:
         "需求职责的理解：\n无歧义：\n" + "\n".join(f"- {c}" for c in found["clear"]) + "\n有歧义、已经要问用户的：\n"
         + "\n".join(f"- {u['point']}：{u['question']}" for u in unclear),
         "验收场景（查它有没有覆盖需求的每一条；没覆盖到的写成新的场景补上）：\n" + "\n".join(f"- {x}" for x in found["scenarios"]),
-        "已列出的授权：\n" + "\n".join(f"- {g['what']}" for g in found["grants"]), questions.told(job.project)]),
+        "已列出的授权：\n" + "\n".join(f"- {g['what']}" for g in found["grants"]), decisions.told(job.project)]),
         lambda d: [why for bad, why in ((not _points(d.get("missed")), "missed 每项要有 point、question、recommend、reason，没有就给空列表"),
                                         (not isinstance(d.get("scenarios", []), list) or not all(isinstance(s, str) and s.strip() for s in d.get("scenarios", [])),
                                          "scenarios 是要补的验收场景，字符串列表，没有就给空列表")) if bad])
@@ -216,13 +220,13 @@ def confirm(project: Path, rid: str, answers: list[str], always=()) -> None:
         raise ValueError(f"{rid} 不在待确认")
     if len(answers) != len(r["unclear"]) or not all(a.strip() for a in answers):
         raise ValueError("有歧义的每一条都要回答")
-    _no_secret(*answers)
+    no_secret(*answers)
     if answers:     # 场景是用户回答之前写的：评审要按用户的回答核对
         f = store.state(project) / "scenarios" / f"{rid}.md"
         before = f.read_text(encoding="utf-8").split(ANSWERED)[0] if f.is_file() else ""
         store.write_text(f, before + ANSWERED + "".join(f"- {u['point']}：{u['question']} → {a.strip()}\n" for u, a in zip(r["unclear"], answers)))
     for n in always:
-        questions.keep(project, f"{r['unclear'][n]['point']}：{r['unclear'][n]['question']} → {answers[n].strip()}")
+        decisions.keep(project, f"{r['unclear'][n]['point']}：{r['unclear'][n]['question']} → {answers[n].strip()}")
     store.change(project, "requirements", rid, {"state": "confirmed", "confirmed": store.now(),
                                                 "unclear": [{**u, "answer": a.strip()} for u, a in zip(r["unclear"], answers)]})
 

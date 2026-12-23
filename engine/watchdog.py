@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import decisions
 import questions
 import records
 import store
@@ -109,6 +110,12 @@ def sweep(project: Path) -> list[str]:
         why = f"{records.KINDS[j['kind']]}作业{'进程没了' if gone else '超过时限没有动静'}（当时在：{j.get('doing', '还没开工')}），已结束干净"
         store.change(project, "jobs", j["id"], {"state": "failed", "note": why, "ended": time.time(), "children": []})
         handled.append(j["id"])
+        if j["kind"] == "rules":        # 核对规则没有要退回的东西，下一轮会再派：老是做不完的停下问用户，不一直花钱
+            n = store.update(decisions.queue_file(project), lambda s: s.update(strikes=s.get("strikes", 0) + (not old)))["strikes"]
+            if n >= STRIKES:
+                store.update(decisions.queue_file(project), lambda s: s.update(strikes=0))
+                questions.hold(project, questions.Stuck(f"核对规则连续 {n} 次做到一半没了动静。最后一次：{why}", scope="global"))
+            continue
         if j["kind"] not in BACK:       # 每日检查：没有要退回的东西，明天再做
             continue
         kind, midway, back = BACK[j["kind"]]

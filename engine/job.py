@@ -20,7 +20,7 @@ import questions
 import records
 import store
 import watchdog
-from stages import deliver, design, develop, requirement, review
+from stages import deliver, design, develop, requirement, review, rulebook
 
 
 LAPS = 8        # 一批最多来回几遍（评审、整批门禁、变基后再验）还交付不了就问用户
@@ -263,6 +263,11 @@ def _daily(job: Job) -> tuple[bool, str]:
     return True, "；".join(p for p in ["" if ok else f"模块 {'、'.join(bad)} 没过", *notes] if p)
 
 
+def _rulebook(job: Job) -> tuple[bool, str]:
+    rulebook.run(job)
+    return True, ""
+
+
 def discover(project: Path, cfg: dict, wt: Path, key: str = "") -> tuple[dict | None, str]:
     """跑项目的 discover 命令，返回 (构建工具知道的模块和依赖, 输出)；没跑成的是 None。"""
     log = store.state(project) / "logs" / f"discover-{key or 'manual'}.log"
@@ -325,7 +330,7 @@ def _traced(job: Job, name: str, since: str) -> str:
             + "\n\n")
 
 
-KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply": _apply, "check": _check, "daily": _daily}
+KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply": _apply, "check": _check, "daily": _daily, "rules": _rulebook}
 
 
 def main() -> int:

@@ -16,7 +16,7 @@ STARTUP = (".gitconfig", ".config/git", ".zshrc", ".zshenv", ".zprofile", ".zlog
 WRITABLE = ("Library", "go")        # 主目录下，除了点开头的，还有这几个是各种工具放缓存和数据的；其余的（文档、别的仓库）项目命令不许写
 # 引擎跑 git 都用这个：不执行项目的钩子。钩子放在工作间里的（core.hooksPath 写相对路径），开发改得了，引擎又在沙箱外
 GIT = ("git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
-MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构、评审、挑漏用强的，开发用省的（结构 7.10）
+MODELS = {"strong": "opus", "cheap": "sonnet"}      # 默认：需求、架构、评审、挑漏、核对规则用强的，开发用省的（结构 7.10）
 
 
 TOP = {"main", "modules", "models", "run", "push", "after_merge", "protected", "scope", "runtime", "not_secret", "docs_index",
@@ -166,6 +166,7 @@ TEST_FILE = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|/)(test_[^/]*|conftest
 DATA = re.compile(r"\.(xml|json|toml|ya?ml|ini|cfg|conf|properties|lock|txt|csv|sql|html|css|scss|less|snap)$", re.I)       # 数据和配置，不是代码
 DOCS = (".md", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg")
 PAPERS = ("factory/requirements/", "factory/design/", "factory/skills/")       # 工厂写的需求、设计和项目自带的职责说明
+DECISIONS = "factory/decisions.json"       # 用户定下的、以后都算数的事（decisions.py）
 OWN = ("factory.toml", ".gitignore")       # 工厂自己的配置（命令算在指纹里）、忽略规则（只影响哪些文件算进来）
 
 
@@ -228,8 +229,8 @@ LICENSE = re.compile(r"(^|/)(license|licence|copying|notice)([-_.](mit|apache|bs
 
 
 def paper(path: str) -> bool:
-    """工厂写的需求、设计文档；这些目录里的代码和数据照算。"""
-    return path.startswith(PAPERS) and path.lower().endswith(DOCS)
+    """工厂写的需求、设计文档，用户定下的事；这些目录里的代码和数据照算。"""
+    return path == DECISIONS or path.startswith(PAPERS) and path.lower().endswith(DOCS)
 
 
 def note(path: str) -> bool:

@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
+import decisions
 import job
 import questions
 import records
@@ -28,7 +29,7 @@ def view(project: Path) -> dict:
         "scenarios": {r["id"]: (store.state(project) / "scenarios" / f"{r['id']}.md").read_text(encoding="utf-8") for r in reqs if r["state"] == "pending"},
         "questions": [{k: q.get(k) for k in ("id", "title", "detail", "options", "recommend", "basis", "source", "reason", "cost", "reversible", "costs_money", "business",
                                              "batch", "requirement", "scope")} for q in questions.waiting(project)],
-        "standing": questions.kept(project),
+        "standing": decisions.kept(project),
         "auto_answered": [{"id": q["id"], "owner": q["batch"] or q["requirement"], "title": q["title"], "choice": q["options"][q["choice"]]["label"], "reason": q["reason"]}
                           for q in store.every(project, "questions") if q.get("by") == "auto"][-20:],
         "progress": records.progress(project, lines), "stats": records.summary(project),
@@ -52,9 +53,11 @@ def act(project: Path, what: str, body: dict) -> None:
         q = store.load(project, "questions", body["id"])
         if not q or q["state"] != "open" or not 0 <= int(body["choice"]) < len(q["options"]):
             raise ValueError("这个问题已经答过，或选项不对")
+        if body.get("always"):
+            requirement.no_secret(str(body.get("note") or ""))       # 以后都照此办的会提交进仓库
         questions.answer(project, q["id"], int(body["choice"]), str(body.get("note") or ""), always=bool(body.get("always")))
     elif what == "forget":
-        questions.forget(project, str(body["text"]))
+        decisions.forget(project, str(body["text"]))
     elif what == "auto":
         store.update(store.state(project) / "settings.json", lambda s: s.update(auto_recommend=bool(body["on"])))
     elif what == "pause":

@@ -14,6 +14,7 @@ from pathlib import Path
 import build
 import channels
 import config
+import decisions
 import git
 import questions
 import records
@@ -22,7 +23,7 @@ import store
 
 SECRET = re.compile(rb"(AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY"
                     rb"|(^|[^a-zA-Z0-9])sk-[a-zA-Z0-9_-]{20,}|ghp_[a-zA-Z0-9]{30,}|xox[baprs]-[a-zA-Z0-9-]{10,})")
-FROZEN = (*config.PAPERS, "factory.toml")     # 已确认的需求、契约、各职责的要求和项目配置，开发不许改
+FROZEN = (*config.PAPERS, "factory.toml", config.DECISIONS)     # 已确认的需求、契约、各职责的要求和项目配置，开发不许改
 ASSERTION = re.compile(r"\b([Aa]ssert\w*|ASSERT\w*|EXPECT\w*|REQUIRE\w*|CHECK\w*|XCT(?:Assert\w*|Fail|Unwrap|Expect\w*)|expect|verify|should\w*|check(That)?)\b|\bt\.(Error|Fatal|Fail)\w*\(")
 CASE = re.compile(r"""@\w*Test\b|\bdef test_\w+|\bfunc [Tt]est\w+|\b(?:it|test)(?:\.each)?\s*[(\0]|^\s*it\s+\0|#\[(?:\w+::)?test\b|\[(?:Fact|Theory|Test|TestCase|TestMethod)\b|\bTEST\w*\(|\bfunction test\w+""", re.M)      # 一个用例的开头
 SNAPSHOT = re.compile(r"(^|/)(__snapshots__|snapshots?|goldens?|expected)/|\.snap$")       # 测试拿来比的标准结果
@@ -390,7 +391,7 @@ def _adds(wt: Path, files: set[str]) -> bool:
 def _arrived(project: Path, wt: Path, cfg: dict, since: str, job: str) -> set[str] | None:
     """变基带进来的改动（主分支 since 以后的）影响到哪些模块，和整批门禁一样判断；说不清的（改到公共文件、项目配置）是 None。"""
     code, out = git.sh(wt, "diff", "--name-only", "--no-renames", since, cfg["main"])
-    files = set(out.splitlines())
+    files = set(out.splitlines()) - {config.DECISIONS}
     if code or any(config.shared(cfg, f) or f in config.OWN for f in files):
         return None
     names = {n for f in files for n in config.users(cfg, f)}
@@ -528,7 +529,7 @@ def _scope(project: Path, wt: Path, cfg: dict, common: list[str], wide: bool | N
             return said
     where = "daily" if daily else "batch"
     if wide is None:        # 用户说过以后改这些文件都照此办的
-        always = (store.read_json(store.state(project) / "settings.json") or {}).get("wide", {}).get(where, {})
+        always = decisions.scopes(project, where)
         wide = any(always[f] for f in common) if all(f in always for f in common) else None
     if wide is None:
         n = len(cfg["modules"])

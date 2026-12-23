@@ -7,6 +7,7 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
+import decisions
 import questions
 import store
 
@@ -14,8 +15,8 @@ BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60, 
 
 
 STEPS = {"requirement": "需求", "critic": "挑漏", "design": "设计", "ticket": "写代码", "review": "评审", "rescue": "架构接手", "resolve": "合冲突",
-         "apply": "落实决定", "check": "整体检查", "build": "构建", "test": "整套测试", "quick": "快测", "full": "完整检查", "lint": "静态检查"}     # 给用户看的叫法
-KINDS = {"requirement": "需求", "design": "设计", "batch": "批次", "apply": "落实决定", "check": "整体检查", "daily": "每日检查"}       # 作业的叫法
+         "apply": "落实决定", "check": "整体检查", "compare": "核对规则", "build": "构建", "test": "整套测试", "quick": "快测", "full": "完整检查", "lint": "静态检查"}     # 给用户看的叫法
+KINDS = {"requirement": "需求", "design": "设计", "batch": "批次", "apply": "落实决定", "check": "整体检查", "daily": "每日检查", "rules": "核对规则"}       # 作业的叫法
 BUILDS = ("build", "test", "quick", "full", "lint")
 
 
@@ -375,7 +376,7 @@ def report(project: Path) -> str:
     lines += ["花费（折合美元）：步骤 金额"] + [f"  {say(k)} {v:.2f}" for k, v in cost.most_common() if v]
     lines += ["评审指出最多的（值得写进 [[rules]] 规则文件的）：次数 违反了哪一处"] + [f"  {n} {v}" for v, n in found.most_common(10)]
     if wrong := [r for r in store.every(project, "requirements") if r.get("lesson")]:
-        live = {r["id"] for r in questions.lessons(project)}
+        live = {r["id"] for r in decisions.lessons(project, queued=True)}
         lines += ["你指出过的错：编号 现在怎样 为什么没拦住"]
         lines += [f"  {r['id']} {'还在提醒' if r['id'] in live else '你删掉了' if r['lesson'].get('dropped') else '已有检查拦着' if r['lesson']['rooted'] and r['state'] == 'delivered' else '又犯过'} {r['lesson']['why']}" for r in wrong]
         if engine := [f"  {r['id']} {r['lesson']['factory']}" for r in wrong if r["lesson"].get("factory")]:

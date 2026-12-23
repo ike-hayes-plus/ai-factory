@@ -15,6 +15,15 @@ resumed, handed = "--resume" in sys.argv, "--fork-session" in sys.argv
 if handed and (box / "gone").exists():       # 要接的会话已经没了
     sys.exit("No conversation found with session ID")
 role = re.search(r"^name: (\w+)", sys.argv[sys.argv.index("--append-system-prompt") + 1], re.M)[1]
+if role == "rulebook":       # 核对规则不属于哪个批次、需求：剧本在 $BOX/rules_script，每行一次的回复
+    with open(box / "calls", "a") as f:
+        f.write("rulebook resume\n" if resumed else "rulebook new\n")
+    (box / "rules_prompt").write_text(prompt)
+    said = (box / "rules_script").read_text().splitlines() if (box / "rules_script").exists() else ['{"conflicts": []}']
+    n = sum(line.startswith("rulebook") for line in (box / "calls").read_text().splitlines())
+    print(json.dumps({"type": "result", "is_error": False, "result": said[min(n, len(said)) - 1], "num_turns": 1, "session_id": "rules",
+                      "modelUsage": {"fake": {"inputTokens": 1, "outputTokens": 1, "costUSD": 0.5}}}, ensure_ascii=False))
+    sys.exit()
 kind, key = ("batches", os.environ["FACTORY_BATCH"]) if os.environ.get("FACTORY_BATCH") else ("requirements", os.environ["FACTORY_REQUIREMENT"])
 batch = json.loads((Path(os.environ["FACTORY_PROJECT"]) / ".factory" / kind / f"{key}.json").read_text())      # 批次，或需求
 who = os.environ.get("FACTORY_TICKET") if role in ("developer", "backend", "frontend") else role
