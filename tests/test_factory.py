@@ -577,6 +577,55 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(git(self.remote, "show", "main:app/src/list.txt").strip(), "合好的")
         self.assertNotIn("顺手改的", git(self.remote, "show", "main:factory.toml"))
 
+    def branch(self, *commits: dict[str, str]) -> Path:
+        """工作间里的一批，一项一笔提交；随后主分支改了 list.txt 的同一行。"""
+        wt = self.repo / ".factory/worktrees/W1"
+        git(self.repo, "worktree", "add", "-q", "-b", "factory/B1", str(wt), "main")
+        for where, rows in ((wt, commits), (self.repo, ({"app/src/list.txt": "主分支改的\n"},))):
+            for n, files in enumerate(rows, 1):
+                for f, text in files.items():
+                    (where / f).write_text(text)
+                git(where, "add", "-A", "app")
+                git(where, "commit", "-qm", f"第 {n} 笔")
+        return wt
+
+    def test_same_conflict_resolved_once(self):
+        """几笔提交反复改同一处的，只合一遍，看到的是最后的样子；前后不相干的提交照旧分开。"""
+        listed, seen = "app/src/list.txt", []
+        wt = self.branch({"app/src/a.txt": "a\n"}, {listed: "旧样子\n"}, {"app/src/b.txt": "b\n"}, {listed: "新样子\n"}, {"app/src/c.txt": "c\n"})
+
+        def resolve(files: list[str]) -> str:
+            seen.append((files, (wt / listed).read_text()))
+            (wt / listed).write_text("合好的\n")
+            git(wt, "add", listed)
+            return ""
+        self.assertEqual(engine_git.rebase(wt, "main", resolve, fold=True), "")
+        self.assertEqual((len(seen), "新样子" in seen[0][1], "旧样子" in seen[0][1], seen[0][0]), (1, True, False, [listed]))
+        self.assertEqual(git(wt, "log", "--reverse", "--format=%s", "main..HEAD").splitlines(), ["第 1 笔", "第 2 笔", "第 5 笔"])
+        self.assertEqual(git(wt, "log", "-1", "--format=%b", "HEAD~1").split("\n")[:2], ["第 3 笔", "第 4 笔"])      # 并掉的几笔写在说明里
+        self.assertEqual([(wt / f"app/src/{x}").read_text() for x in ("a.txt", "b.txt", "c.txt", "list.txt")], ["a\n", "b\n", "c\n", "合好的\n"])
+        self.assertEqual(git(wt, "status", "--porcelain"), "")
+
+    def test_failed_conflict_keeps_commits(self):
+        """并过以后还是没合成的：退回变基前，原来那几笔提交一笔不少。"""
+        wt = self.branch({"app/src/list.txt": "旧样子\n"}, {"app/src/list.txt": "新样子\n"})
+        tip = git(wt, "rev-parse", "HEAD")
+        self.assertEqual(engine_git.rebase(wt, "main", lambda files: "合不了", fold=True), "合不了")
+        self.assertEqual((git(wt, "rev-parse", "HEAD"), git(wt, "rev-parse", "factory/B1"), git(wt, "status", "--porcelain")), (tip, tip, ""))
+
+    def test_unfinished_batch_keeps_commits(self):
+        """没做完的批次跟上主分支：按提交认进度，不并。"""
+        wt = self.branch({"app/src/list.txt": "旧样子\n"}, {"app/src/list.txt": "新样子\n"})
+        n = []
+
+        def resolve(files: list[str]) -> str:
+            n.append(1)
+            (wt / files[0]).write_text(f"合好的 {len(n)}\n")
+            git(wt, "add", *files)
+            return ""
+        self.assertEqual(engine_git.rebase(wt, "main", resolve), "")
+        self.assertEqual((len(n), len(git(wt, "log", "--format=%s", "main..HEAD").splitlines())), (2, 2))
+
     def test_main_moves_while_verifying(self):
         """再验的那几分钟里有人往本地主分支提交了：不推，重新变基再验，推上去的和本地合进来的是同一个提交，远程和本地不分叉。"""
         wt = self.repo / ".factory/worktrees/W1"

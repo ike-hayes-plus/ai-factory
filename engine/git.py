@@ -204,18 +204,45 @@ def _keep_both(wt: Path, path: str) -> bool:
     return sh(wt, "add", "--", path)[0] == 0
 
 
-def rebase(wt: Path, main: str, resolve=None) -> str:
+def _fold(wt: Path, main: str, tip: str) -> bool:
+    """变基停在冲突上时：后面还有提交改到两边都改过的文件的，从撞上的这一笔到其中最后一笔并成一笔，退回变基前重来。
+    一笔一笔合的话，同一处要合好几遍，前几遍合的还是后来又改掉的样子。前后不相干的提交照旧分开。
+    返回要不要重新变基：没有要并的，停在原处接着合。"""
+    stopped = sh(wt, "rev-parse", "REBASE_HEAD")[1]
+    names = lambda span: {f for f in sh(wt, "diff", "--name-only", "--no-renames", span)[1].splitlines() if f.strip()}
+    both = sorted(names(f"{tip}...{main}") & names(f"{main}...{tip}"))
+    last = sh(wt, "log", "-1", "--format=%H", f"{stopped}..{tip}", "--", *both)[1] if both else ""
+    if not last:
+        return False
+    subjects = sh(wt, "log", "--reverse", "--format=%s", f"{stopped}^..{last}")[1].splitlines()
+    sh(wt, "rebase", "--abort")
+    rc, one = sh(wt, "commit-tree", f"{last}^{{tree}}", "-p", f"{stopped}^", "-m", subjects[0], "-m", "\n".join(subjects[1:]))
+    if rc != 0 or sh(wt, "rebase", "--onto", one, last)[0] != 0:         # 没并成：照旧一笔一笔合
+        sh(wt, "rebase", "--abort")
+        sh(wt, "reset", "-q", "--hard", tip)
+    return True
+
+
+def rebase(wt: Path, main: str, resolve=None, fold: bool = False) -> str:
     """变基到主分支。冲突先自动合；合不了的交给 resolve(文件列表)，它返回空串表示合好并已暂存。
+    fold 是交出去之前先把会反复撞的提交并成一笔，只合一遍（见 _fold）；要按提交认进度的（没做完的批次）不能并。
     成功返回空串；失败退回变基前，返回原因。"""
+    tip = sh(wt, "rev-parse", "HEAD")[1]
     rc, out = sh(wt, "rebase", main)
     while rc != 0:
         files = [f for f in sh(wt, "diff", "--name-only", "--diff-filter=U")[1].splitlines() if f.strip()]
         hard = [f for f in files if not _keep_both(wt, f)]
+        if hard and resolve and fold:
+            fold = False
+            if _fold(wt, main, tip):
+                rc, out = sh(wt, "rebase", main)
+                continue
         why = "" if files else f"变基失败：{out[-500:]}"
         if hard:
             why = resolve(hard) if resolve else f"和主分支改到了同一处：{'、'.join(hard)}"
         if why:
             sh(wt, "rebase", "--abort")
+            sh(wt, "reset", "-q", "--hard", tip)        # 并过提交的，也退回原来那几笔
             return why
         rc, out = sh(wt, "-c", "core.editor=true", "rebase", "--continue")
     return ""

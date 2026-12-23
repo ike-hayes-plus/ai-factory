@@ -226,7 +226,7 @@ def land(job, verified=lambda base, built: True) -> tuple[bool, str, str]:
             base = git.sh(job.wt, "merge-base", "HEAD", main)[1].strip()
             onto = git.sh(job.project, "rev-parse", main)[1]
             built = build.standing(job.wt, job.cfg)
-            why = git.rebase(job.wt, main, lambda files: design.resolve(job, files))
+            why = git.rebase(job.wt, main, lambda files: design.resolve(job, files), fold=True)
             if why:
                 raise questions.Stuck(f"变基到 {main} 没成：{why}")
             if not verified(base, built):
