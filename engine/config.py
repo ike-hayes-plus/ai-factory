@@ -28,7 +28,7 @@ RULES = {"paths", "file", "for"}
 READERS = {"code", "review", "design"}         # 规则给谁看：写代码的、评审的、做设计的
 RULES_LONG = 6000       # 一份规则超过这么多字符就提醒精简：又长又全的，写代码的抓不住重点，每张工单都多花额度
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
-MODULE = {"path", "deps", "build", "test", "quick", "full", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
+MODULE = {"path", "deps", "used_by", "build", "test", "quick", "full", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
           "heavy_lint", "lint_alone", "business", "one", "again"}
 
 
@@ -81,7 +81,7 @@ def parse(text: str) -> dict:
     except tomllib.TOMLDecodeError as e:
         raise ValueError(f"factory.toml 写得不对：{e}") from e
     problems = [f"不认识的配置项 {k}" for k in sorted(set(raw) - TOP)]
-    for table, keys in (("together", STEPS), ("models", set(MODELS)), ("defaults", MODULE - {"path", "deps"})):
+    for table, keys in (("together", STEPS), ("models", set(MODELS)), ("defaults", MODULE - {"path", "deps", "used_by"})):
         if (extra := set(raw.get(table, {})) - keys):
             problems.append(f"[{table}] 不认识的项：{'、'.join(sorted(extra))}，能写的：{'、'.join(sorted(keys))}")
     if not all(isinstance(p, str) and p.strip() for p in raw.get("numbers", {}).values()):
@@ -117,6 +117,11 @@ def parse(text: str) -> dict:
                       # 没用 [defaults] 里那条、写了自己的命令的步骤：和别的模块不是一种工具，不合进 [together]
                       "alone": [k for k in sorted(STEPS) if raw.get("defaults", {}).get(k) and m.get(k) != raw["defaults"][k]]}
                for name, m in raw.get("modules", {}).items()}
+    for name, m in raw.get("modules", {}).items():      # 新加的模块自己说谁用它：不用去改那些模块的段
+        if missing := [u for u in m.get("used_by", []) if u not in modules]:
+            raise ValueError(f"factory.toml：模块 {name} 的 used_by 里的 {missing} 没有声明")
+        for u in m.get("used_by", []):
+            modules[u]["deps"] += [name] if name not in modules[u]["deps"] else []
     for name, m in modules.items():
         missing = [d for d in m["deps"] if d not in modules]
         if missing:

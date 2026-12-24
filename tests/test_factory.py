@@ -1096,6 +1096,19 @@ class FactoryTest(unittest.TestCase):
                           ('[modules.api]\npath = "api"\ntest = "x"\ndeps = ["app"]\n', '[modules.app]\npath = "x"\n', 'push = false\n',
                            '[modules.api]\npath = "api"\ntest = "x"\ndeps = ["nope"]\n')], [False, True, True, True])
 
+    def test_new_module_used_by_existing(self):
+        """新加的模块写明哪些已有模块用它（used_by）：等于在它们的 deps 里加上它；目录还没建出来时不算；写错名字、绕成环的报出来。"""
+        base = TOML + '\n[modules.top]\npath = "app"\ntest = "x"\n'
+        lib = '[modules.lib]\npath = "lib"\ntest = "x"\nused_by = ["top"]\n'
+        self.assertEqual(config.parse(base + lib)["modules"]["top"]["deps"], ["lib"])
+        self.assertEqual(config.parse(base.replace('[modules.top]', '[modules.top]\ndeps = ["lib"]') + lib)["modules"]["top"]["deps"], ["lib"])       # 两边都写了只算一次
+        self.assertRaisesRegex(ValueError, "used_by", config.parse, base + lib.replace("top", "nope"))
+        self.assertRaisesRegex(ValueError, "成环", config.parse, base + lib + 'deps = ["top"]\n')
+        (self.repo / "factory.toml").write_text(base)
+        self.assertEqual(config.load(self.repo, lib)["modules"]["top"]["deps"], [])
+        (self.repo / "lib").mkdir()
+        self.assertEqual(config.load(self.repo, lib)["modules"]["top"]["deps"], ["lib"])
+
     def test_discover_compare(self):
         """构建工具说的模块和依赖跟 factory.toml 对不上的报出来：多了、少了、依赖不同；名字可以不同，按目录对。"""
         cfg = config.parse('main = "main"\n[modules.app]\npath = "app"\ntest = "x"\ndeps = ["lib"]\n[modules.lib]\npath = "lib"\ntest = "x"\n')
@@ -1422,6 +1435,23 @@ class FactoryTest(unittest.TestCase):
         self.assertIn("还是错", text)
         self.assertEqual((self.lines("runs"), self.lines("again")), (["run"], ["BTest#a"] * 2))
 
+    def test_same_error_twice_is_real(self):
+        """连着两次报一模一样的错：是真问题，不等独占再跑，直接交出去修。错变了的、超时、连不上、测试进程被停掉的，照旧独占再跑一次。"""
+        report = lambda said: f'<testsuite><testcase classname="ATest" name="a"/><testcase classname="BTest" name="a"><failure message="{said}"/></testcase></testsuite>'
+        for n, (first, second, times) in enumerate((("第 3 行写错了", "第 3 行写错了", 1), ("第 3 行写错了", "第 4 行写错了", 2), ("Read timed out", "Read timed out", 2),
+                                                    ("Connection refused", "Connection refused", 2), ("进程被停掉", "进程被停掉", 2), ("", "", 2))):
+            with self.subTest(first=first, second=second):
+                (self.repo / "app/src/list.txt").write_text(f"第 {n} 回\n")
+                self.partly("cp $BOX/second.xml out/r.xml; echo 还是错; false", "cp $BOX/first.xml out/r.xml")
+                cfg = config.load(self.repo) | {"interrupted": ["进程被停掉"]}
+                (self.box / "first.xml").write_text(report(first))
+                (self.box / "second.xml").write_text(report(second))
+                runs, again = len(self.lines("runs")), len(self.lines("again"))
+                ran = lambda **more: build.run(self.repo, self.repo, cfg, "app", "test", f"J-{n}", **more)
+                self.assertFalse(ran()[0])
+                ok, text = ran(retry=True)[:2]
+                self.assertEqual((ok, len(self.lines("runs")) - runs, len(self.lines("again")) - again, "一模一样" in text), (False, 1, times, times == 1))
+
     def test_reruns_everything_when_unsure(self):
         """命令没说都跑完了、没过的太多、重跑的对不上名字：照旧整套重跑，不能拿几个用例当全部。"""
         many = "".join(f'<testcase classname="B{n}Test" name="a"><failure/></testcase>' for n in range(build.FEW + 1))
@@ -1503,12 +1533,20 @@ class FactoryTest(unittest.TestCase):
         j = SimpleNamespace(project=self.repo, target="B1", wt=self.repo, cfg=config.load(self.repo))
         rows = real(j)
         self.assertTrue(any("ATest：没过" in r for r in rows) and rows[[("ATest：没过" in r) for r in rows].index(True) + 1].endswith("ATest：过了"))
-        flaws = lambda p: review._flaws(j, {"blocking": [], "checked": [{"id": "T1.1", **p}]}, {"T1.1": "先复现"}, {"T1.1"}, "", "main", {})
+        given = review._checks(j)
+        flaws = lambda p, given=given: review._flaws(j, {"blocking": [], "checked": [{"id": "T1.1", **p}]}, {"T1.1": "先复现"}, {"T1.1"}, given, "main", {})
         self.assertEqual(flaws({"record": "- " + rows[0]}), [])
-        self.assertIn("检查记录里没有这一行", flaws({"record": "12-24 10:00 app 快测：过了"})[0])
+        self.assertIn("这一行，照抄", flaws({"record": "12-24 10:00 app 快测：过了"})[0])
+        self.assertTrue(flaws({"record": "12-24 10:00 app 快测：过了"}, given + "\n- 12-24 10:00 app 快测：过了"))     # 没真跑过的
+        self.assertTrue(flaws({"record": rows[0]}, ""))         # 没给它看过的
+        # 评审时整批门禁还在跑，又记了很多条，给它看的那几行已经列不下了：它照抄的照样算数
+        for n in range(review.CHECKED + 5):
+            records.add(self.repo, step="full", module=f"m{n}", job=ran[0]["job"], ok=True, seconds=1)
+        self.assertNotIn(rows[0], real(j))
+        self.assertEqual(flaws({"record": rows[0]}), [])
         t = {**work, "allowed_paths": ["app/"]}
         self.assertIn("test <模块> <测试名>", session.single(j.cfg, {"app"}))
-        self.assertIn(rows[0], review._prompt(j, {**b, "tickets": [{**t, "told": "先复现再改"}]}))
+        self.assertIn(real(j)[0], review._prompt(j, {**b, "tickets": [{**t, "told": "先复现再改"}]}))
         self.assertEqual(session.single(config.parse(TOML)), "")
 
     def test_untried_is_not_called_a_pass(self):
@@ -3261,6 +3299,24 @@ class FactoryTest(unittest.TestCase):
         said, = store.load(self.repo, "batches", "B1")["decisions"]
         self.assertEqual((said["items"], "和第一条矛盾" in said["note"]), (["R-001.S2"], True))
         self.assertEqual(self.run_job(job.new(self.repo, "batch", "B1"))["state"], "delivered")
+
+    def test_scenario_answer_covers_other_batches(self):
+        """用户答过哪条场景写错了，同一条需求的别的批次、整体检查都不再问，答案的原话也给它看；没答过的条目、别的需求照样问。"""
+        self.requirement("running")
+        store.write_text(self.repo / ".factory/scenarios/R-001.md", "- 空的返回真\n- 空的返回假\n")
+        said = lambda qid, note: {"id": qid, "question": "以哪个为准", "decision": "场景写错了，照评审说的", "note": note, "items": ["R-001.S2"]}
+        store.save(self.repo, "batches", "B0", {"id": "B0", "state": "delivered", "tickets": [], "requirement": "R-001",
+                                                "decisions": [said("Q-010", "以第一条为准"), said("Q-009", "旧的说法"), {**said("Q-011", "别的需求"), "items": ["R-002.S2"]}]})
+        proofs = self.say({"blocking": [], "checked": [{"id": k, "file": "app/src/a.txt", "quote": "空的返回真的断言"} for k in ("T1.1", "R-001.S1")]
+                           + [{"id": "R-001.S2", "later": "Q-010", "why": "用户定了以第一条为准"}]})
+        b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 空的返回真的断言", "selftest"]), requirement="R-001", final=True, review_script=[proofs]))
+        self.assertEqual((b["state"], b.get("decisions")), ("delivered", None))
+        items = {"R-001.S1": "空的返回真", "R-001.S2": "空的返回假"}
+        self.assertEqual([(d["id"], d["items"]) for d in review._settled(self.repo, items)], [("Q-010", ["R-001.S2"])])       # 答过几次的以最后一次为准
+        self.assertEqual(review._settled(self.repo, {"R-001.S1": "空的返回真"}), [])
+        told = review._told({}, review._settled(self.repo, items))
+        self.assertIn("以第一条为准", told)
+        self.assertNotIn("旧的说法", told)
 
     def test_review_evidence_rules(self):
         """证据和阻断项怎么算站得住：文件、原文、条文都要真有，引的是这次改到的；工厂写的文档和项目配置不算；归别处做的，那一处要真有、管的就是这一条。"""

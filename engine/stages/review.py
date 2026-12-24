@@ -92,7 +92,7 @@ def _prompt(job, batch: dict) -> str:
         _extra(job), _checks(job), _tests(job, batch), _undone(job, batch), _gaps(job, batch),
         f"这一批的内容后来被别的需求改过，也要符合它的验收场景；两边冲突的以它为准：\n{_listed(others)}" if others else "",
         f"这一批被需求 {batch['stop']} 叫停了，只留下做完的工单。验收场景里属于没做的那部分已经由 {batch['stop']} 接手，不算这一批的问题。" if batch.get("stop") else "",
-        questions.decided(batch),
+        _told(batch, _settled(job.project, mine | others)),
         ("这是这个需求的最终核对。" if batch.get("final") else "这一批改到了页面。") + _running(job) + "照它的输出和验收场景核对。" if runs(job, batch) else "",
         SHOWN if pages(job) and job.cfg["run"] else "",
     ] if p)
@@ -101,17 +101,24 @@ def _prompt(job, batch: dict) -> str:
 CHECKED = 40      # 检查记录最多列几条
 
 
-def _records(job) -> list[str]:
-    """这一批真跑过的检查，程序记的，先后排好：单个测试每次都列（先没过、后过了，就是复现过），别的一个模块一步只列最近一次。"""
+def _records(job, every: bool = False) -> list[str]:
+    """这一批真跑过的检查，程序记的，先后排好：单个测试每次都列（先没过、后过了，就是复现过），别的一个模块一步只列最近一次。
+    every 是一条不落全列出来，核对证据用。"""
     jobs = {j["id"] for j in store.every(job.project, "jobs") if j["kind"] == "batch" and j["target"] == job.target}
     rows: dict = {}
     for n, r in enumerate(records.rows(job.project)):
         if r.get("job") in jobs and r.get("step") in ("lint", "build", "quick", "test", "full", "one", "again") and not r.get("skipped"):
-            key = n if r["step"] == "one" else (r["module"], r.get("kind") or r["step"])
+            key = n if every or r["step"] == "one" else (r["module"], r.get("kind") or r["step"])
             rows.pop(key, None)
             rows[key] = (f"{r['at'][5:16]} {r['module']} {records.STEPS[r['step']]}" + (f" {r['case']}" if r.get("case") else "")
                          + ("：没挑到相关的测试，只编译过" if r.get("untried") else "：过了" if r["ok"] else "：没过"))
-    return list(rows.values())[-CHECKED:]
+    return list(rows.values()) if every else list(rows.values())[-CHECKED:]
+
+
+def _recorded(job, said: str, given: str) -> bool:
+    """评审照抄的检查记录：真有这一次，也确实给它看过。整批门禁同时在跑，记录一直在加，拿现在重列的去比，它抄对了也会对不上。"""
+    line = evidence.flat(said).lstrip("-")
+    return line in map(evidence.flat, _records(job, every=True)) and line in {evidence.flat(x).lstrip("-") for x in given.splitlines()}
 
 
 def _checks(job) -> str:
@@ -210,9 +217,17 @@ def _misjudged(name: str, wrong: dict[str, tuple[str, str]]) -> questions.Stuck:
         "cost": "评审再核对一次这几条", "reversible": True, "costs_money": False, "business": True})
 
 
-def _settled(owners: list[dict]) -> dict[str, set[str]]:
-    """用户答过“验收场景写错了”的：问题编号 → 答的是哪几条。只有这几条能拿它当依据，别的问题的答案不算。"""
-    return {d["id"]: set(d["items"]) for o in owners for d in o.get("decisions") or [] if d.get("items")}
+def _settled(project: Path, items: dict[str, str]) -> list[dict]:
+    """用户答过“验收场景写错了”的决定里，管着 items 的那些。不管当时是哪一批、哪次整体检查问的都算数，同一条不再问；答过几次的以最后一次为准。"""
+    said = [d for kind in ("batches", "requirements") for o in store.every(project, kind) for d in o.get("decisions") or [] if d.get("items")]
+    last = {k: d for d in sorted(said, key=lambda d: store.order(d["id"])) for k in d["items"] if k in items}
+    return [{**d, "items": sorted(k for k, x in last.items() if x["id"] == d["id"])} for d in {x["id"]: x for x in last.values()}.values()]
+
+
+def _told(owner: dict, settled: list[dict]) -> str:
+    """owner 自己的决定，加上别处答过、也管着这次要核对的场景的。"""
+    own = owner.get("decisions") or []
+    return questions.decided({"decisions": own + [d for d in settled if d["id"] not in {x["id"] for x in own}]})
 
 
 def _waived(proof: dict, k: str, later: dict[str, set[str]]) -> bool:
@@ -266,7 +281,7 @@ def _flaws(job, d: dict, items: dict[str, str], needed: set[str], given: str, ba
             if told and p.get("later"):
                 why = "" if _waived(p, k, later) else f"later 只能写这一条真归的那个（{'、'.join(later) or '现在没有'}），并在 why 里写为什么"
             elif p.get("record"):
-                why = "" if evidence.flat(p["record"]).lstrip("-") in map(evidence.flat, _records(job)) else "检查记录里没有这一行，照抄提示里的整行"
+                why = "" if _recorded(job, p["record"], given) else f"检查记录里没有“{str(p['record'])[:80]}”这一行，照抄提示里的整行"
             elif p.get("wrong"):
                 why = "用户已经答过这一条以哪个为准，照用户的决定核对" if k in answered else "wrong 只用在验收场景上"
             else:
@@ -393,11 +408,12 @@ def _review(job, batch: dict, rv: dict) -> dict:
         for x in undone(r):
             later[x] = later.get(x, set()) | set(theirs)
     items |= mine | _kept(job)
-    later |= _settled([batch])
+    settled = _settled(job.project, items)
+    later |= {d["id"]: set(d["items"]) for d in settled}
     how, held = {"items": items, "later": later, "base": job.cfg["main"]}, _held(job, rv, items, later)
     if rv.get("session"):
         data, sid, why = _verdict(job, (fixed or f"开发改完了，改动是 `git diff {rv.get('head')}..HEAD`。只核对上一轮的问题改好没有、修改有没有带来新的阻断项，"
-                                  "不重新通读。") + (f"\n\n{told}" if (told := _checks(job)) else "") + (f"\n\n{tests}\n\n" if tests else "") + (_running(job) + "这一轮也要。" + (SHOWN if pages(job) else "") if start else "") + "按同样的格式给结论。", rv["session"], "review", batch["id"], start, held=held, given=fresh, **how)
+                                  "不重新通读。") + (f"\n\n{told}" if (told := _checks(job)) else "") + (f"\n\n{tests}\n\n" if tests else "") + (f"\n\n{ruled}\n\n" if (ruled := _told({}, settled)) else "") + (_running(job) + "这一轮也要。" + (SHOWN if pages(job) else "") if start else "") + "按同样的格式给结论。", rv["session"], "review", batch["id"], start, held=held, given=fresh, **how)
     if data is None:
         data, sid, why = _verdict(job, fresh + (f"\n\n{fixed}" if fixed else ""), "", "review", batch["id"], start, held=held if fixed else {}, **how)
     if data is None:
@@ -482,14 +498,14 @@ def check(job) -> None:
     mine = [b for b in store.every(project, "batches") if b.get("requirement") == rid]
     changed_by = sorted({b["stop"] for b in mine if b.get("stop")}
                         | {x["id"] for x in store.every(project, "requirements") if x["id"] != rid and {b["id"] for b in mine} & set(x.get("follows", []))})
-    contracts = sorted({b["contract"] for b in mine if b.get("contract")})
+    contracts, settled = sorted({b["contract"] for b in mine if b.get("contract")}), _settled(project, items)
     data, _, why = _verdict(job, "\n\n".join(p for p in [
         f"需求 {rid} 的批次都合入了，做整体检查。它的全部改动：`git diff {r['base']}..HEAD`（里面可能混有同期别的需求的改动，不用管）。",
         f"需求文档：factory/requirements/{rid}.md", f"设计和契约：{'、'.join(contracts)}",
         "各批已经分别评审过，不重新逐行评审。只做两件事：按下面的验收场景逐条核对整个需求做对了没有；查各批之间有没有重复的代码。",
         f"验收场景：\n{_listed(items)}",
-        f"这个需求有批次被后来的需求 {'、'.join(changed_by)} 叫停或改过，验收场景里被它取代的部分不算问题。" if changed_by else "", questions.decided(r),
-        _running(job) + "照它的输出和验收场景核对。" if job.cfg["run"] else ""] if p), "", "check", rid, bool(job.cfg["run"]), items, {}, r["base"], {**{x: set(items) for x in changed_by}, **_settled([r, *mine])})
+        f"这个需求有批次被后来的需求 {'、'.join(changed_by)} 叫停或改过，验收场景里被它取代的部分不算问题。" if changed_by else "", _told(r, settled),
+        _running(job) + "照它的输出和验收场景核对。" if job.cfg["run"] else ""] if p), "", "check", rid, bool(job.cfg["run"]), items, {}, r["base"], {**{x: set(items) for x in changed_by}, **{d["id"]: set(d["items"]) for d in settled}})
     if data is None:
         raise questions.Stuck(f"{rid} 的整体检查没有给出能读的结论：{why}")
     if not data["blocking"]:

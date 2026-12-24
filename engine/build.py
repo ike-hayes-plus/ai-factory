@@ -470,6 +470,21 @@ def _cases(folder: Path, pattern: str, since: float) -> dict[str, str]:
     return out
 
 
+def _faults(folder: Path, pattern: str, since: float) -> dict[str, str]:
+    """这次没过的用例各报了什么错（测试报告里的原话）。"""
+    out: dict[str, str] = {}
+    for f in sorted(folder.glob(pattern)) if pattern else []:
+        try:
+            if f.stat().st_mtime < since - 1:
+                continue
+            for case in ElementTree.parse(f).getroot().iter("testcase"):
+                if (bad := next((c for c in case if c.tag in ("failure", "error")), None)) is not None:
+                    out[f"{case.get('classname') or case.get('file') or f.stem}#{case.get('name')}"] = (bad.get("message") or bad.text or "").strip()
+        except (OSError, ElementTree.ParseError):
+            continue
+    return out
+
+
 def _baseline(project: Path, name: str) -> Path:
     return store.state(project) / "build" / "cases" / f"{name}.json"
 
@@ -544,7 +559,7 @@ def _settle(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, 
     if kind in ("test", "quick", "full"):
         store.write_json(_ran(project, wt, name, kind, job), sorted({c.split("#")[0] for c in cases}))
     if not ok and cfg["modules"][name]["again"] and 0 < list(cases.values()).count("failed") <= FEW and text.rstrip().rsplit("\n", 1)[-1].strip() == ONLY_TESTS:
-        store.write_json(_halfway(project, name, kind, job, fp), cases)
+        store.write_json(_halfway(project, name, kind, job, fp), {"cases": cases, "faults": _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started)})
     # 没跑通的不当对照：分几轮跑的，前一轮没过后面的就不跑了，报告只有一半，拿去和跑完的比会误报少了用例；接着用上次跑通时记的
     if ok and baseline and kind == "test" and cases:
         store.write_json(_baseline(project, name), cases)
@@ -624,6 +639,14 @@ def _halfway(project: Path, name: str, kind: str, job: str, fp: str) -> Path:
     return _before(project, name, kind, job, fp)[0].with_suffix(".cases.json")
 
 
+BUSY = re.compile(r"time[ds]?[ -]?out|超时|deadline", re.I)       # 机器忙也会这么报
+
+
+def _same(cfg: dict, before: dict[str, str], now: dict[str, str]) -> bool:
+    """有用例连着两次报一模一样的错，又不是超时、连不上、测试进程被停掉这类：是真问题，再跑多少次都过不了。"""
+    return any(said and before.get(case) == said and not BUSY.search(said) and not _interrupted(cfg, 1, said) for case, said in now.items())
+
+
 def _cleared(bad: list[str], cases: dict[str, str]) -> bool:
     """上次没过的这次都真跑过、都过了。整个类没起来的（报告里没有用例名），看这个类这次有用例过、没有没过的。"""
     def fine(key: str) -> bool:
@@ -636,16 +659,20 @@ def _cleared(bad: list[str], cases: dict[str, str]) -> bool:
 def _again(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, fp: str, allow, heavy: bool, baseline: bool) -> tuple[bool, str] | None:
     """只重跑上次没过的几个用例（模块配的 again 命令，一行一个写在 FACTORY_TESTS 指的文件里），别的上次都跑过、过了。
     先和别人一起跑，还没过再独占着跑一次：机器忙造成的不算代码错，也不为几个用例先停下全机。
+    报的错和上次一模一样的（_same）不等独占，直接交出去修。
     返回 (通过, 输出)；不能只跑这几个、或跑完说明不了问题的返回 None，照旧整套重跑。"""
     at = _halfway(project, name, kind, job, fp)
-    before = store.read_json(at)
+    last = store.read_json(at) or {}
+    before = last.get("cases")
     at.unlink(missing_ok=True)
     if not before or not cfg["modules"][name]["again"]:
         return None
     bad = sorted(k for k, v in before.items() if v == "failed")
     listing = store.state(project) / "logs" / f"again-{name}-{job or 'manual'}.tests"
     store.write_text(listing, "".join(f"{k}\n" for k in bad))
+    same = False
     for alone in (False, True):
+        since = time.time()
         code, text, cases, row = _call(project, wt, cfg, name, "again", job, {"FACTORY_TESTS": str(listing)}, heavy=heavy, alone=alone)
         ok = code == 0 and _cleared(bad, cases)
         records.add(project, kind=kind, ok=ok, cases=len(bad), **row)
@@ -653,7 +680,9 @@ def _again(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, f
             break
         if code in (None, 0, *KILLED) or "failed" not in cases.values():       # 没跑成、名字对不上：说明不了是测试没过
             return None
-    told = f"{AGAIN}（{len(bad)} 个）：{'、'.join(bad[:10])}\n{text}"
+        if same := _same(cfg, last.get("faults") or {}, _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], since)):
+            break
+    told = f"{AGAIN}（{len(bad)} 个）：{'、'.join(bad[:10])}\n" + ("和上次报的错一模一样，是真问题，不是偶发\n" if same else "") + text
     every = {**{k: v for k, v in before.items() if v != "failed"}, **cases}
     if ok and (lost := _lost(project, name, every, allow)):
         return False, told + "\n\n" + _lost_text(lost)

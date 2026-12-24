@@ -84,6 +84,7 @@ main = "main"
 [modules.app]
 path = "app"                       # 单模块的项目写 "."
 deps = []                          # 依赖哪些模块，工厂会先把它们构建出来
+# used_by = ["web"]                # 反过来写：哪些模块依赖它，等于在它们的 deps 里加上它。需求新加模块时用，不用改已有模块的段
 build = ""                         # 构建；没有就留空，但被依赖的、依赖别人的最好有（哪怕只是类型检查）
 test = "make test"                 # 整套测试：每日检查跑；没配 quick 的，门禁也跑它
 # role = "backend"                 # 开发职责：backend、frontend，或项目自带的 factory/skills/<职责>/SKILL.md
