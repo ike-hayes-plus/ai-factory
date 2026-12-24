@@ -103,22 +103,30 @@ def _elsewhere(project: Path, ref: str) -> bool:
     return False
 
 
+DAILY_AT = 5        # 每日检查过了本机时间几点才跑：放在用户睡觉、机器空着的时候。全机可在 ~/.factory/service.json 的 daily_at 里改
+
+
 def _daily_due(project: Path) -> str:
-    """今天该不该做每日检查：一天最多一次，主分支比上次检查时变过才做。该做返回今天的日期。"""
+    """今天该不该做每日检查：一天最多一次，主分支比上次检查时变过才做；上次因为正在修没验的模块，修完了当天就补。
+    没到钟点（DAILY_AT）先不做；用户要求验的、答完范围或环境好了接着验的（date 清空了）、修完补验的不等。该做返回今天的日期。"""
     f, today = store.state(project) / "daily.json", time.strftime("%Y-%m-%d")
     last = store.read_json(f)
-    if last and last.get("date") == today or any(q.get("daily") for q in questions.waiting(project)):      # 等用户定范围的，答了再查
+    left = (last or {}).get("waiting") or []
+    mended = bool(left) and not requirement.fixing(project) >= set(left)
+    if last and last.get("date") == today and not mended or any(q.get("daily") for q in questions.waiting(project)):      # 等用户定范围的，答了再查
+        return ""
+    if last and last.get("date") and not mended and time.localtime().tm_hour < job.service().get("daily_at", DAILY_AT):
         return ""
     cfg = config.committed(project)
     head = git.sh(project, "rev-parse", cfg["main"])[1]
     git.hide_state(project)
     used = {u["name"]: u["stamp"] for u in config.used(project, cfg)}
     first = {"head": head, "ok_head": head, "used": used, "ok_used": used}
-    store.update(f, lambda d: d.update({**first, **d, "date": today}))        # 头一回只记下现在的样子，算通过过，从明天起检查
+    store.update(f, lambda d: d.update({**first, **d, "date": today, "waiting": [] if mended else left}))        # 头一回只记下现在的样子，算通过过，从明天起检查
     if last and last.get("whole"):      # 用户要把主分支完整验一遍（factory verify）
         return today
     # 主分支变过，或用的别的项目装出了新构件（那边改坏了这边，这边自己的门禁查不出来）
-    return today if last and (head != last.get("head") or used != last.get("used", used)) else ""
+    return today if last and (mended or head != last.get("head") or used != last.get("used", used)) else ""
 
 
 def _start(project: Path, kind: str, target: str) -> str:

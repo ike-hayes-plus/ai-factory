@@ -17,17 +17,22 @@ AFTER_MERGE_SECONDS = 1800      # 合入后命令最长跑多久
 
 
 class Early:
-    """和评审同时跑的整批门禁（额度够用时）。评审要改代码前、或评审完要交付时等它跑完。"""
+    """和评审同时跑的整批门禁（额度够用时）。评审完要交付时等它跑完；评审要改代码的，跑完也作废，马上停掉。"""
 
     def __init__(self, job) -> None:
-        self.job, self.result, self.error = job, None, None
+        self.job, self.result, self.error, self.stop = job, None, None, threading.Event()
         git.clean(job.wt)       # 门禁验的要是提交了的内容：上次接手到一半断了留下的改动先撤掉
         self.head = git.sh(job.wt, "rev-parse", "HEAD")[1]
         store.change(job.project, "jobs", job.id, {"concurrent": True})
 
         def run() -> None:
             try:
-                self.result = _gate(job, full=True)
+                with channels.cancellable(self.stop):
+                    done = _gate(job, full=True)
+                if not (self.stop.is_set() and done[0]):      # 停下时没跑全的“过了”不算
+                    self.result = done
+            except channels.Cancelled:
+                pass
             except Exception as e:      # noqa: BLE001 —— 交给等它的那一边抛出
                 self.error = e
         self.thread = threading.Thread(target=run, daemon=True)
@@ -43,9 +48,11 @@ class Early:
             raise error
 
     def failed(self) -> str:
-        """等它跑完，没过的返回报的错。"""
-        self.wait()
-        return "" if not self.result or self.result[0] else self.result[1]
+        """代码马上要改：还没跑完的停掉（改完要重跑，接着跑只是占着机器、耽误改）。返回到这时查出来的错，和评审的问题一起改。
+        只在代码还没动过时算数：改过以后，那是上一版的错。"""
+        self.stop.set()
+        done = self.take()
+        return "" if not done or done[0] else done[1]
 
     def quiet(self) -> None:
         """等它跑完，出的错不管：调用方自己已经在出错退出了。"""

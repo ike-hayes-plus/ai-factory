@@ -56,6 +56,8 @@ def _ticket(t: dict) -> str:
         head += f"\n  - 旧行为要变，允许改断言的旧测试：{' '.join(t['assertions'])}"
     if t.get("already"):
         head += f"\n  - 开发说现有代码已经满足，没有改动：{t['already']}。按现有代码逐条核对，没满足的是阻断项"
+    if t.get("told"):
+        head += "\n  - 开发做完时说（它自己说的，不算证据）：" + " ".join(t["told"].split())
     return "\n".join([head, *(f"  - 〔{t['id']}.{n}〕{a}" for n, a in enumerate(t["acceptance"], 1))])
 
 
@@ -87,13 +89,35 @@ def _prompt(job, batch: dict) -> str:
         f"契约：{batch['contract']}" if batch.get("contract") else "",
         f"工单和验收标准：\n{tickets}",
         f"验收场景（开发看不到，按它核对做对了没有）：\n{_listed(mine)}" if mine else "",
-        _extra(job), _tests(job, batch), _undone(job, batch), _gaps(job, batch),
+        _extra(job), _checks(job), _tests(job, batch), _undone(job, batch), _gaps(job, batch),
         f"这一批的内容后来被别的需求改过，也要符合它的验收场景；两边冲突的以它为准：\n{_listed(others)}" if others else "",
         f"这一批被需求 {batch['stop']} 叫停了，只留下做完的工单。验收场景里属于没做的那部分已经由 {batch['stop']} 接手，不算这一批的问题。" if batch.get("stop") else "",
         questions.decided(batch),
         ("这是这个需求的最终核对。" if batch.get("final") else "这一批改到了页面。") + _running(job) + "照它的输出和验收场景核对。" if runs(job, batch) else "",
         SHOWN if pages(job) and job.cfg["run"] else "",
     ] if p)
+
+
+CHECKED = 40      # 检查记录最多列几条
+
+
+def _records(job) -> list[str]:
+    """这一批真跑过的检查，程序记的，先后排好：单个测试每次都列（先没过、后过了，就是复现过），别的一个模块一步只列最近一次。"""
+    jobs = {j["id"] for j in store.every(job.project, "jobs") if j["kind"] == "batch" and j["target"] == job.target}
+    rows: dict = {}
+    for n, r in enumerate(records.rows(job.project)):
+        if r.get("job") in jobs and r.get("step") in ("lint", "build", "quick", "test", "full", "one", "again") and not r.get("skipped"):
+            key = n if r["step"] == "one" else (r["module"], r.get("kind") or r["step"])
+            rows.pop(key, None)
+            rows[key] = (f"{r['at'][5:16]} {r['module']} {records.STEPS[r['step']]}" + (f" {r['case']}" if r.get("case") else "")
+                         + ("：没挑到相关的测试，只编译过" if r.get("untried") else "：过了" if r["ok"] else "：没过"))
+    return list(rows.values())[-CHECKED:]
+
+
+def _checks(job) -> str:
+    rows = _records(job)
+    return ("这一批跑过的检查，程序记的，不是开发自己说的。要求“跑过、复现过”的验收标准拿它当证据（checked 里写 record，照抄那一行）；"
+            "整批门禁另外跑，没过不会合入，不用你管：\n" + "\n".join(f"- {r}" for r in rows)) if rows else ""
 
 
 def _undone(job, batch: dict) -> str:
@@ -203,7 +227,7 @@ def _same(proofs: dict[str, list[dict]], items: dict[str, str]) -> list[str]:
     out = []
     for k, ps in proofs.items():
         for p in ps:
-            what = evidence.flat(p.get("quote") or p.get("gone") or p.get("ran"))
+            what = evidence.flat(p.get("quote") or p.get("gone") or p.get("ran"))      # 检查记录（record）不算：一次检查本来就能说明好几条
             if not what or ".A" in k or k.startswith(OLD) or k not in items:       # 用户的回答说的常是场景里的同一件事
                 continue
             where = (".S" in k, p.get("file"))        # 核对过的，行号是原文真正开始的那一行
@@ -241,6 +265,8 @@ def _flaws(job, d: dict, items: dict[str, str], needed: set[str], given: str, ba
                 continue
             if told and p.get("later"):
                 why = "" if _waived(p, k, later) else f"later 只能写这一条真归的那个（{'、'.join(later) or '现在没有'}），并在 why 里写为什么"
+            elif p.get("record"):
+                why = "" if evidence.flat(p["record"]).lstrip("-") in map(evidence.flat, _records(job)) else "检查记录里没有这一行，照抄提示里的整行"
             elif p.get("wrong"):
                 why = "用户已经答过这一条以哪个为准，照用户的决定核对" if k in answered else "wrong 只用在验收场景上"
             else:
@@ -371,7 +397,7 @@ def _review(job, batch: dict, rv: dict) -> dict:
     how, held = {"items": items, "later": later, "base": job.cfg["main"]}, _held(job, rv, items, later)
     if rv.get("session"):
         data, sid, why = _verdict(job, (fixed or f"开发改完了，改动是 `git diff {rv.get('head')}..HEAD`。只核对上一轮的问题改好没有、修改有没有带来新的阻断项，"
-                                  "不重新通读。") + (f"\n\n{tests}\n\n" if tests else "") + (_running(job) + "这一轮也要。" + (SHOWN if pages(job) else "") if start else "") + "按同样的格式给结论。", rv["session"], "review", batch["id"], start, held=held, given=fresh, **how)
+                                  "不重新通读。") + (f"\n\n{told}" if (told := _checks(job)) else "") + (f"\n\n{tests}\n\n" if tests else "") + (_running(job) + "这一轮也要。" + (SHOWN if pages(job) else "") if start else "") + "按同样的格式给结论。", rv["session"], "review", batch["id"], start, held=held, given=fresh, **how)
     if data is None:
         data, sid, why = _verdict(job, fresh + (f"\n\n{fixed}" if fixed else ""), "", "review", batch["id"], start, held=held if fixed else {}, **how)
     if data is None:
@@ -413,7 +439,7 @@ def pending(job) -> bool:
 
 def run(job, before_change=lambda: "") -> None:
     """评到没有阻断项为止。中断后从上次评到的地方接着来：阻断项留到下一轮结论出来才换掉，不会因为中断当成通过。
-    before_change 在要改代码之前调用：等同时跑的整批门禁跑完，返回它报的错。"""
+    before_change 在要改代码之前调用：停掉同时跑的整批门禁，返回它已经查出来的错。"""
     while True:
         batch = store.load(job.project, "batches", job.target)
         rv = batch.get("review") or {}

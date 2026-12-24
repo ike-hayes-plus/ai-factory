@@ -11,11 +11,11 @@ import decisions
 import questions
 import store
 
-BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60, "lint": 5 * 60}      # 没有历史时的起步值，秒；没列的步骤是 40 分钟；finish 是一批写完到合入（评审、门禁、合入）
+BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60, "lint": 5 * 60, "one": 5 * 60, "again": 5 * 60}      # 没有历史时的起步值，秒；没列的步骤是 40 分钟；finish 是一批写完到合入（评审、门禁、合入）
 
 
 STEPS = {"requirement": "需求", "critic": "挑漏", "design": "设计", "ticket": "写代码", "review": "评审", "rescue": "架构接手", "resolve": "合冲突",
-         "apply": "落实决定", "check": "整体检查", "compare": "核对规则", "build": "构建", "test": "整套测试", "quick": "快测", "full": "完整检查", "lint": "静态检查"}     # 给用户看的叫法
+         "apply": "落实决定", "check": "整体检查", "compare": "核对规则", "build": "构建", "test": "整套测试", "quick": "快测", "full": "完整检查", "lint": "静态检查", "one": "单个测试", "again": "只重跑没过的"}     # 给用户看的叫法
 KINDS = {"requirement": "需求", "design": "设计", "batch": "批次", "apply": "落实决定", "check": "整体检查", "daily": "每日检查", "rules": "核对规则"}       # 作业的叫法
 BUILDS = ("build", "test", "quick", "full", "lint")
 
@@ -106,10 +106,11 @@ def limit(project: Path, step: str, module: str = "") -> int:
 
 
 def progress(project: Path, lines: int) -> dict:
-    """整体、每个需求、每个批次的完成度和预计剩余秒数（剩余工单数乘以历史中位数，除以线数）；
+    """整体、每个需求、每个批次的完成度和预计剩余秒数（粗估：一批从开工到合入的历史用时，减去已经花的；
+    整体按能同时做几批摊开，但不少于批次之间一个等一个的最长那一串）；
     整体还给出工单和批次各种状态各有多少，每个批次带上它的工单。"""
-    ticket, each = expected(project, "ticket"), per_requirement(project)
-    batches = []
+    each, whole, spent = per_requirement(project), *_batch_time(project)
+    batches, waits = [], {}
     for b in store.every(project, "batches"):
         if b["state"] in ("withdrawn", "building"):
             continue
@@ -118,16 +119,39 @@ def progress(project: Path, lines: int) -> dict:
                     "status": "done" if t["status"] == "done" or b["state"] == "delivered" else "held" if b["state"] == "held"
                     else "doing" if t["status"] == "doing" and b["state"] == "running" else "todo"} for t in b["tickets"]]
         done = sum(t["status"] == "done" for t in tickets)
+        waits[b["id"]] = b.get("depends") or []
         batches.append({"id": b["id"], "title": b.get("title", ""), "requirement": b.get("requirement", ""), "state": b["state"], "note": b.get("note", ""),
                         "suggestions": (b.get("review") or {}).get("suggestions") or [],      # 评审没要求改、留给用户定的
-                        "done": done, "total": len(tickets), "left": (len(tickets) - done) * ticket, "tickets": tickets})
-    total = lambda rows: {"done": sum(r["done"] for r in rows), "total": sum(r["total"] for r in rows), "left": round(sum(r["left"] for r in rows) / max(1, lines))}
+                        "done": done, "total": len(tickets), "tickets": tickets,
+                        "left": 0 if b["state"] == "delivered" else max(whole - spent.get(b["id"], 0), whole / 4)})      # 超了平常用时的，说不准还要多久，按四分之一算
+    alone = {b["id"]: b["left"] for b in batches}
+
+    def chain(bid: str, seen: tuple = ()) -> float:
+        return alone.get(bid, 0) + max((chain(d, (*seen, bid)) for d in waits.get(bid, []) if d not in seen), default=0)
+
+    total = lambda rows: {"done": sum(r["done"] for r in rows), "total": sum(r["total"] for r in rows), 
+                          "left": round(max([sum(r["left"] for r in rows) / max(1, lines), *(chain(r["id"]) for r in rows)]))}
     count = lambda values: {v: values.count(v) for v in dict.fromkeys(values)}
     return {"overall": {**total(batches), "tickets": count([t["status"] for b in batches for t in b["tickets"]]), "batches": count([b["state"] for b in batches])},
             "batches": [{**b, "left": round(b["left"])} for b in batches],
             "requirements": [{"id": r["id"], "title": r.get("title") or r["text"][:30], "state": r["state"], "note": r.get("note", ""),
                               **total([b for b in batches if b["requirement"] == r["id"]]), **each.get(r["id"], {})}
                              for r in store.every(project, "requirements")]}
+
+
+def _batch_time(project: Path) -> tuple[int, dict[str, float]]:
+    """一批从开工到合入通常多久（合入了的批次的中位数，没过又接着做的几次加起来，没有历史用起步值），和每批已经花了多久。"""
+    spent: dict[str, float] = {}
+    merged = set()
+    for r in rows(project):
+        if r.get("step") == "finish":
+            spent[r["batch"]] = spent.get(r["batch"], 0) + r.get("seconds", 0)
+            merged |= {r["batch"]} if r["ok"] else set()
+    whole = round(statistics.median(spent[b] for b in merged)) if merged else 40 * 60
+    for j in store.every(project, "jobs"):
+        if j["kind"] == "batch" and j["state"] == "running":
+            spent[j["target"]] = spent.get(j["target"], 0) + time.time() - j.get("created", time.time())
+    return whole, spent
 
 
 def _seconds(stamp: str) -> float:
@@ -260,7 +284,7 @@ def efficiency(project: Path, after: str = "", until: str = "9") -> dict[str, fl
     # 架构接手做成的也是做成了；接手花的也算在这张工单上
     done = {r["ticket"] for r in tried if r["ok"]} | {t["id"] for b in batches for t in b["tickets"] if t["status"] == "done" and t["id"] in first}
     worked = [r for r in all_rows if r.get("ticket") and r.get("step") in ("ticket", "rescue")]
-    checks = [r for r in all_rows if r.get("step") in BUILDS and not r.get("skipped")]
+    checks = [r for r in all_rows if r.get("step") in (*BUILDS, "again") and not r.get("skipped")]
     ran, waited = sum(r["seconds"] for r in checks), sum(r["wait_seconds"] for r in checks)
     once = [b["review_once"] for b in batches if "review_once" in b]
     total = sum(r.get("cost", 0) for r in all_rows)
@@ -326,6 +350,7 @@ def report(project: Path) -> str:
             s.update(ran=int(not r["skipped"]), skipped=int(r["skipped"]), failed=int(not r["ok"]), seconds=r["seconds"], wait=r["wait_seconds"])
             s["longest"] = max(s["longest"], r["seconds"])
             s["dirtied"] += int(r.get("dirtied", False))
+            s["untried"] += int(r.get("untried", False))
             s["timed_out"] += int(r.get("timed_out", False))
     minutes = lambda seconds: f"{seconds / 60:.1f} 分"
     show, spans = lambda v: "—" if v is None else str(v), _windows(project)
@@ -348,6 +373,8 @@ def report(project: Path) -> str:
     dirty = [f"  {m} {say(k)} {s['dirtied']} 次" for (m, k), s in sorted(runs.items()) if s["dirtied"]]
     if dirty:
         lines += ["命令跑完模块内容变了（往模块里写了 git 不忽略的文件，同样的代码下次还得重跑；把生成物加进 .gitignore）："] + dirty
+    if hollow := [f"  {m} {s['untried']}/{s['ran']} 次" for (m, k), s in sorted(runs.items()) if s["untried"]]:
+        lines += ["快测一个用例都没跑到的（只验了编译；让 quick 把提到了改动的测试也挑上）："] + hollow
     slow = [f"  {m} {say(k)} {s['timed_out']} 次" for (m, k), s in sorted(runs.items()) if s["timed_out"]]
     if slow:
         lines += ["超时、中途被停掉的（会独占着再跑一次，不当成代码错）："] + slow

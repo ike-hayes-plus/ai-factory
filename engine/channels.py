@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import os
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,9 +24,33 @@ def _default_lanes() -> int:
 
 BUILD_LANES = int((store.read_json(store.HOME / "service.json") or {}).get("lanes") or _default_lanes())
 TIGHT = 15          # 空闲内存不到这个百分比时，一次只跑一个构建
-OVERLOADED = 200    # 处理器负载超过核数的这么多倍（百分比）时，也一次只跑一个构建
+BUSY = 20           # 处理器空闲不到这个百分比时，不再放构建进来（没有别的在跑的除外）
 POLL = 0.5
 STALLED = "等着"       # 排队记录里的记号：排在前面的这位占得到通道，只是在等机器腾出内存、或等换构件的命令跑完
+
+
+class Cancelled(BaseException):
+    """这一轮检查不用再跑了：代码马上要改，跑完也作废。"""
+
+
+_here = threading.local()       # 这个线程里跑的检查，听谁的停
+
+
+@contextmanager
+def cancellable(stop: threading.Event):
+    """这段时间里本线程的检查，stop 一亮就停：在排队的不排了，在跑的命令停掉，抛出 Cancelled。"""
+    _here.stop = stop
+    try:
+        yield
+    finally:
+        _here.stop = None
+
+
+def cancelled() -> bool:
+    stop = getattr(_here, "stop", None)
+    return bool(stop and stop.is_set())
+
+
 def _artifacts(producer: Path) -> tuple[Path, Path]:
     """一个项目装进本机仓库的构件的锁：构建拿共享锁，它的合入后命令拿独占锁；闸门是合入后命令占着等的，新来的构建排在它后面。
     按产出构件的项目分开：一个项目换构件，只挡读它构件的项目（它自己、[[uses]] 里写了它的），别的项目照跑。"""
@@ -46,15 +71,23 @@ def _grab(path: Path, mode: int = fcntl.LOCK_EX):
 
 def waiting(queue: Path | None = None, low: bool = True) -> list[Path]:
     """还活着的排队记录（不给目录是等构建通道的），先到的在前。进程没了的顺手清掉。low 是算不算兜底的（每日检查）。
-    记录的名字是“优先级 时间-进程号”：交付路径上的（工单、整批门禁）是 1，排在兜底的 2 前面，同一级先来先跑。"""
+    记录的名字是“优先级 名次-进程号”：交付路径上的（工单、整批门禁）是 1，排在兜底的 2 前面，同一级按名次（见 _channel）。"""
     out = []
     for f in sorted((queue or store.HOME / "channels" / "queue" / "build").glob("*.json")):
         # 开机以前排上的：进程号可能已经是别人的了，不能拿来判断
-        if float(f.stem.split("-", 1)[0][1:]) < watchdog.booted() or not watchdog.alive(int(f.stem.rsplit("-", 1)[1])):
+        if _written(f) < watchdog.booted() or not watchdog.alive(int(f.stem.rsplit("-", 1)[1])):
             f.unlink(missing_ok=True)
         elif low or f.name.startswith("1"):
             out.append(f)
     return out
+
+
+def _written(f: Path) -> float:
+    """排队记录是什么时候写的；刚被它的主人删掉的按 0 算。"""
+    try:
+        return f.stat().st_mtime
+    except FileNotFoundError:
+        return 0
 
 
 def _ahead(queue: Path, me: Path) -> set[str]:
@@ -63,17 +96,20 @@ def _ahead(queue: Path, me: Path) -> set[str]:
 
 
 @contextmanager
-def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, queue: str = ""):
-    """先来先跑：排在前面的人要的通道，后来的不抢；前面的人用不了的通道（整批的不用留给工单的那条），后来的照用。
+def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, queue: str = "", seconds: float = 0):
+    """名次是到的时间加预计要跑多久（seconds）：一样长的先来先跑，短的可以插到长的前面；长的最多被晚到不超过它自己用时的插队，不会一直轮不上。
+    排在前面的人要的通道，后来的不抢；前面的人用不了的通道（整批的不用留给工单的那条），后来的照用。
     只靠抢锁的话，工单一张接一张地来，整批的可能一直轮不上。"""
     line = store.HOME / "channels" / "queue" / (queue or paths[0].stem)
     line.mkdir(parents=True, exist_ok=True)
     low = bool(job) and (store.load(project, "jobs", job) or {}).get("kind") == "daily"     # 兜底给交付让路
-    me = line / f"{2 if low else 1}{time.time():017.6f}-{os.getpid()}.json"
+    me = line / f"{2 if low else 1}{time.time() + seconds:017.6f}-{os.getpid()}.json"
     store.write_json(me, [p.name for p in paths])
     held, since = None, 0.0
     try:
         while held is None:
+            if cancelled():
+                raise Cancelled
             taken = _ahead(line, me)
             held = next(filter(None, map(_grab, (p for p in paths if p.name not in taken))), None)
             if held and STALLED in taken:       # 排在前面的在等内存或等换构件的：它没进去，后来的也不进
@@ -101,9 +137,10 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, que
 
 
 @contextmanager
-def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False):
+def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False, seconds: float = 0):
     """heavy 是整批的构建和测试，又长又重：留一条通道不给它用，工单的不用排在它后面。
     alone 是没过以后原样再跑的：等别的构建都跑完，占住全部通道独自跑，机器忙造成的超时和偶发失败不会再撞上一次。
+    seconds 是预计要跑多久，排队用。
     跑的期间拿着构件的共享锁：合入后命令换装到本机仓库（~/.m2 这类）的构件时，别的项目不会读到装了一半的。"""
     lanes = [store.HOME / f"channels/build-{i}.lock" for i in range(BUILD_LANES)]
     shared: list = []
@@ -114,8 +151,8 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
         files.clear()
 
     def roomy() -> bool:
-        """内存够、机器不过载，或者没有别的构建在跑。吃紧时再挤一个进去，两个都会慢，还会把测试拖到超时。"""
-        if not alone and resources.free_percent() > TIGHT and resources.load_percent() < OVERLOADED:
+        """内存够、处理器还有空，或者没有别的构建在跑。吃紧时再挤一个进去，两个都会慢，还会把测试拖到超时。"""
+        if not alone and resources.free_percent() > TIGHT and resources.idle_percent() > BUSY:
             return True
         others = [f for f in map(_grab, lanes) if f]        # 自己占着的那条再占不上；别的都占得上就是没人在跑
         empty = len(others) == len(lanes) - 1
@@ -135,7 +172,7 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
         shared.extend(got)
         return True
     try:
-        with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build") as lane:
+        with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build", seconds) as lane:
             yield lane
     finally:
         release(shared)

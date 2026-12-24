@@ -84,7 +84,9 @@ def run(job) -> None:
     r, modules = store.load(job.project, "requirements", job.target), job.cfg["modules"]
     wrong, before = bool(r.get("mistake") or r.get("redo")), {x["id"]: x["lesson"]["text"] for x in store.every(job.project, "requirements") if x.get("lesson") and x["id"] != r["id"]}
     before |= {e["id"]: e["text"] for e in decisions.lessons(job.project, queued=True) if e["id"] != r["id"]}
-    earlier = {x["id"] for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"])}
+    # 撤回了的不会再交付，依赖它就永远开不了工
+    before_it = [x for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"]) and x["state"] != "withdrawn"]
+    earlier = {x["id"] for x in before_it}
     # 用的别的项目（[[uses]]）还没交付的需求：这边要用它将来装出的构件的，写成“项目名:R-001”，那边交付了才设计
     elsewhere = {f"{u['name']}:{x['id']}": x.get("title", "") for u in config.used(job.project, job.cfg)
                  for x in store.every(u["path"], "requirements") if x["state"] not in ("delivered", "withdrawn")}
@@ -130,7 +132,7 @@ def run(job) -> None:
         return [] if said == known else [f"ticket 的 covers 要写全 clear 的每一条（{'、'.join(sorted(known))}）；这一张做不完的，不写 ticket"]
 
     here = SimpleNamespace(project=job.project, wt=job.project, cfg=job.cfg)       # 需求会话没有工作间，看的是项目目录
-    others = [f"- {x['id']} {x.get('title', '')}" for x in store.every(job.project, "requirements") if store.order(x["id"]) < store.order(r["id"]) and x["state"] != "delivered"]
+    others = [f"- {x['id']} {x.get('title', '')}" for x in before_it if x["state"] != "delivered"]
     found = _ask(job, "requirement", "\n\n".join(p for p in [
         f"用户提的需求（{r['id']}）：\n{r['text']}",
         f"这是回头改已交付的 {r['redo']}（factory/requirements/{r['redo']}.md）：先弄清上次为什么没做对。" if r.get("redo") else "",
@@ -199,6 +201,12 @@ def mending(project: Path, closed: bool = False) -> dict[str, str]:
     latest = {m: r for r in store.every(project, "requirements") if r.get("repair") for m in r.get("mends") or []}
     live = {m: r for r in store.every(project, "requirements") if r.get("repair") and r["state"] not in ("delivered", "withdrawn") for m in r.get("mends") or []}
     return {m: r["id"] for m, r in latest.items() if r["state"] == "withdrawn" and m not in live} if closed else {m: r["id"] for m, r in live.items()}
+
+
+def fixing(project: Path) -> frozenset[str]:
+    """主分支上哪些模块正在修：修复需求用户确认过了，还没做完。还等着确认的（含撤回到待确认的）不算，没人在动它。"""
+    rows = {m: store.load(project, "requirements", rid) or {} for m, rid in mending(project).items()}
+    return frozenset(m for m, r in rows.items() if r.get("confirmed") and r["state"] != "pending")
 
 
 def mend(project: Path, modules, text: str, again: bool = False) -> None:

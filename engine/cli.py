@@ -141,8 +141,10 @@ CARRIED = ("JAVA_HOME", "MAVEN_HOME", "M2_HOME", "MAVEN_OPTS", "GRADLE_HOME", "N
 
 def _service_env() -> dict[str, str]:
     claude = str(Path(shutil.which("claude") or "/usr/local/bin/claude").parent)
-    path = list(dict.fromkeys([claude, *os.environ.get("PATH", "").split(os.pathsep), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]))
-    return {"PATH": os.pathsep.join(p for p in path if p), "LANG": "zh_CN.UTF-8",
+    # 沙箱里读不到的目录不带：里面要是有和系统同名的命令（别的工具套在 rm 外面的壳这类），项目命令一用就报没有权限
+    mine = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and not config.secret(p)]
+    path = list(dict.fromkeys([claude, *mine, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]))
+    return {"PATH": os.pathsep.join(path), "LANG": "zh_CN.UTF-8",
             **{k: os.environ[k] for k in CARRIED if os.environ.get(k)}}
 
 
@@ -305,7 +307,7 @@ def _verified(project: Path) -> str:
         return "主分支等着完整验一遍"
     if not last.get("whole_at"):
         return "主分支还没完整验过，以前就有的问题要等批次碰到才发现：factory verify"
-    return f"主分支 {last['whole_at']} 完整验过" + ("" if last.get("ok") else "，最近一次检查没过")
+    return f"主分支 {last['whole_at']} 完整验过" + ("" if last.get("ok") else f"，{'、'.join(last['waiting'])} 正在修，修完再验" if last.get("waiting") and last["waiting"] == last["bad"] else "，最近一次检查没过")
 
 
 def status() -> str:

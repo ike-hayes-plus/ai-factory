@@ -63,7 +63,7 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
         f"契约：{batch['contract']}。里面的笔误、自相矛盾、和项目检查规则对不上的，不改变业务规则、对外接口和数据含义的可以直接改正。" if batch.get("contract") else "", questions.decided(batch),
         f"写代码的规则，照着写：\n\n{rules}" if rules else "",
         f"本批允许改的路径：{' '.join(paths)}",
-        f"要删除或改名文件用 `python3 {session.GATE} delete <路径>…`、`move <原路径> <新路径>`。改完运行 `python3 {session.GATE}` 自测（{session.PATIENCE}）。解决不了的按技能里的格式提一个要用户决定的问题。"]), "rescue", near=paths)
+        f"要删除或改名文件用 `python3 {session.GATE} delete <路径>…`、`move <原路径> <新路径>`。改完运行 `python3 {session.GATE}` 自测（{session.PATIENCE}）。{session.single(job.cfg)}解决不了的按技能里的格式提一个要用户决定的问题。"]), "rescue", near=paths)
     reply = session.reply_json(out) or {}
     allow, refused = _allow(job, batch, reply.get("allow"))
     more = [a["file"] for a in allow]
@@ -378,6 +378,7 @@ def plan(job, document: str) -> bool:
         "以前分析这些模块留下的笔记，先读它，和代码对不上的以代码为准：" + "、".join(notes) if notes else "",
         f"这个需求新加的模块（用户已同意；目录由工单建出来，建全后引擎写进 factory.toml，工单不用改它）：\n{r['new_modules']}" if r.get("new_modules") else "",
         f"按以往用时，一张工单约 {ticket // 60} 分钟，一批最多 {most} 张。",
+        f"开发跑得了的检查只有工厂的自测（静态检查、构建、快测）{'，和单跑一个测试' if session.single(job.cfg) else '，不能单跑某一个测试'}；起服务、连外部环境、跑没列的命令都做不了，验收标准不要求这些。",
         f"开发职责（工单的 role 从这里选）：{'、'.join(sorted(session.roles(job.project)))}", news] if p)
     data, drafts = None, lambda d: [t for b in [*(d.get("batches") or []), *(d.get("revise") or [])] for t in b["tickets"]]
     # 用户答完问题、整体检查交回来的，接着原来的设计会话做；接不上（会话没了）就从头来

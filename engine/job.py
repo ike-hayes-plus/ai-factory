@@ -59,7 +59,7 @@ class Job:
 
 
 def service(**changes) -> dict:
-    """全机的服务设置：暂停了没有（paused）、有事等用户、或整个停下时运行的通知命令（notify）。给了就改，返回改后的。"""
+    """全机的服务设置：暂停了没有（paused）、有事等用户、或整个停下时运行的通知命令（notify）、每日检查过了几点才跑（daily_at）。给了就改，返回改后的。"""
     now = {**(store.read_json(store.HOME / "service.json") or {}), **changes}
     if changes:
         store.write_json(store.HOME / "service.json", now)
@@ -226,7 +226,8 @@ def _check(job: Job) -> tuple[bool, str]:
 
 
 def _daily(job: Job) -> tuple[bool, str]:
-    """每日检查（规格 5.3）：没过的替用户提一条需求去修，进待确认池，用户确认了才做。上一条还没修完的不重复提。"""
+    """每日检查（规格 5.3）：没过的替用户提一条需求去修，进待确认池，用户确认了才做。上一条还没修完的不重复提，
+    正在修的模块这回不跑测试，修完当天补验（scheduler._daily_due）。用户要求完整验的，全部都跑。"""
     project = job.project
     job.wt = git.pinned(project, "daily", job.cfg["main"])
     head = git.sh(job.wt, "rev-parse", "HEAD")[1]
@@ -239,7 +240,8 @@ def _daily(job: Job) -> tuple[bool, str]:
         asked = last.pop("whole", "")
         whole = bool(asked)       # 用户要完整验一遍：从空的开始比，就是全部文件
         since = git.sh(job.wt, "hash-object", "-t", "tree", "/dev/null")[1] if whole else last.get("ok_head") or last["head"]
-        ok, text, bad = gate.everything(project, job.wt, since, whole or last.get("wide"), job.id, changed, again=last.get("bad") or ())
+        ok, text, bad, waiting = gate.everything(project, job.wt, since, whole or last.get("wide"), job.id, changed, again=last.get("bad") or (),
+                                                 fixing=frozenset() if whole else requirement.fixing(project))
     except Exception as error:      # noqa: BLE001
         stuck = _unexpected(job, error)
         if stuck.draft:     # 要不要验全部模块：答案记进 daily.json，下回检查按它定
@@ -248,8 +250,11 @@ def _daily(job: Job) -> tuple[bool, str]:
             store.update(f, lambda d: d.update(date=""))
         questions.hold(project, stuck)
         return False, stuck.why
-    if not ok:
-        requirement.mend(project, bad, "".join(_traced(job, n, last.get("ok_at", "")) for n in bad[:10]) + f"每日检查查出来的。各模块的报错：\n\n{gate.clip(text)}", again=True)
+    if bad:
+        came: dict[str, list[str]] = {}         # 来历一样的模块写成一句
+        for n in bad[:10]:
+            came.setdefault(_traced(job, n, last.get("ok_at", "")), []).append(n)
+        requirement.mend(project, bad, "".join(f"\n\n{'、'.join(names)}：{said}" for said, names in came.items()) + f"\n\n每日检查查出来的。各模块的报错：\n\n{gate.clip(text)}", again=True)
     notes = [n for n in (_drift(job), _idle(job), _long_rules(job), _stale_notes(job), records.late(project)) if n]
     used = {u["name"]: u["stamp"] for u in config.used(project, job.cfg)}
 
@@ -257,10 +262,10 @@ def _daily(job: Job) -> tuple[bool, str]:
         if d.get("whole") == asked:         # 检查期间用户又要求完整验一遍的，留着下回做
             d.pop("whole", None)
         d.pop("wide", None)                 # 用户的决定只管这一回
-        d.update({"head": head, "ok": ok, "bad": bad, "used": used, "notes": notes, **({"whole_at": store.now()} if whole else {}),
+        d.update({"head": head, "ok": ok, "bad": [*bad, *(n for n in waiting if n not in bad)], "waiting": waiting, "used": used, "notes": notes, **({"whole_at": store.now()} if whole else {}),
                   **({"ok_at": store.now(), "ok_head": head, "ok_used": used} if ok else {})})
     store.update(f, edit)
-    return True, "；".join(p for p in ["" if ok else f"模块 {'、'.join(bad)} 没过", *notes] if p)
+    return True, "；".join(p for p in [f"模块 {'、'.join(bad)} 没过" if bad else "", f"模块 {'、'.join(waiting)} 正在修，修完再验" if waiting else "", *notes] if p)
 
 
 def _rulebook(job: Job) -> tuple[bool, str]:
@@ -326,8 +331,7 @@ def _traced(job: Job, name: str, since: str) -> str:
     else:
         return "上次检查通过以后没有交付过改到它或它上游的批次，多半是环境或别的来源的改动。"
     return (f"上次检查通过以后改到它或它上游的批次：{'、'.join(suspects)}。"
-            + (f"其中 {'、'.join(untested)} 的整批门禁没跑它的测试（当时判断它不受影响）：修的时候看看要不要补测试，或给项目配上范围命令（scope）。" if untested else "")
-            + "\n\n")
+            + (f"其中 {'、'.join(untested)} 的整批门禁没跑它的测试（当时判断它不受影响）：修的时候看看要不要补测试，或给项目配上范围命令（scope）。" if untested else ""))
 
 
 KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply": _apply, "check": _check, "daily": _daily, "rules": _rulebook}

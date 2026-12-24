@@ -5,83 +5,140 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>软件工厂</title>
 <style>
-  :root { --bg: #f6f5f1; --card: #fff; --ink: #1d1d1b; --soft: #6b6a65; --line: #e2e0d8; --accent: #0b6e4f; --warn: #a4420b; --warn-bg: #fff1e3; }
+  :root { color-scheme: light dark; --bg: #f4f5f4; --card: #fff; --field: #fafbfa; --ink: #1c211f; --soft: #66706b; --line: #dfe3e0; --accent: #0b6e4f; --on: #fff; --warn: #9a4a08; --warn-bg: #fff4e6; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #161614; --card: #20201d; --ink: #ecebe6; --soft: #a09e96; --line: #34332f; --accent: #58c79f; --warn: #f0a868; --warn-bg: #3a2714; }
+    :root { --bg: #131615; --card: #1b1f1d; --field: #141716; --ink: #e6eae8; --soft: #98a29d; --line: #2d3330; --accent: #58c79f; --on: #0d1f18; --warn: #f0a868; --warn-bg: #2e2216; }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
-  main { max-width: 980px; margin: 0 auto; padding: 20px 16px 60px; }
-  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 16px; }
-  header h1 { font-size: 20px; margin: 0 auto 0 0; }
-  h2 { font-size: 16px; margin: 28px 0 10px; }
-  h2 small { color: var(--soft); font-weight: normal; margin-left: 6px; }
-  h3 { font-size: 15px; margin: 0 0 6px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; }
-  .banner { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn); border-radius: 10px; padding: 12px 16px; font-weight: 600; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.65 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; overflow-wrap: anywhere; }
+  header, main { max-width: 1240px; margin: 0 auto; padding: 0 24px; }
+  .top { background: var(--card); border-bottom: 1px solid var(--line); }
+  header { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; padding-block: 12px; }
+  h1 { font-size: 18px; margin: 0; }
+  header .inline { margin-left: auto; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 0 32px; align-items: start; padding-block: 20px 64px; }
+  .wide { grid-column: 1 / -1; }
+  h2 { font-size: 16px; margin: 0 0 10px; }
+  h3 { font-size: 15px; margin: 0 0 6px; line-height: 1.5; }
+  h2 small, h3 small { color: var(--soft); font-weight: normal; font-size: 13px; margin-left: 8px; }
+  section { margin-bottom: 30px; }
+  p { margin: 0 0 10px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin-bottom: 12px; }
+  .banner { background: var(--warn-bg); color: var(--warn); border-radius: 10px; padding: 12px 16px; margin-bottom: 12px; font-weight: 600; }
   .soft { color: var(--soft); font-size: 13px; }
-  .tag { display: inline-block; font-size: 12px; padding: 0 7px; border-radius: 9px; border: 1px solid var(--line); color: var(--soft); margin-left: 6px; }
-  .tag.hot { color: var(--warn); border-color: var(--warn); }
-  .tag.good { color: var(--accent); border-color: var(--accent); }
-  ul { margin: 4px 0 10px; padding-left: 20px; }
-  textarea, input[type=text], select { width: 100%; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
-  textarea { min-height: 84px; resize: vertical; }
-  select { width: auto; }
-  button { font: inherit; border: 1px solid var(--accent); background: var(--accent); color: var(--card); border-radius: 8px; padding: 6px 16px; cursor: pointer; }
-  button.plain { background: none; color: var(--ink); border-color: var(--line); }
-  label { display: block; margin: 4px 0; }
-  label.inline { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
-  .ask { border-left: 3px solid var(--warn); padding-left: 10px; margin: 10px 0; }
-  .row { display: flex; gap: 10px; align-items: center; margin-top: 10px; }
-  table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--soft); font-weight: normal; }
-  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 6px 0; }
-  .bar i { display: block; height: 100%; background: var(--accent); }
+  #banner > .soft { margin-bottom: 12px; }
   .error { color: var(--warn); }
+  .error:empty { display: none; }
+  .tag { display: inline-block; font-size: 12px; font-weight: normal; line-height: 1.6; padding: 0 8px; border-radius: 9px; background: var(--bg); color: var(--soft); margin-left: 6px; white-space: nowrap; }
+  .tag.hot { color: var(--warn); background: var(--warn-bg); }
+  .tag.good { color: var(--accent); }
+  ul { margin: 4px 0 10px; padding-left: 20px; }
+  pre { white-space: pre-wrap; margin: 4px 0 10px; font: inherit; font-size: 13px; }
+  textarea, input[type=text], select { width: 100%; min-width: 0; font: inherit; color: inherit; background: var(--field); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  textarea { min-height: 120px; resize: vertical; }
+  header select { width: auto; max-width: 100%; }
+  input[type=checkbox], input[type=radio] { accent-color: var(--accent); flex: none; }
+  button { font: inherit; white-space: nowrap; border: 1px solid var(--accent); background: var(--accent); color: var(--on); border-radius: 8px; padding: 6px 16px; cursor: pointer; }
+  button.plain { background: none; color: var(--ink); border-color: var(--line); }
+  button.small { font-size: 13px; padding: 2px 10px; }
+  button:hover { filter: brightness(1.08); }
+  button.plain:hover { border-color: var(--soft); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  label.inline { display: inline-flex; gap: 6px; align-items: center; }
+  label.field { display: block; margin-top: 12px; font-size: 13px; color: var(--soft); }
+  label.field select { margin-top: 4px; color: var(--ink); font-size: 15px; }
+  .option { display: flex; gap: 10px; align-items: baseline; padding: 10px 12px; margin: 8px 0; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+  .option:has(:checked) { border-color: var(--accent); }
+  .option p { margin: 2px 0 0; }
+  .ask { border-top: 1px solid var(--line); padding: 12px 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; margin-top: 12px; }
+  .row input[type=text] { flex: 1 1 220px; }
+  .row .grow { flex: 1 1 200px; }
+  .bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--accent); }
+  .sum { display: flex; flex-wrap: wrap; gap: 4px 28px; align-items: baseline; margin-bottom: 10px; }
+  .sum b { font-size: 24px; line-height: 1.3; font-variant-numeric: tabular-nums; }
+  /* 需求 → 批次 → 工单，一层套一层，点开才看细的 */
+  details > summary { cursor: pointer; list-style: none; }
+  details > summary::-webkit-details-marker { display: none; }
+  .line { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 0 8px; align-items: baseline; }
+  .line::before { content: ""; width: 6px; height: 6px; border: solid var(--soft); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); align-self: start; margin-top: 9px; }
+  details[open] > .line::before { transform: rotate(45deg); }
+  .req > .line { font-weight: 600; }
+  .req .bar { margin-top: 10px; }
+  .inside { margin-left: 22px; }
+  .batch { border-top: 1px solid var(--line); padding: 9px 0; }
+  .batch:first-of-type { margin-top: 12px; }
+  .facts { display: flex; flex-wrap: wrap; gap: 0 18px; margin: 6px 0; }
+  .state { white-space: nowrap; font-size: 13px; font-weight: normal; color: var(--soft); font-variant-numeric: tabular-nums; }
+  .state.on { color: var(--accent); }
+  .state.hot { color: var(--warn); }
+  .ticket { display: flex; justify-content: space-between; gap: 16px; padding: 3px 0; font-size: 14px; }
+  .job { padding: 10px 0; border-top: 1px solid var(--line); }
+  .job:first-child { border: 0; padding-top: 0; }
+  .job:last-child { padding-bottom: 0; }
+  .job .soft { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  @media (max-width: 900px) {
+    header, main { padding-inline: 16px; }
+    main { display: block; }
+    header .inline { margin-left: 0; }
+  }
+  @media (max-width: 600px) { .line > .state { grid-column: 2; } }
 </style>
 </head>
 <body>
+<div class="top"><header>
+  <h1>软件工厂</h1>
+  <select id="project" title="项目" aria-label="项目"></select>
+  <label class="inline" title="打开后，待决策问题自动按推荐处理：同一个问题最多 2 次，一批合计最多 6 次；撤不回的、要花钱的、影响业务结果的，一律等你"><input type="checkbox" id="auto"> 我不在，按推荐定</label>
+  <button class="plain" id="pause"></button>
+</header></div>
 <main>
-  <header>
-    <h1>软件工厂</h1>
-    <select id="project" title="项目"></select>
-    <label class="inline" title="打开后，待决策问题自动按推荐处理：同一个问题最多 2 次，一批合计最多 6 次；撤不回的、要花钱的、影响业务结果的，一律等你"><input type="checkbox" id="auto"> 我不在，按推荐定</label>
-    <button class="plain" id="pause"></button>
-  </header>
-  <div id="banner"></div>
-  <p class="error" id="error"></p>
-
-  <h2>提需求</h2>
-  <div class="card">
-    <textarea id="text" placeholder="用自己的话描述要做什么。工厂理解后会放到下面的待确认需求池，你确认了才开工。"></textarea>
-    <div class="row"><label class="inline">返工已交付的需求<select id="redo"><option value="">不是返工</option></select></label>
-      <label class="inline" title="工厂会追查哪一步没拦住，留下提醒；能加检查根治的，提成改进等你确认"><input type="checkbox" id="mistake"> 我在指出工厂做错了</label></div>
-    <div class="row"><button id="submit">提交</button><span class="soft" id="analysing"></span></div>
+  <div class="wide">
+    <div id="banner"></div>
+    <p class="error" id="error" role="alert"></p>
+    <div class="card" id="overall"></div>
   </div>
 
-  <h2>待确认需求池<small>重点看标了“有歧义”的；确认后才启动自动化</small></h2>
-  <div id="pending"></div>
+  <div>
+    <section>
+      <h2>待确认需求池<small>重点看标了“有歧义”的，确认后才开工</small></h2>
+      <div id="pending"></div>
+    </section>
+    <section>
+      <h2>待决策问题池<small>不急，有空集中处理；别的批次照常做</small></h2>
+      <div id="questions"></div>
+      <div id="decided"></div>
+    </section>
+    <section>
+      <h2>进度和交付<small>点开需求看批次，点开批次看工单</small></h2>
+      <div id="requirements"></div>
+    </section>
+  </div>
 
-  <h2>待决策问题池<small>不急，有空集中处理；等着的批次先搁置，别的照常做</small></h2>
-  <div id="questions"></div>
-  <div id="decided"></div>
-
-  <h2>进度和交付</h2>
-  <div class="card" id="overall"></div>
-  <div class="card"><h3>工单<small class="soft">　没交付的批次里每张工单的状态</small></h3><div id="tickets"></div></div>
-  <div class="card"><h3>正在做</h3><div id="working"></div></div>
-  <div class="card"><h3>需求</h3><div id="requirements"></div></div>
-  <div class="card"><h3>批次</h3><div id="batches"></div></div>
+  <div>
+    <section>
+      <h2>提需求</h2>
+      <div class="card">
+        <textarea id="text" aria-label="需求" placeholder="用自己的话写要做什么。工厂理解后放进待确认需求池，你确认了才开工。"></textarea>
+        <label class="field">返工已交付的需求<select id="redo"><option value="">不是返工</option></select></label>
+        <div class="row"><label class="inline" title="工厂会追查哪一步没拦住，留下提醒；能加检查根治的，提成改进等你确认"><input type="checkbox" id="mistake"> 我在指出工厂做错了</label></div>
+        <div class="row"><button id="submit">提交</button><span class="soft" id="analysing"></span></div>
+      </div>
+    </section>
+    <section>
+      <h2>正在做</h2>
+      <div class="card" id="working"></div>
+    </section>
+  </div>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
 const STATES = { new: "等分析", analyzing: "分析中", pending: "待确认", confirmed: "等设计", designing: "设计中", running: "进行中", checking: "整体检查",
-                 delivered: "已交付", held: "等你决定", waiting: "未就绪", ready: "就绪", withdrawn: "不做了" };
+                 delivered: "已交付", held: "搁置中", waiting: "未就绪", ready: "就绪", withdrawn: "不做了" };
 const TICKETS = { done: "完成", doing: "正在做", todo: "未开始", held: "搁置中" };
-let project = "", shown = {};
+let project = "", shown = {}, asking = new Set();      // asking：有问题等用户答的批次和需求
 
 // 只用 textContent 往页面上放内容：模型写的文字不会被当成网页代码
 function el(tag, text, cls) {
@@ -100,18 +157,49 @@ function duration(seconds) {
   const m = Math.round(seconds / 60);
   return m < 60 ? `约 ${Math.max(1, m)} 分钟` : `约 ${(m / 60).toFixed(1)} 小时`;
 }
-function table(heads, rows) {
-  if (!rows.length) return el("p", "还没有", "soft");
-  const t = el("table"), head = el("tr");
-  heads.forEach(h => head.append(el("th", h)));
-  t.append(head);
-  rows.forEach(cells => {
-    const tr = el("tr");
-    cells.forEach((c, i) => { const td = el("td", c instanceof Node ? null : c, i > 1 ? "num" : ""); if (c instanceof Node) td.append(c); tr.append(td); });
-    if (cells.includes(TICKETS.doing)) tr.style.fontWeight = "600";
-    t.append(tr);
-  });
-  return t;
+// 点开的要记住：几秒重画一次，不记就自己合上了
+const opened = new Set();
+function fold(id, cls, title, state, ...inside) {
+  const d = el("details", null, cls), s = el("summary", null, "line");
+  s.append(el("span", title), state);
+  d.append(s, ...inside);
+  d.open = opened.has(id);
+  d.ontoggle = () => d.open ? opened.add(id) : opened.delete(id);
+  return d;
+}
+function stateTag(name, state) {
+  return el("span", name, "state" + (state === "held" || state === "pending" ? " hot" : ["running", "doing", "checking", "analyzing", "designing"].includes(state) ? " on" : ""));
+}
+const stateName = x => x.state === "held" && asking.has(x.id) ? "等你决定" : STATES[x.state];
+function bar(done, total) {
+  const b = el("div", null, "bar"), fill = el("i");
+  fill.style.width = (total ? 100 * done / total : 0) + "%";
+  b.append(fill);
+  return b;
+}
+function facts(...items) {
+  const box = el("div", null, "facts soft");
+  items.filter(Boolean).forEach(i => box.append(el("span", i)));
+  return box;
+}
+function batchRow(b, t) {
+  const inside = el("div", null, "inside");
+  b.tickets.forEach(k => { const row = el("div", null, "ticket"); row.append(el("span", `${k.id} ${k.title}`), stateTag(TICKETS[k.status], k.status)); inside.append(row); });
+  inside.append(facts(b.left && `预计剩余 ${duration(b.left)}`, t.seconds && `已用 ${duration(t.seconds)}`, t.seconds && `排队占 ${Math.round(t.wait_share * 100)}%`,
+                      t.tickets && `一次通过 ${t.first_pass} / ${t.tickets}`, t.cost && `额度 $${t.cost.toFixed(2)}`));
+  if (b.note) inside.append(el("p", b.note, "soft"));
+  if (b.suggestions.length) inside.append(el("div", "评审的建议（没要求改，要做就提一条需求）：", "soft"), Object.assign(list(b.suggestions), { className: "soft" }));
+  return fold(b.id, "batch", `${b.id} ${b.title}`, stateTag(`${stateName(b)}　工单 ${b.done} / ${b.total}`, b.state), inside);
+}
+function requirementCard(x, batches, stats, withdraw) {
+  const inside = el("div", null, "inside");
+  inside.append(facts(x.left && `预计剩余 ${duration(x.left)}`, x.lead && `确认到交付 ${duration(x.lead)}`, x.cost && `额度 $${x.cost.toFixed(2)}`, `问了你 ${x.asked} 次`, x.redone && `返工 ${x.redone} 次`));
+  if (x.note) inside.append(el("p", x.note, "soft"));
+  if (withdraw) inside.append(withdraw);
+  inside.append(...(batches.length ? batches.map(b => batchRow(b, stats[b.id] || {})) : [el("p", "还没有批次", "soft")]));
+  const card = fold(x.id, "card req", `${x.id} ${x.title}`, stateTag(stateName(x) + (x.total ? `　工单 ${x.done} / ${x.total}` : ""), x.state), inside);
+  if (x.total && !["delivered", "withdrawn"].includes(x.state)) { const b = bar(x.done, x.total); b.style.gridColumn = "2 / -1"; card.firstChild.append(b); }
+  return card;
 }
 // 口令从 factory open 打开的地址里来（# 后面），存进浏览器，地址栏里抹掉
 if (location.hash.length > 1) { localStorage.setItem("factory-token", location.hash.slice(1)); history.replaceState(null, "", "/"); }
@@ -144,9 +232,9 @@ function decidedCard([standing, auto]) {
   if (standing.length) {
     card.append(el("h3", "以后都照此办的，和你指出过的错"));
     standing.forEach(text => {
-      const row = el("div", null, "row"), drop = el("button", "删掉", "plain");
+      const row = el("div", null, "row"), drop = el("button", "删掉", "plain small");
       drop.onclick = () => post("forget", { text });
-      row.append(el("span", text), drop);
+      row.append(el("span", text, "grow"), drop);
       card.append(row);
     });
   }
@@ -156,7 +244,9 @@ function decidedCard([standing, auto]) {
 
 function pendingCard(r, scenarios) {
   const card = el("div", null, "card");
-  card.append(el("h3", `${r.id} ${r.title}`), el("p", r.text, "soft"));
+  const words = el("p", r.text, "soft inside");
+  words.style.whiteSpace = "pre-wrap";
+  card.append(el("h3", `${r.id} ${r.title}`), fold("text-" + r.id, "soft", "你的原话", "", words));
   if (r.clear.length) card.append(el("div", "理解无歧义的："), list(r.clear));
   const inputs = [], always = [];
   r.unclear.forEach(u => {
@@ -176,7 +266,7 @@ function pendingCard(r, scenarios) {
   const ok = el("button", "确认，开工");
   ok.onclick = () => post("confirm", { id: r.id, answers: inputs.map(i => i.value), always: always.flatMap((b, i) => b.checked ? [i] : []) });
   const row = el("div", null, "row");
-  row.append(ok, el("span", "不对的话，在上面重新提一条需求说明要改什么。", "soft"));
+  row.append(ok, el("span", "不对的话，重新提一条需求说明要改什么。", "soft"));
   card.append(row);
   return card;
 }
@@ -190,13 +280,14 @@ function questionCard(q, first) {
   if (q.business) title.append(el("span", "影响业务结果", "tag hot"));
   card.append(title, el("p", q.detail));
   q.options.forEach((o, i) => {
-    const label = el("label"), radio = el("input");
+    const label = el("label", null, "option"), radio = el("input"), said = el("div"), head = el("div", o.label);
     radio.type = "radio";
     radio.name = q.id;
     radio.value = i;
     radio.checked = i === q.recommend;
-    label.append(radio, ` ${o.label}：${o.effect}`);
-    if (i === q.recommend) label.append(el("span", "推荐", "tag good"));
+    if (i === q.recommend) head.append(el("span", "推荐", "tag good"));
+    said.append(head, el("p", o.effect, "soft"));
+    label.append(radio, said);
     card.append(label);
   });
   card.append(el("div", `推荐理由：${q.reason}　依据：${q.basis}${q.source && q.basis === "项目已有文档" ? `（${q.source.file}：“${q.source.quote}”）` : ""}　代价：${q.cost}`, "soft"));
@@ -230,44 +321,41 @@ async function refresh() {
 
   draw("decided", [s.standing, s.auto_answered], decidedCard);
 
-  const o = s.progress.overall, bar = el("div", null, "bar"), fill = el("i");
-  fill.style.width = (o.total ? 100 * o.done / o.total : 0) + "%";
-  bar.append(fill);
-  const counts = (names, got) => Object.keys(names).filter(k => got[k]).map(k => `${names[k]} ${got[k]}`).join("　") || "还没有";
-  $("overall").replaceChildren(el("h3", `整体：${o.done} / ${o.total} 张工单`), bar,
-    el("div", `工单 ${o.total} 张：${counts(TICKETS, o.tickets)}`),
-    el("div", `批次 ${s.progress.batches.length} 个：${counts(STATES, o.batches)}`),
-    el("div", `需求 ${s.progress.requirements.length} 条：${counts(STATES, Object.fromEntries(Object.keys(STATES).map(k => [k, s.progress.requirements.filter(x => x.state === k).length])))}`),
-    el("div", `预计剩余 ${duration(o.left)}　同时 ${s.lines} 条线`, "soft"));
-  $("tickets").replaceChildren(table(["批次", "工单", "状态"], s.progress.batches.filter(b => b.state !== "delivered")
-    .flatMap(b => b.tickets.map(t => [`${b.id} ${b.title}`, `${t.id} ${t.title}`, TICKETS[t.status]]))));
-  $("working").replaceChildren(s.working.length
-    ? table(["作业", "在做什么", "状态"], s.working.map(w => [`${w.kind} ${w.target}`, w.doing, w.queueing ? "在排队，已让出名额" : `${w.quiet} 秒前有动静`]))
-    : el("p", "现在没有在跑的", "soft"));
+  const o = s.progress.overall, all = s.progress.requirements;
+  const counts = (names, got) => Object.keys(names).filter(k => got[k]).map(k => `${names[k]} ${got[k]}`).join("，") || "还没有";
+  const sum = el("div", null, "sum"), head = el("div");
+  head.append(el("b", `${o.done} / ${o.total}`), " 张工单做完");
+  sum.append(head, el("span", o.left ? `预计剩余 ${duration(o.left)}（粗估）` : "", "soft"), el("span", `最多同时 ${s.lines} 批`, "soft"));
+  $("overall").replaceChildren(sum, bar(o.done, o.total), Object.assign(facts(`工单：${counts(TICKETS, o.tickets)}`, `批次 ${s.progress.batches.length} 个：${counts(STATES, o.batches)}`,
+    `需求 ${all.length} 条：${counts(STATES, Object.fromEntries(Object.keys(STATES).map(k => [k, all.filter(x => x.state === k).length])))}`), { style: "margin: 10px 0 0" }));
+  $("working").replaceChildren(...(s.working.length ? s.working.map(w => {
+    const job = el("div", null, "job"), title = el("div", `${w.kind} ${w.target}`);
+    if (w.queueing) title.append(el("span", "排队中，已让出名额", "tag"));
+    const doing = el("div", w.doing, "soft");
+    doing.title = w.doing;
+    job.append(title, doing);
+    if (!w.queueing) job.append(el("div", w.quiet < 60 ? "刚刚有动静" : `${Math.round(w.quiet / 60)} 分钟前有动静`, "soft"));
+    return job;
+  }) : [el("div", "现在没有在跑的", "soft")]));
   const withdraw = id => {
-    if (!s.withdrawable.includes(id)) return "";
-    const b = el("button", "撤回", "plain");
+    if (!s.withdrawable.includes(id)) return null;
+    const b = el("button", "撤回", "plain small");
     const pending = s.pending.some(r => r.id === id);
     if (pending) b.textContent = "不做了";
     b.title = pending ? "这条需求不做了" : "还没开工：撤回到待确认需求池，改了回答再确认";
     b.onclick = () => post("withdraw", { id });
     return b;
   };
-  $("requirements").replaceChildren(table(["需求", "状态", "完成", "预计剩余", "确认到交付", "额度", "问了你", "返工", ""],
-    s.progress.requirements.map(x => [`${x.id} ${x.title}`, STATES[x.state] + (x.note ? `：${x.note.slice(0, 80)}` : ""), `${x.done} / ${x.total}`, duration(x.left),
-      x.lead ? duration(x.lead) : "—", x.cost ? "$" + x.cost.toFixed(2) : "—", `${x.asked} 次`, x.redone ? `${x.redone} 次` : "—", withdraw(x.id)])));
+  // 没完的排前面，新的在前；做完的和不做的排后面
+  const over = x => x.state === "delivered" || x.state === "withdrawn", stats = Object.fromEntries(s.stats.map(x => [x.batch, x]));
+  asking = new Set(s.questions.flatMap(q => [q.batch, q.requirement]));
+  draw("requirements", [all, s.progress.batches, s.stats, s.withdrawable, [...asking]], () => all.length
+    ? [...all].reverse().sort((a, b) => over(a) - over(b)).map(x => requirementCard(x, s.progress.batches.filter(b => b.requirement === x.id), stats, withdraw(x.id)))
+    : [el("p", "还没有", "soft")]);
   const redo = $("redo"), keep = redo.value;
   redo.replaceChildren(el("option", "不是返工"), ...s.delivered.map(d => { const o = el("option", `${d.id} ${d.title}`); o.value = d.id; return o; }));
   redo.firstChild.value = "";
   redo.value = s.delivered.some(d => d.id === keep) ? keep : "";
-  const stats = Object.fromEntries(s.stats.map(x => [x.batch, x]));
-  $("batches").replaceChildren(table(["批次", "状态", "完成", "预计剩余", "已用", "排队占比", "一次通过", "额度", "评审的建议（没要求改，要做就提一条需求）"],
-    s.progress.batches.map(b => {
-      const t = stats[b.id] || {};
-      return [`${b.id} ${b.title}`, STATES[b.state] + (b.note ? `：${b.note.slice(0, 80)}` : ""), `${b.done} / ${b.total}`, duration(b.left),
-              t.seconds ? duration(t.seconds) : "—", t.seconds ? Math.round(t.wait_share * 100) + "%" : "—",
-              t.tickets ? `${t.first_pass} / ${t.tickets}` : "—", t.cost ? "$" + t.cost.toFixed(2) : "—", b.suggestions.join("；") || "—"];
-    })));
 }
 
 $("submit").onclick = async () => { if (await post("requirement", { text: $("text").value, redo: $("redo").value, mistake: $("mistake").checked })) { $("text").value = ""; $("redo").value = ""; $("mistake").checked = false; } };

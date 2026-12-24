@@ -30,6 +30,12 @@ STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", 
 EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责：只能通过工厂的入口跑测试
 READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)",
              f"Bash(python3 {GATE} lookup:*)"]
+def single(cfg: dict, names=None) -> str:
+    """告诉写代码的怎么单跑一个测试；这些模块（不给就是全部）都没配 one 命令的是空串。"""
+    able = [n for n, m in cfg["modules"].items() if m["one"] and (names is None or n in names)]
+    return f"只想看一个测试（先复现、改到一半看结果）：`python3 {GATE} test <模块> <测试名>`，能用的模块：{'、'.join(able)}。它不代替自测。" if able else ""
+
+
 PATIENCE = "调用时把 Bash 的超时设成 600000 毫秒"       # 默认 2 分钟，构建和测试常不够
 BEAT_SECONDS = 30       # 在做的事没变时，隔多久报一次还活着
 GUARDED = ("Bash", "Read", "Grep", "Glob", "Edit", "MultiEdit", "Write", "NotebookEdit")    # 过护栏的工具：读的查路径，写的只许写自己的工作间

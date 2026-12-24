@@ -1,6 +1,8 @@
-"""读内存、限流记录，算同时能跑几条线；构建通道看的处理器负载也在这里读（规格 5.5，结构 7.3）。全机共用一个数。"""
+"""读内存、限流记录，算同时能跑几条线；构建通道看的处理器空闲也在这里读（规格 5.5，结构 7.3）。全机共用一个数。"""
+import ctypes
 import os
 import subprocess
+import sys
 import time
 
 import store
@@ -9,6 +11,7 @@ START = 3               # 起步几条线：写代码主要在等模型，不占
 FREE_ABOVE = 25         # 空闲内存高于这个百分比才加
 FREE_BELOW = 15         # 空闲内存低于这个百分比才减
 QUIET = 10 * 60         # 最近这么多秒没被限流才加
+WINDOW = 10             # 处理器空闲看最近这么多秒的平均
 OBSERVE = 3 * 60        # 每次只变 1，变完观察这么多秒
 
 
@@ -22,9 +25,38 @@ def free_percent() -> int:
         return 0
 
 
-def load_percent() -> float:
-    """处理器负载占核数的百分比（1 分钟平均）。"""
-    return os.getloadavg()[0] * 100 / (os.cpu_count() or 2)
+def _ticks() -> tuple[int, int] | None:
+    """开机以来处理器的（空闲, 全部）计数；读不到的返回 None。"""
+    try:
+        if sys.platform == "darwin":
+            mach, got, size = ctypes.CDLL(None), (ctypes.c_uint * 4)(), ctypes.c_uint(4)       # 用户、系统、空闲、降了优先级的
+            mach.mach_host_self.restype = ctypes.c_uint
+            return (got[2], sum(got)) if mach.host_statistics(mach.mach_host_self(), 3, got, ctypes.byref(size)) == 0 else None
+        with open("/proc/stat", encoding="ascii") as f:
+            row = [int(x) for x in f.readline().split()[1:9]]
+        return row[3] + row[4], sum(row)
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+_seen: list[tuple[float, int, int]] = []        # 这个进程看过的几次计数
+
+
+def idle_percent() -> float:
+    """处理器最近 WINDOW 秒实际空着的百分比。刚开始看、还不够一半时长的，和读不到的一样按 0 算。
+    不看系统的负载数：它数的是排着的线程，编译和测试一下开几十个线程就顶得很高，处理器其实还空着。"""
+    now, ticks = time.monotonic(), _ticks()
+    if ticks is None:
+        return 0
+    if _seen and now - _seen[-1][0] > WINDOW:       # 隔了很久才又来看的，以前的不算
+        _seen.clear()
+    _seen.append((now, *ticks))
+    while len(_seen) > 2 and now - _seen[1][0] >= WINDOW:
+        _seen.pop(0)
+    since, idle, total = _seen[0]
+    if now - since < WINDOW / 2 or ticks[1] <= total:
+        return 0
+    return max(0, ticks[0] - idle) * 100 / (ticks[1] - total)
 
 
 def limited() -> None:

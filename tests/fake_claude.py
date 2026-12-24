@@ -61,8 +61,11 @@ for step in script[min(n, len(script)) - 1]:
         put(*rest.split(" ", 1), mode="a")
     elif cmd == "selftest":
         subprocess.run([sys.executable, str(Path(os.environ["SRC"]) / "engine/gate.py")], stdout=subprocess.DEVNULL)
-    elif cmd in ("delete", "move", "claim"):
+    elif cmd in ("delete", "move", "claim", "test"):
         subprocess.run([sys.executable, str(Path(os.environ["SRC"]) / "engine/gate.py"), cmd, *rest.split()], stdout=subprocess.DEVNULL)
+    elif cmd == "until":        # 等 $BOX 下出现这个文件
+        while not (box / rest).exists():
+            time.sleep(0.05)
     elif cmd == "say":          # 最后的回复
         final = rest
     elif cmd == "stop":

@@ -89,13 +89,17 @@ test = "make test"                 # 整套测试：每日检查跑；没配 qui
 # role = "backend"                 # 开发职责：backend、frontend，或项目自带的 factory/skills/<职责>/SKILL.md
 # desc = "订单的增删改查"           # 一句话说明，会话靠它找模块
 # quick = "bash tools/quick.sh"    # 快测：按 FACTORY_CHANGED 只跑相关的，拿不准就跑全部
-# full = "bash tools/full.sh"      # 合入前完整检查，给弄坏了代价大的模块：整批门禁改到它时代替快测
+# full = "bash tools/full.sh"      # 合入前完整检查，给弄坏了代价大的模块：整批门禁改到它时代替快测（只改了测试的仍跑快测）
+# one = "bash tools/one.sh"        # 只跑一个测试，开发先复现、改到一半看结果用；跑哪个在 FACTORY_TEST 里（写法由你定，比如 类名#方法名），自己要先编译的写进命令
+# again = "bash tools/again.sh"    # 只重跑没过的用例：FACTORY_TESTS 指的文件里一行一个，照测试报告写成 类名#用例名，跑它所在的整个类也行。
+#   test、full 有用例没过也把后面的跑完，确实只差这几个用例时，输出最后一行打 FACTORY-ONLY-TESTS、退出码不为 0。没打的整套重跑；
+#   测试进程崩了、覆盖率这类检查没过的，不许打
 # lint = "make lint"               # 不用构建的检查，最先跑、不排队。和构建一样重的加 heavy_lint = true
 # lint_alone = true                # 静态检查只看本模块自己的文件（格式、命名这类），不看依赖的类型：没改到它就不用重查
 # sync = "make fmt"                # 整理：格式化、更新锁文件、生成代码。门禁前自动跑，写出的一起提交
 # sync_files = ["app.lock"]        # 整理命令写到模块目录外的文件
 # inputs = ["tools/gen/**"]        # 模块目录外、只影响它的文件
-# reports = "build/reports/*.xml"  # 测试报告（JUnit XML）：原来通过的用例少了，或 test、full 一个用例都没跑，都拦下
+# reports = "build/reports/*.xml"  # 测试报告（JUnit XML）：原来通过的用例少了，或 test、full 一个用例都没跑，都拦下；快测一个都没跑的写明没测到
 # checks = true                    # 它是检查别的模块的（架构规则、接口兼容），deps 里的改了它就跟着跑。自测会先构建那些模块
 # business = true                  # 管钱、权限这类业务规则的模块：它的问题都由你定，“按推荐定”不自动处理
 # limit = 3600                     # 每条命令最长几秒，默认按以往用时算

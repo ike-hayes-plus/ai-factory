@@ -29,7 +29,11 @@ READERS = {"code", "review", "design"}         # 规则给谁看：写代码的�
 RULES_LONG = 6000       # 一份规则超过这么多字符就提醒精简：又长又全的，写代码的抓不住重点，每张工单都多花额度
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
 MODULE = {"path", "deps", "build", "test", "quick", "full", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
-          "heavy_lint", "lint_alone", "business"}
+          "heavy_lint", "lint_alone", "business", "one", "again"}
+
+
+class Missing(ValueError):
+    """主分支上还没有 factory.toml。和写了却读不懂的分开。"""
 
 
 def committed(project: Path) -> dict:
@@ -39,7 +43,7 @@ def committed(project: Path) -> dict:
     p = show("HEAD")
     p = show(parse(p.stdout)["main"] if p.returncode == 0 else "main")      # 主目录停在没有配置的分支上：按默认的主分支名找
     if p.returncode != 0:
-        raise ValueError(f"factory.toml 还没提交到主分支：{p.stderr.strip()[-200:]}")
+        raise Missing(f"factory.toml 还没提交到主分支：{p.stderr.strip()[-200:]}")
     cfg = parse(p.stdout)
     kind = lambda path: subprocess.run([*GIT, "cat-file", "-t", f"{cfg['main']}:{path}"], cwd=project, stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, text=True).stdout.strip()
@@ -105,7 +109,7 @@ def parse(text: str) -> dict:
     if problems:
         raise ValueError("factory.toml：" + "；".join(problems))
     modules = {name: {"path": folder(m["path"]), "deps": list(m.get("deps", [])), "build": m.get("build", ""),
-                      "test": m.get("test", ""), "quick": m.get("quick", ""), "full": m.get("full", ""), "lint": m.get("lint", ""),
+                      "test": m.get("test", ""), "quick": m.get("quick", ""), "full": m.get("full", ""), "lint": m.get("lint", ""), "one": str(m.get("one", "")), "again": str(m.get("again", "")),
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
                       "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
                       "inputs": [str(p) for p in m.get("inputs", [])], "sync": str(m.get("sync", "")),
@@ -318,15 +322,23 @@ def producers(project: Path, cfg: dict | None = None) -> list[Path]:
     return [Path(project).resolve()] + [(Path(project) / u["project"]).resolve() for u in cfg["uses"]]
 
 
+def _inside(child: str, parent: str) -> bool:
+    return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def secret(path: str) -> bool:
+    """在不许读的目录（SECRETS）里：沙箱里的项目命令打不开它。"""
+    home = os.path.realpath(Path.home())
+    return any(_inside(os.path.realpath(path), os.path.join(home, s)) for s in SECRETS)
+
+
 def readable(project: Path, cfg: dict) -> list[str]:
     """会话在工作间以外还能读的目录（read）：依赖的平台的文档、解开的依赖源码这类，返回真实路径。
     会读到凭据、工厂状态目录或磁盘根的不许声明：目录里的东西会话都搜得到，写宽了等于没有护栏。"""
     out, home = [], os.path.realpath(Path.home())
-    inside = lambda child, parent: child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
     for p in cfg["read"]:
         real = os.path.realpath(Path(project) / Path(p).expanduser())
-        closed = [os.path.join(home, s) for s in SECRETS]
-        if inside(home, real) or any(inside(real, c) or inside(c, real) for c in closed) or ".factory" in real.split(os.sep) or os.path.isdir(os.path.join(real, ".factory")):
+        if _inside(home, real) or secret(real) or any(_inside(os.path.join(home, s), real) for s in SECRETS) or ".factory" in real.split(os.sep) or os.path.isdir(os.path.join(real, ".factory")):
             raise ValueError(f"factory.toml：read 里的 {p} 会让会话读到凭据或工厂的状态目录，写到具体的资料目录")
         out.append(real)
     return out

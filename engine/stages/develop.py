@@ -40,7 +40,8 @@ def _prompt(job, batch: dict, t: dict, leftover: bool) -> str:
         f"写代码的规则，照着写，评审按同一份核对：\n\n{rules}" if rules else "",
         f"主分支上模块 {'、'.join(old)} 有本来就没过的检查，另有需求在修：自测报出来的错和本工单的改动没关系的，不用改，改好自己的就结束。" if (old := sorted(requirement.mending(job.project))) else "",
         "最近几张工单反复在检查里报的错，写的时候就避开：\n" + "\n".join(f"- {h}" for h in habits) if habits else "",
-        f"写完运行 `python3 {session.GATE}` 自测（{session.PATIENCE}）：规范和静态检查、构建、单元测试一次都查，合入前会拦的这里就看得到。没过就接着改，过了再结束。只能用这个命令跑检查和测试。",
+        f"写完运行 `python3 {session.GATE}` 自测（{session.PATIENCE}）：规范和静态检查、构建、单元测试一次都查，合入前会拦的这里就看得到。没过就接着改，过了再结束。只能用这个命令跑检查和测试。"
+        + session.single(job.cfg, {config.owner(job.cfg, p.rstrip("/")) for p in t["allowed_paths"]}),
         f"要删除或改名的文件：`python3 {session.GATE} delete <路径>…`、`python3 {session.GATE} move <原路径> <新路径>`。",
         f"往登记表、迁移脚本、错误码这类连着编号的里面加新的：编号用 `python3 {session.GATE} number <登记的文件或目录> <前缀>` 取，不看着最大的自己加一：别的批次同时在加。"
         + ("本项目要取号的：" + "；".join(f"`{p}` 前缀 `{v}`" for p, v in job.cfg["numbers"].items()) + "。" if job.cfg["numbers"] else ""),
@@ -55,22 +56,24 @@ def _prompt(job, batch: dict, t: dict, leftover: bool) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-SECTION = re.compile(rf"^\[(\S+ (?:{'|'.join(build.LABEL.values())}))\]\n", re.M)      # 门禁报错里每个没过的模块、步骤一段
 
 
 def gated(job, files: set[str], first: bool = False, **how) -> tuple[bool, str]:
     """过一次门禁（how 见 gate.check），没过的先分清是不是这一批的问题（blame）：全是主分支上本来就有的，算过了。
-    那边静态检查本来就没过的，不停在静态检查这一步，接着构建和测试。"""
+    那边静态检查本来就没过的，不停在静态检查这一步，接着构建和测试；测试本来就没过的，放行前把为它跳过的下游补验上。"""
     excused: set[str] = set()
+    known: set[str] = set()
     while True:
-        ok, text = gate.check(job.project, job.wt, files, job=job.id, excused=excused, **how)
+        ok, text = gate.check(job.project, job.wt, files, job=job.id, excused=excused, known=known, **how)
         if ok:
             return True, text
         old, text = blame(job, files, text, first)
         lint = {k.split()[0] for k in _parts(text) if k.split()[1] == build.LABEL["lint"]}
-        if not old or lint <= excused:
+        tests = {k.split()[0] for k in _parts(text) if k.split()[1] in [build.LABEL[t] for t in gate.TESTS]} if gate.UNTRIED in text else set()
+        if not old or lint <= excused and tests <= known:
             return old, text
         excused |= lint
+        known |= tests
 
 
 def blame(job, files: set[str], text: str, first: bool = False) -> tuple[bool, str]:
@@ -135,13 +138,13 @@ def _errors(text: str) -> Counter:
 
 def _parts(text: str) -> dict[str, str]:
     """门禁报错按“模块 步骤”拆开。"""
-    parts = SECTION.split(text)
+    parts = gate.SECTION.split(text)
     return dict(zip(parts[1::2], parts[2::2]))
 
 
 def signature(problem: str) -> str:
     """一次失败的特征：每个没过的模块、步骤各取出错的那几行。没过的少了一个也算有进展，不是“同一个错”。"""
-    parts = SECTION.split(problem)
+    parts = gate.SECTION.split(problem)
     return "\n".join(f"{name}\n{_core(text)}" for name, text in zip(parts[1::2], parts[2::2])) or _core(problem)
 
 
