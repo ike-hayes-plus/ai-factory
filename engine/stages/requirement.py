@@ -5,6 +5,7 @@ import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
+import build
 import channels
 import config
 import decisions
@@ -50,6 +51,19 @@ def _ask(job, skill: str, prompt: str, check, advise=None, amend=None) -> dict:
 
 def _points(items) -> bool:
     return isinstance(items, list) and all(isinstance(i, dict) and all(i.get(k) for k in ("point", "question", "recommend", "reason")) for i in items)
+
+
+def _tools(items) -> bool:
+    return isinstance(items, list) and all(isinstance(t, dict) and re.fullmatch(r"[A-Za-z0-9][\w.+-]*", str(t.get("name") or ""), re.A) and t.get("why") for t in items)
+
+
+TOOLS = "tools 每项要有 name（命令名，比如 docker）和 why（哪一步用、要什么版本），没有就给空列表"
+
+
+def _install(job, items: list[dict]) -> list[dict]:
+    """要用、这台电脑上还没有的工具，和要授权的一起给用户看：做到一半才发现没有，整批停下等人装。"""
+    need = {t["name"]: t["why"] for t in items}
+    return [{"what": f"这台电脑上没有 {n}，要你先装好（或同意怎么装）", "why": need[n]} for n in build.lacking(job.project, list(need))]
 
 
 def _grants(items) -> bool:
@@ -156,6 +170,7 @@ def run(job) -> None:
             (not strings(d.get("scenarios")) or not d.get("scenarios"), "scenarios 至少一条"),
             (not _grants(d.get("grants")),
              "grants 每项要有 what 和 why，paths 是路径的列表；没有就给空列表"),
+            (not _tools(d.get("tools", [])), TOOLS),
             (not d.get("modules") and not d.get("new_modules") or not set(d.get("modules") or []) <= set(modules),
              f"modules 只能从这些里选（要新建模块的写进 new_modules），至少一个：{'、'.join(modules)}"),
             (bool(_new_modules(job, d.get("new_modules") or "")), _new_modules(job, d.get("new_modules") or "")),
@@ -224,10 +239,11 @@ def run(job) -> None:
         lambda d: [why for bad, why in ((not _points(d.get("missed")), "missed 每项要有 point、question、recommend、reason，没有就给空列表"),
                                         (not isinstance(d.get("scenarios", []), list) or not all(isinstance(s, str) and s.strip() for s in d.get("scenarios", [])),
                                          "scenarios 是要补的验收场景，字符串列表，没有就给空列表"),
-                                        (not _grants(d.get("grants", [])), "grants 是漏列的授权，每项要有 what 和 why，paths 是路径的列表，没有就给空列表")) if bad])
+                                        (not _grants(d.get("grants", [])), "grants 是漏列的授权，每项要有 what 和 why，paths 是路径的列表，没有就给空列表"),
+                                        (not _tools(d.get("tools", [])), TOOLS)) if bad])
     unclear += [{**m, "by": "critic"} for m in missed["missed"]]
     found["scenarios"] += missed.get("scenarios", [])
-    found["grants"] += missed.get("grants", [])
+    found["grants"] += missed.get("grants", []) + _install(job, [*found.get("tools", []), *missed.get("tools", [])])
     store.write_text(store.state(job.project) / "scenarios" / f"{r['id']}.md", "\n".join(f"- {s}" for s in found["scenarios"]) + "\n")
     added = found.get("new_modules") or ""
     names = sorted(tomllib.loads(added).get("modules", {})) if added else []

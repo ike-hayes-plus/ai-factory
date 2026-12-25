@@ -20,10 +20,11 @@
     factory answer <问题编号> <第几个选项，从 0 数> [补充说明] [--always]   --always 表示以后都照此办
     factory standing [--drop <第几条，从 0 数>]   以后都照此办的决定、你指出过的错的提醒，和按推荐替你定的
     factory withdraw <需求编号>   撤回还没开工的需求，改了回答再确认；待确认的撤回就是不做了
+    factory restart <批次编号>   停掉这一批在跑的作业，跟上主分支、用现在装的工厂接着做；做完的工单和改到一半的都留着
     factory auto on|off        我不在，按推荐定：撤不回的、花钱的、业务规则仍然等你
     factory report             哪个模块的构建和测试慢、钱花在哪一步、评审最常指出什么
 
-submit、todo、confirm、answer、standing、withdraw、auto、report、verify、modules 针对当前目录所在的项目；不在项目里就是登记的第一个。submit 到 auto 这几个要后台服务在运行。
+submit、todo、confirm、answer、standing、withdraw、restart、auto、report、verify、modules 针对当前目录所在的项目；不在项目里就是登记的第一个。submit 到 auto 这几个要后台服务在运行。
 factory 命令由 install 放到 ~/.local/bin；没装服务时用 python3 engine/cli.py 代替。
 """
 import hashlib
@@ -263,6 +264,11 @@ def withdraw(rid: str) -> str:
     return f"{rid} 已撤回到待确认" if back else f"{rid} 不做了"
 
 
+def restart(bid: str) -> str:
+    _api("restart", {"id": bid})
+    return f"{bid} 停掉了，马上接着做"
+
+
 def auto(switch: str) -> str:
     if switch not in ("on", "off"):
         raise ValueError("写 on 或 off")
@@ -359,8 +365,8 @@ def main(argv: list[str]) -> int:
         job.service(paused=cmd == "pause")
     elif cmd == "notify" and args:
         job.service(notify="" if args == ["off"] else " ".join(args))
-    elif cmd in ("submit", "todo", "confirm", "answer", "withdraw", "auto", "standing"):
-        run = {"submit": lambda: submit(args), "todo": todo, "confirm": lambda: confirm(args[0], args[1:]), "withdraw": lambda: withdraw(args[0]),
+    elif cmd in ("submit", "todo", "confirm", "answer", "withdraw", "restart", "auto", "standing"):
+        run = {"submit": lambda: submit(args), "todo": todo, "confirm": lambda: confirm(args[0], args[1:]), "withdraw": lambda: withdraw(args[0]), "restart": lambda: restart(args[0]),
                "answer": lambda: answer(args[0], args[1], args[2:]), "auto": lambda: auto(args[0]), "standing": lambda: standing(args)}
         try:
             print(run[cmd]())

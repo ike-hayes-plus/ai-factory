@@ -14,6 +14,7 @@ import records
 import resources
 import scheduler
 import store
+import watchdog
 from stages import requirement
 
 PORT = store.PORT
@@ -49,6 +50,8 @@ def act(project: Path, what: str, body: dict) -> None:
         requirement.confirm(project, body["id"], body["answers"], [int(n) for n in body.get("always") or []])
     elif what == "withdraw":
         requirement.withdraw(project, body["id"])
+    elif what == "restart":
+        watchdog.restart(project, body["id"])
     elif what == "answer":
         q = store.load(project, "questions", body["id"])
         if not q or q["state"] != "open" or not 0 <= int(body["choice"]) < len(q["options"]):

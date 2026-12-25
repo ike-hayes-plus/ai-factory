@@ -48,4 +48,4 @@ factory add <项目目录>                    # 登记项目；没有 factory.to
 python3 tests/test_factory.py            # 用假的 claude 跑，不花额度
 ```
 
-改好再运行一次 `factory install`，在跑的作业用原来那份做完。改了状态文件格式的，先 `factory pause` 等作业停下。
+改好再运行一次 `factory install`，在跑的批次做完手上这张工单就换成新版接着做；等不及的用 `factory restart <批次编号>`。改了状态文件格式的，先 `factory pause` 等作业停下。

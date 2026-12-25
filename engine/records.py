@@ -387,6 +387,9 @@ def report(project: Path) -> str:
     flaky = Counter(r["module"] for r in rows(project) if r.get("step") == "flaky")
     if flaky:
         lines += ["不稳定的测试（整批门禁、每日检查里第一次没过、原样重跑通过；修好或隔离，不然迟早误报）："] + [f"  {m} {n} 次" for m, n in flaky.most_common()]
+    unseen = Counter((r["module"], f) for r in rows(project) if r.get("step") == "unseen" for f in r["files"])
+    if unseen:
+        lines += ["检查读了没登记的文件（改了它，工厂以为这个模块没变：过了的会跳过不验。写进这个模块的 inputs）：模块 文件"] + [f"  {m} {f}" for m, f in sorted(unseen)]
     waste = _waste(rows(project))
     if waste:
         lines += ["白跑（同样的内容、同一条命令又跑了一遍；不算超时和不稳定的有意重跑）：模块 步骤 上回通过还重跑 没过后原样重跑"]

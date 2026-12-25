@@ -404,6 +404,34 @@ class FactoryTest(unittest.TestCase):
         b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好"])))
         self.assertEqual((b["state"], b["tickets"][0]["attempts"], self.lines("calls")), ("delivered", 1, ["T1 new", "review new"]))
 
+    def test_new_release_takes_over_between_tickets(self):
+        """做到一半装了新版工厂：做完手上这张工单就交还，不带着旧版的毛病做到底；没装新版、直接从仓库里跑的不受影响。"""
+        self.assertFalse(job.renewed())
+        engine = cli._release()
+        key = self.batch(ticket("T1", ["put app/src/a.txt 好", "hang", "selftest"]), ticket("T2", ["put app/src/b.txt 好", "selftest"]))
+        with open(self.box / "console.log", "a") as out:
+            p = subprocess.Popen([sys.executable, str(engine / "job.py"), str(self.repo), key], env=self.env, stdout=out, stderr=out, start_new_session=True)
+        self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
+        self.drive(lambda: (self.box / "pid").exists(), "开工")
+        store.write_json(store.HOME / "releases/current.json", "新的那份")
+        (self.box / "go").touch()
+        p.wait(60)
+        b, j = store.load(self.repo, "batches", "B1"), store.load(self.repo, "jobs", key)
+        self.assertEqual((b["state"], [t["status"] for t in b["tickets"]], j["state"], j["note"]), ("ready", ["done", "todo"], "done", "工厂装了新版，换成新版接着做"))
+
+    def test_restart_keeps_the_work(self):
+        """停掉重来：作业和它起的进程都没了，做完的工单、改到一半的都在，跟上主分支接着做，不算失败过；没在跑的说清楚。"""
+        key = self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"]), ticket("T2", ["put app/src/b.txt 半截", "hang", "selftest"]))
+        self.assertRaises(ValueError, watchdog.restart, self.repo, "B1")
+        p = self.start(key)
+        self.drive(lambda: (self.box / "pid").exists(), "开工")
+        watchdog.restart(self.repo, "B1")
+        p.wait(10)
+        b = store.load(self.repo, "batches", "B1")
+        self.assertEqual((b["state"], b["behind"], b.get("strikes", 0), [t["status"] for t in b["tickets"]]), ("ready", True, 0, ["done", "doing"]))
+        self.assertFalse(watchdog.alive(int((self.box / "pid").read_text())))
+        self.assertEqual((store.state(self.repo) / "worktrees" / b["worktree"] / "app/src/b.txt").read_text().strip(), "半截")
+
     def test_service_runs_from_copy(self):
         """服务跑的是装的时候那份副本：原件改了，在跑的不受影响，重新装才换；换下来的留 7 天，从副本里再装找得到原件。"""
         box = self.box / "src"
@@ -454,6 +482,32 @@ class FactoryTest(unittest.TestCase):
     def say(self, data: dict) -> list[str]:
         return ["say " + json.dumps(data, ensure_ascii=False)]
 
+    def test_missing_tools_are_told_before_confirming(self):
+        """要用、这台电脑上还没有的工具，确认需求时就列出来；有的不提；乱写的名字退回。"""
+        tool = lambda n: {"name": n, "why": "签名用，2.x"}
+        rid = self.requirement(requirement_script=[self.say({**self.FOUND, "tools": [tool("no-such-signer"), tool("git")]})],
+                               critic_script=[self.say({"missed": [], "tools": [tool("no-such-scanner")]})])
+        self.run_kind("requirement", rid)
+        said = " ".join(g["what"] for g in store.load(self.repo, "requirements", rid)["grants"])
+        self.assertTrue("no-such-signer" in said and "no-such-scanner" in said and "git" not in said, said)
+        self.assertFalse(requirement._tools([tool("a; rm -rf x")]))
+
+    def test_design_proves_what_it_relies_on(self):
+        """设计说靠现有的什么能力，要引得出代码或配置里的原文；拿文档、笔记当证据的，和编出来的，退回。"""
+        self.requirement("designing", **{k: v for k, v in self.CONFIRMED.items()})
+        for f, body in {"factory/design/x.md": self.CONTRACT, "docs/a.md": "镜像里自带 curl 命令\n", "app/src/Api.java": "String find(long tenantId, String code)\n"}.items():
+            store.write_text(self.repo / f, body)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "现有的")
+        fake = SimpleNamespace(project=self.repo, target="R-001", wt=self.repo, cfg=config.load(self.repo))
+        plan = {"design_doc": "factory/design/x.md", "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]}
+        flaws = lambda *relies: [f for f in design._plan_flaws(fake, {**plan, "relies": list(relies)}) if "relies" in f]
+        real = {"what": "按编码查", "file": "app/src/Api.java:1", "quote": "find(long tenantId, String code)"}
+        self.assertEqual(flaws(real), [])
+        self.assertIn("没有引的这段原文", flaws({**real, "quote": "findByName(String name)"})[0])
+        self.assertIn("证明不了", flaws({"what": "有 curl", "file": "docs/a.md", "quote": "自带 curl 命令"})[0])
+        self.assertTrue([f for f in design._plan_flaws(fake, plan) if "relies 是列表" in f])
+
     def test_requirement_two_kinds(self):
         """需求分两类，挑漏补上漏问的；有歧义的没答完不放行。验收场景单独存，不进需求文档。"""
         rid = self.requirement(requirement_script=[self.say({**self.FOUND, "unclear": [self.POINT]})],
@@ -480,8 +534,8 @@ class FactoryTest(unittest.TestCase):
 
     def test_design_to_delivery(self):
         """设计：超过大小上限的批次被退回重拆；合格的进批次池，文档合入主分支。开发看不到验收场景，评审看得到。"""
-        big = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "全部", "tickets": [self.TICKET] * 10}]}
-        good = {"design_doc": "factory/design/R-001.md", "assumptions": [], "split": "权限那块单独验", "batches": [{"title": "后端", "tickets": [self.TICKET, {**self.TICKET, "depends_on": [0]}]},
+        big = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "全部", "tickets": [self.TICKET] * 10}]}
+        good = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "split": "权限那块单独验", "batches": [{"title": "后端", "tickets": [self.TICKET, {**self.TICKET, "depends_on": [0]}]},
                                                                   {"title": "收尾", "depends": [0], "tickets": [self.TICKET]}]}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[[f"put factory/design/R-001.md {self.CONTRACT}", *self.say(big)], self.say(good)])
         store.write_text(self.repo / ".factory/scenarios/R-001.md", "- 打开能看到列表\n")
@@ -498,7 +552,7 @@ class FactoryTest(unittest.TestCase):
 
     def one(self, script: list | None = None, **more) -> str:
         """设计成一张工单，返回需求号。script 是这张工单的剧本。"""
-        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[[f"put factory/design/R-001.md {self.CONTRACT}", *self.say(plan)]], **more)
         self.run_kind("design", rid)
         if script:
@@ -536,7 +590,7 @@ class FactoryTest(unittest.TestCase):
         q = {"title": "存哪", "detail": "两种都行", "options": [{"label": "文件", "effect": "简单"}, {"label": "数据库", "effect": "要建表"}],
              "recommend": 0, "basis": "项目已有文档", "source": {"file": "factory.toml", "quote": "[modules.app]"}, "reason": "现在就是文件", "cost": "无", "reversible": True, "costs_money": False, "business": False}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[self.say({"questions": [q]}), [
-            f"put factory/design/R-001.md {self.CONTRACT}", *self.say({"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]})]])
+            f"put factory/design/R-001.md {self.CONTRACT}", *self.say({"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]})]])
         self.run_kind("design", rid)
         asked = questions.waiting(self.repo)
         self.assertEqual((store.load(self.repo, "requirements", rid)["state"], [x["requirement"] for x in asked]), ("held", [rid]))
@@ -549,7 +603,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_withdraw(self):
         """还没开工的需求可以撤回到待确认池，它的批次撤掉；改了回答再确认，重新设计。已经开工的撤不了。"""
-        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[[f"put factory/design/R-001.md {self.CONTRACT}", *self.say(plan)]] * 2)
         self.run_kind("design", rid)
         self.assertTrue(requirement.can_withdraw(self.repo, store.load(self.repo, "requirements", rid)))
@@ -567,7 +621,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_withdraw_while_working(self):
         """正在设计的也能撤回：会话停掉，工作间交还，回到待确认，不算失联、不再派；正在分析的撤回就是不做了。停在问题上的，问题一起关掉。"""
-        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "做", "tickets": [self.TICKET]}]}
 
         def stopped(kind: str, state: str, **more) -> None:
             (self.box / "pid").unlink(missing_ok=True)
@@ -692,7 +746,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_scheduler_runs_everything(self):
         """用户只做两件事：提需求、确认。其余自动：分析、设计、做、评审、交付；单批次的需求不做整体检查。"""
-        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "做", "tickets": [{**self.TICKET, "covers": ["C1"]}]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "做", "tickets": [{**self.TICKET, "covers": ["C1"]}]}]}
         rid = requirement.submit(self.repo, "加一个列表")
         store.change(self.repo, "requirements", rid, {"requirement_script": [self.say(self.FOUND)],
                                                       "architect_script": [[f"put factory/design/R-001.md {self.CONTRACT}", *self.say(plan)]]})
@@ -761,7 +815,7 @@ class FactoryTest(unittest.TestCase):
             ticket("T1", ["put app/src/a.txt 好", "hang", "selftest"]), ticket("T2")]})
         store.save(self.repo, "batches", "B-002", {"id": "B-002", "title": "还没开工的", "state": "waiting", "depends": ["B-001"], "tickets": [ticket("T3")]})
         self.drive(lambda: (self.box / "pid").exists(), "B-001 开工")
-        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "stop": ["B-001"], "revise": [{"batch": "B-002", "tickets": [{**self.TICKET, "title": "改后的"}]}],
+        plan = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "stop": ["B-001"], "revise": [{"batch": "B-002", "tickets": [{**self.TICKET, "title": "改后的"}]}],
                 "batches": [{"title": "新的", "depends": ["B-001"], "tickets": [self.TICKET]}]}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[[f"put factory/design/R-001.md {self.CONTRACT}", *self.say(plan)]])
         self.run_kind("design", rid)
@@ -1001,7 +1055,7 @@ class FactoryTest(unittest.TestCase):
 
     def test_release_interrupted(self):
         """建批次建到一半断了：空批次不派、不算交付，重来时补上工单，不重复建。"""
-        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "stamp": "s", "batches": [{"title": "做", "tickets": [self.TICKET]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "stamp": "s", "batches": [{"title": "做", "tickets": [self.TICKET]}]}
         rid = self.requirement("designing", plan=plan)
         store.create(self.repo, "batches", "B", {"requirement": rid, "title": "做", "state": "building", "plan": "s", "index": 0, "final": True, "tickets": []})
         self.assertEqual(scheduler._wanted(self.repo), [])
@@ -1828,6 +1882,40 @@ class FactoryTest(unittest.TestCase):
                 gate._one(self.repo, self.repo, ["app", "ATest"], "J1")
         self.assertEqual(self.lines("used"), ["旧"] * 4 + ["新"] * 2)
         self.assertEqual(len(self.lines("builds")), 4)      # 两个工作间各构建两次：头一次，内容变了那次
+
+    def test_old_failure_is_not_repeated_when_its_files_changed(self):
+        """检查读了没登记的文件：同一个作业里那份文件改好了，要重新检查，不给上次的旧报错，并提醒登记；没变的照旧不重跑。"""
+        self.configure('main = "main"\nignore = ["plan/**"]\n[modules.app]\npath = "app"\n'
+                       'lint = """echo x >> $BOX/ran; ! grep -l 坏 ../plan/*.md"""\n', **{"plan/list.md": "坏\n"})
+        cfg = config.load(self.repo)
+        engine_git.hide_state(self.repo)
+        run = lambda: build.run(self.repo, self.repo, cfg, "app", "lint", "J1")[0]
+        (self.repo / "plan/list.md").write_text("坏了\n")
+        self.assertEqual((run(), run(), len(self.lines("ran"))), (False, False, 1))
+        (self.repo / "plan/list.md").write_text("好\n")
+        self.assertEqual((run(), len(self.lines("ran"))), (True, 2))
+        here = SimpleNamespace(project=self.repo, cfg=cfg)
+        self.assertIn("app 读 plan/list.md", job._unseen(here))
+        here.cfg["modules"]["app"]["inputs"] = ["plan/**"]
+        self.assertEqual(job._unseen(here), "")
+
+    def test_old_failure_is_not_repeated_when_the_error_names_no_file(self):
+        """检查读了不归任何模块的脚本，报错里又没提是哪份：脚本改了也重新检查；只改了别的模块、工厂的设计文档的，照旧不重跑。"""
+        self.configure('main = "main"\nignore = ["deploy/**"]\n[modules.app]\npath = "app"\n'
+                       'lint = "echo x >> $BOX/ran; echo 恢复失败; ! grep -q 坏 ../deploy/run.sh"\n[modules.lib]\npath = "lib"\n',
+                       **{"deploy/run.sh": "坏\n", "lib/a.txt": "一\n"})
+        cfg = config.load(self.repo)
+        engine_git.hide_state(self.repo)
+        run = lambda: build.run(self.repo, self.repo, cfg, "app", "lint", "J1")[0]
+        self.assertFalse(run())
+        (self.repo / "lib/a.txt").write_text("二\n")
+        store.write_text(self.repo / "factory/design/x.md", "设计\n")
+        self.assertEqual((run(), len(self.lines("ran"))), (False, 1))
+        (self.repo / "deploy/run.sh").write_text("还是坏的\n")
+        self.assertEqual((run(), run(), len(self.lines("ran"))), (False, False, 2))
+        (self.repo / "deploy/run.sh").write_text("好\n")
+        self.assertEqual((run(), len(self.lines("ran"))), (True, 3))
+        self.assertIn("app 读 deploy/run.sh", job._unseen(SimpleNamespace(project=self.repo, cfg=cfg)))
 
     def test_untried_is_not_called_a_pass(self):
         """快测一个用例都没跑到：说明白只验了编译，跳过时也不改口；跑到了的、整套测试过了的照常说通过。"""
@@ -3419,7 +3507,7 @@ class FactoryTest(unittest.TestCase):
         """设计漏列了会跟着变的旧测试：退回提一次，看过说不用改的就算数。没验证过的假设变成最早那张工单的第一件事；以前的分析笔记带给下一次设计。"""
         self.configure(TOML, **{"app/src/price.txt": "价\n", "app/tests/test_price.txt": "price 的测试\n", "factory/design/modules/app.md": "笔记\n"})
         t = {**self.TICKET, "allowed_paths": ["app/src/price.txt"]}
-        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [{"what": "接口按时间倒序返回", "batch": 0, "ticket": 0}], "batches": [{"title": "做", "tickets": [t]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [{"what": "接口按时间倒序返回", "batch": 0, "ticket": 0}], "batches": [{"title": "做", "tickets": [t]}]}
         self.assertEqual(gate.followers(self.repo, config.load(self.repo), [t]), {"app/tests/test_price.txt": ["app/src/price.txt"]})
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[[f"put factory/design/R-001.md {self.CONTRACT}", *self.say(plan)], self.say(plan)])
         self.run_kind("design", rid)
@@ -3433,7 +3521,7 @@ class FactoryTest(unittest.TestCase):
         """提醒漏列的旧测试以后，设计只交改动：并进原来的那份，别的一个字不变；编号写错、改完不合格的，照用原来的。"""
         self.configure(TOML, **{"app/src/price.txt": "价\n", "app/tests/test_price.txt": "price 的测试\n"})
         t = {**self.TICKET, "allowed_paths": ["app/src/price.txt"]}
-        plan = {"design_doc": "factory/design/R-001.md", "assumptions": [], "batches": [{"title": "做", "tickets": [t]}]}
+        plan = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "做", "tickets": [t]}]}
         test = "app/tests/test_price.txt"
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[
             [f"put factory/design/R-001.md {self.CONTRACT}", *self.say(plan)], self.say({"fix": [{"ticket": 0, "add": [test], "assertions": [test]}]})])
@@ -3738,7 +3826,7 @@ class FactoryTest(unittest.TestCase):
         self.batch(ticket("T1"))
         fake = SimpleNamespace(project=self.repo, target="B1", id="J", wt=self.repo, cfg=config.load(self.repo), beat=lambda *a, **k: None)
         text = "[app 快测]\nerror 旧的\n"
-        with mock.patch.object(build, "ran", return_value=["Old"]), mock.patch.object(gate, "original", side_effect=[("", {}, set()), (text, {}, set())]):
+        with mock.patch.object(build, "ran", return_value=["Old"]), mock.patch.object(gate, "original", side_effect=[("main", "", {}, set()), ("main", text, {}, set())]):
             self.assertEqual([develop.blame(fake, {f}, text)[0] for f in ("app/src/a.txt", "app/src/b.txt")], [False, True])
 
     def test_old_and_new_errors_are_told_apart(self):
@@ -3815,12 +3903,55 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual((fake.wt / "app/src/Mine.case").read_text(), "好，改了\n")
         self.assertEqual((store.every(self.repo, "requirements"), store.load(self.repo, "batches", "B1")["behind"]), ([], False))
 
+    def main_moves(self, when: str, times: int, body: str) -> tuple[str, list]:
+        """对照主分支时，在排队的某一处（拿工作间前、排到通道时、开始测以后）主分支动 times 次；返回 blame 的结论和每次实际测的那个用例写着什么
+        （主分支上先单跑、再跑整套，最后是拉出工作间时的那边）。"""
+        fake, left, tested = self.cases(), list(range(times)), []
+        (fake.wt / "app/src/Mine.case").write_text("好，改了\n")
+        text = gate.check(self.repo, fake.wt, {"app/src/Mine.case"}, job="J")[1]
+
+        def move(where: str) -> None:
+            if where == when and left:
+                self.commit_main(Old=f"{body} {left.pop()}\n")
+
+        def pin(project, name, main, real=engine_git.pinned):
+            move("工作间")
+            return real(project, name, main)
+
+        def turn(names, step, real=build._turn):
+            move("通道")
+            real(names, step)
+            tested.append((store.state(self.repo) / "worktrees/baseline/app/src/Old.case").read_text().strip())
+            move("测试中")
+        with mock.patch.object(engine_git, "pinned", side_effect=pin), mock.patch.object(build, "_turn", side_effect=turn):
+            try:
+                return "旧的" if develop.blame(fake, {"app/src/Mine.case"}, text)[0] else "新的", tested
+            except develop.Behind:
+                return "修好了", tested
+
+    def test_compares_with_main_after_waiting(self):
+        """等对照工作间的时候主分支修好了：比的是修好以后的，不拿排队前的去提重复的修复需求。"""
+        self.assertEqual(self.main_moves("工作间", 1, "好了"), ("修好了", ["好了 0", "好了 0", "坏 1"]))
+        self.assertEqual(store.every(self.repo, "requirements"), [])
+
+    def test_compares_with_main_when_lane_comes(self):
+        """等通道的时候主分支修好了：排到时换成最新的再测，旧的不测。"""
+        self.assertEqual(self.main_moves("通道", 1, "好了"), ("修好了", ["好了 0", "好了 0", "坏 1"]))
+
+    def test_main_moving_after_start_does_not_restart(self):
+        """开始测以后主分支再动：跑完的算数，不重来。"""
+        self.assertEqual(self.main_moves("测试中", 1, "坏"), ("旧的", ["坏 1"]))
+
+    def test_restless_main_does_not_restart_forever(self):
+        """每次排到主分支都又动了：换两次，第三次照跑。"""
+        self.assertEqual(self.main_moves("通道", 3, "好了"), ("修好了", ["好了 1", "好了 0", "坏 1"]))
+
     def test_fixed_on_main_and_new_are_told_apart(self):
         """主分支上已经修好的和这一批改坏的混在一起：先改自己的，改好了再跟上主分支。"""
         fake = self.cases()
         self.commit_main(Old="好了\n")
         with mock.patch.object(build, "bad", return_value={"faults": {"Old#a": "坏 1", "Mine#a": "坏了"}, "alone": True}), \
-                mock.patch.object(gate, "recheck", side_effect=[{}, {"Old#a": "坏 1"}]):
+                mock.patch.object(gate, "recheck", side_effect=[("main", {}), ("", {"Old#a": "坏 1"})]):
             ok, text = develop.blame(fake, {"app/src/Mine.case"}, "[app 测试]\nerror 坏\n")
         self.assertFalse(ok)
         self.assertNotIn("已经修好", text)       # 同一步里还有自己的错，不能整步说成不用改
@@ -3832,7 +3963,7 @@ class FactoryTest(unittest.TestCase):
 
         def passes(text: str, first: bool = False, there: str = "", ran=("Old",), files=("app/src/a.txt",)) -> bool:
             store.change(self.repo, "batches", "B1", {"original": {}})
-            with mock.patch.object(gate, "original", return_value=(there or text, {"app 测试": ["Old"]}, set())), mock.patch.object(build, "ran", return_value=list(ran)):
+            with mock.patch.object(gate, "original", return_value=("main", there or text, {"app 测试": ["Old"]}, set())), mock.patch.object(build, "ran", return_value=list(ran)):
                 return develop.blame(fake, set(files), text, first)[0]
         self.assertTrue(passes("[app 测试]\nerror 旧的\n"))
         self.assertFalse(passes(f"[app 测试]\nerror 旧的\n{gate.CUT}\n"))
@@ -3966,7 +4097,7 @@ class FactoryTest(unittest.TestCase):
         """检查没过、什么都没打出来，主分支上是过的：归这一批。"""
         self.batch(ticket("T1"))
         fake = SimpleNamespace(project=self.repo, target="B1", id="J", wt=self.repo, cfg=config.load(self.repo), beat=lambda *a, **k: None)
-        with mock.patch.object(gate, "original", return_value=("", {}, set())):
+        with mock.patch.object(gate, "original", return_value=("main", "", {}, set())):
             self.assertFalse(develop.blame(fake, {"app/src/a.txt"}, "[app 测试]\n")[0])
 
     def test_asking_for_help_does_nothing(self):
@@ -4096,7 +4227,7 @@ class FactoryTest(unittest.TestCase):
         rid = self.requirement("confirmed", **self.CONFIRMED)
         fake = SimpleNamespace(project=self.repo, target=rid, wt=self.repo, cfg=config.load(self.repo))
         store.write_text(self.repo / "factory/design/x.md", self.CONTRACT)
-        flaws = lambda ticket, **more: "；".join(f for f in design._plan_flaws(fake, {"design_doc": "factory/design/x.md", "assumptions": [], "batches": [{"title": "做", "tickets": [ticket]}], **more}) if "只许改" not in f)
+        flaws = lambda ticket, **more: "；".join(f for f in design._plan_flaws(fake, {"design_doc": "factory/design/x.md", "relies": [], "assumptions": [], "batches": [{"title": "做", "tickets": [ticket]}], **more}) if "只许改" not in f)
         self.assertEqual(flaws(self.TICKET), "")
         self.assertIn("没有工单做这几条：D1", flaws({**self.TICKET, "covers": ["C1"]}))
         self.assertEqual(flaws({**self.TICKET, "covers": ["C1"]}, uncovered={"D1": "现在就是这样排的"}), "")

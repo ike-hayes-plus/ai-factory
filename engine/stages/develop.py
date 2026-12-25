@@ -133,16 +133,14 @@ def blame(job, files: set[str], text: str, first: bool = False) -> tuple[bool, s
     broken = any(build.ENVIRONMENT.search("\n".join(bad[k]["faults"].values()) if bad[k].get("faults") else now[k]) for k in now)
     if not now or owner.get("repair") or first and not broken and any(Path(f).name in text for f in files):
         return False, text
-    tip, base = git.sh(project, "rev-parse", job.cfg["main"])[1], git.sh(job.wt, "merge-base", job.cfg["main"], "HEAD")[1]
-    there = _there(job, files, now, bad, tip, broken, "original")
+    base = git.sh(job.wt, "merge-base", job.cfg["main"], "HEAD")[1]
+    there = _there(job, files, now, bad, job.cfg["main"], broken, "original")
     mine = [k for k in now if there[k]["new"]]
     fixed: list[str] = []
-    if mine and tip != base:
-        moved = set(git.sh(job.wt, "diff", "--name-only", "--no-renames", f"{base}..{tip}")[1].splitlines())
-        if doubt := {k: now[k] for k in mine if build.sees(job.cfg, k.split()[0], moved)}:
-            before = _there(job, files, doubt, bad, base, broken, "before")
-            fixed = [k for k in doubt if not before[k]["new"]]
-            mine = [k for k in mine if k not in fixed]
+    if doubt := {k: now[k] for k in mine if _touched(job, k, base, there[k]["at"])}:
+        before = _there(job, files, doubt, bad, base, broken, "before")
+        fixed = [k for k in doubt if not before[k]["new"]]
+        mine = [k for k in mine if k not in fixed]
     if fixed and not mine:
         raise Behind("、".join(fixed))
     # 主分支上现跑也是同样的错，而那边以前过了、或报的全是环境的错：不是谁的代码，是环境
@@ -161,16 +159,23 @@ def blame(job, files: set[str], text: str, first: bool = False) -> tuple[bool, s
     return True, text
 
 
-def _there(job, files: set[str], now: dict[str, str], bad: dict[str, dict], commit: str, fresh: bool, slot: str) -> dict[str, dict]:
-    """没过的这些步骤（now）放到主分支的这个提交上是什么样，每一步：new 有没有那边没有的错，both 两边都有的，ran 那边跑到的类，
-    passed 那边以前过了。先只重跑没过的那几个用例，说明不了的（不知道是哪几个、只在整套里才没过的）才跑整步。
+def _touched(job, step: str, old: str, new: str) -> bool:
+    """从 old 到 new，主分支的改动这一步的模块看不看得到；说不清的算看得到。"""
+    if old == new:
+        return False
+    code, out = git.sh(job.project, "diff", "--name-only", "--no-renames", f"{old}..{new}")
+    name = step.split()[0]
+    return code != 0 or name not in job.cfg["modules"] or build.sees(job.cfg, name, set(out.splitlines()))
+
+
+def _there(job, files: set[str], now: dict[str, str], bad: dict[str, dict], at: str, fresh: bool, slot: str) -> dict[str, dict]:
+    """没过的这些步骤（now）放到主分支（at，见 gate._on_main）上是什么样，每一步：new 有没有那边没有的错，both 两边都有的，ran 那边跑到的类，
+    passed 那边以前过了，at 比的是哪个提交。先只重跑没过的那几个用例，说明不了的（不知道是哪几个、只在整套里才没过的）才跑整步。
     结果记在批次的 slot 里，同样的错只对照一次；主分支动了，动不到这个模块的接着用。fresh 是怀疑环境坏了，现跑。"""
     project, kinds = job.project, [build.LABEL[p] for p in build.PICKED]
-    known = store.load(project, "batches", job.target).get(slot) or {}
-    steps = known.get("steps") or {}
-    if steps and known["base"] != commit:
-        code, out = git.sh(project, "diff", "--name-only", "--no-renames", f"{known['base']}..{commit}")
-        steps = {k: v for k, v in steps.items() if code == 0 and k.split()[0] in job.cfg["modules"] and not build.sees(job.cfg, k.split()[0], set(out.splitlines()))}
+    commit = git.sh(project, "rev-parse", at)[1]
+    known = (store.load(project, "batches", job.target).get(slot) or {}).get("steps") or {}
+    steps = {k: v for k, v in known.items() if v.get("at") and not _touched(job, k, v["at"], commit)}
     digest = lambda what: hashlib.sha256("\n".join(what).encode()).hexdigest()[:12]
     # 快测和完整检查按改动挑着跑：换了改动，那边挑中的也不一样，要重新对照
     whole = lambda k: f"{k} {digest(sorted(files))}" if k.split()[1] in kinds else k
@@ -181,31 +186,31 @@ def _there(job, files: set[str], now: dict[str, str], bad: dict[str, dict], comm
         if not fresh and (few(k) in steps or whole(k) in steps):
             continue
         name, label = k.split()
-        found = gate.recheck(project, commit, name, sorted(faults[k]), files, job.id) if faults[k] and not fresh else None
+        seen, found = gate.recheck(project, at, name, sorted(faults[k]), files, job.id) if faults[k] and not fresh else ("", None)
         both = sorted(c for c, f in faults[k].items() if found and f and _plain(found.get(c, "")) == f)
         # 拉出工作间时的那边（before）只看是不是早有、已修好的：单跑没重现就按这一批的算，不再为它跑整步
         if found is not None and (slot == "before" or bad[k].get("alone") or len(both) == len(faults[k])):
-            steps[few(k)] = {"both": both, "ran": sorted({c.split("#")[0] for c in both})}
+            steps[few(k)] = {"at": seen, "both": both, "ran": sorted({c.split("#")[0] for c in both})}
         else:
             rest.setdefault(name, set()).add(label)
     if rest:
-        text, ran, passed = gate.original(project, job.wt, job.cfg, files, rest, job.id, fresh=fresh, at=commit)
+        seen, text, ran, passed = gate.original(project, at, files, rest, job.id, fresh=fresh)
         said = _parts(text)
         for k in now:
             if k.split()[1] in rest.get(k.split()[0], ()):
                 steps.pop(few(k), None)
-                steps[whole(k)] = {"said": said.get(k), "ran": ran.get(k, []), "passed": k in passed}       # said 是 None：那边过了
-    store.change(project, "batches", job.target, {slot: {"base": commit, "steps": steps}})
+                steps[whole(k)] = {"at": seen, "said": said.get(k), "ran": ran.get(k, []), "passed": k in passed}       # said 是 None：那边过了
+    store.change(project, "batches", job.target, {slot: {"steps": steps}})
     out = {}
     for k in now:
         if few(k) in steps:
             s = steps[few(k)]
-            out[k] = {"new": len(s["both"]) < len(faults[k]), "both": s["both"], "ran": s["ran"], "passed": False}
+            out[k] = {"new": len(s["both"]) < len(faults[k]), "both": s["both"], "ran": s["ran"], "passed": False, "at": s["at"]}
         else:
             s = steps[whole(k)]
             said = s["said"]
             out[k] = {"new": said is None or gate.CUT in now[k] + said or bool(_errors(now[k]) - _errors(said)),
-                      "both": list(_errors(now[k]) & _errors(said)) if said is not None else [], "ran": s["ran"], "passed": s["passed"]}
+                      "both": list(_errors(now[k]) & _errors(said)) if said is not None else [], "ran": s["ran"], "passed": s["passed"], "at": s["at"]}
     return out
 
 

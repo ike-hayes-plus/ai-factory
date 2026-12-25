@@ -7,6 +7,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 from xml.etree import ElementTree
@@ -24,6 +25,33 @@ TIMED_OUT = "超过时限"
 KILLED = (-9, -15, 137, 143)      # 命令是被系统结束的（内存不够、被别的程序停掉），不是它自己报没过
 UNTRIED = "没挑到相关的测试，一个用例都没跑：只说明编译得过，不算测过"      # 快测过了、可报告里没有用例的，结果里带着这句
 BROKEN = 75     # 模块的命令用这个退出码表示环境坏了（容器没起、端口被占、连不上依赖的服务），不是代码的问题
+
+
+class Moved(BaseException):
+    """排队的时候主分支动了：现在跑的话，比的是旧的。"""
+
+
+_here = threading.local()
+
+
+@contextlib.contextmanager
+def latest(moved):
+    """这段时间里本线程的检查，每次排到通道先问 moved(这几个模块)：动了的抛出 Moved，换成最新的重来。
+    测试跑起来以后不再问：跑完的结果不扔。"""
+    _here.moved = moved
+    try:
+        yield
+    finally:
+        _here.moved = None
+
+
+def _turn(names: list[str], step: str) -> None:
+    """排到通道了，马上要跑这几个模块的这一步。"""
+    moved = getattr(_here, "moved", None)
+    if moved and moved(names):
+        raise Moved
+    if step not in ("build", "lint"):
+        _here.moved = None
 
 
 def _git(wt: Path, *args: str, text: str | None = None) -> str:
@@ -345,6 +373,12 @@ def _probe(command: str, wt: Path, extra: str = "") -> str:
     return _RUNTIMES[key]
 
 
+def lacking(wt: Path, names: list[str]) -> list[str]:
+    """这些命令行工具里，这台电脑上、按项目的环境找不到的。"""
+    done = _quiet("; ".join(f"command -v {shlex.quote(n)} > /dev/null || echo {shlex.quote(n)}" for n in names) or "true", wt)
+    return [n for n in names if n in done.stdout.split()]
+
+
 def runtime(cfg: dict, wt: Path) -> str:
     """项目配的运行环境命令（runtime，比如 java -version; node -v）的输出。换了 JDK、Node 的，以前的通过记录不能再沿用。
     在工作间里跑：mise、asdf、.nvmrc、rust-toolchain.toml 这类按目录选版本的，读的是工作间里的配置。
@@ -635,6 +669,7 @@ def _call(project: Path, wt: Path, cfg: dict, name: str, step: str, job: str, mo
     log = store.state(project) / "logs" / f"{step}-{name}-{job or 'manual'}.log"
     env = {**os.environ, **more, "FACTORY_MODULE": name, "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES))}
     with channels.build(project, job, seconds=records.expected(project, step, name), **lane_how) as lane:
+        _turn([name], step)
         started = time.time()
         code, seconds, timed_out = execute(project, job, m[step], wt / m["path"], {**env, "FACTORY_LANE": str(lane)}, m["limit"] or records.limit(project, step, name), log,
                                            own=wt, heavy=lane_how.get("heavy", False))
@@ -738,6 +773,19 @@ def _before(project: Path, name: str, kind: str, job: str, fp: str) -> tuple[Pat
     return f, store.read_json(f) or {}
 
 
+def _near(wt: Path, cfg: dict, text: str) -> dict[str, str]:
+    """这个模块的指纹管不到、检查却可能读了的文件现在的内容：报错里提到的，和不属于任何模块的（连同项目说谁都不影响的 ignore）。"""
+    files, root = _snapshot(wt)["files"], f"{wt}/"
+    said = {re.sub(r"^(\.{1,2}/)+", "", w.removeprefix(root)) for w in set(re.split(r"[\s:,;'\"`()\[\]<>|=：，。；、“”（）]+", text))}
+    return {f: h for f, h in files.items() if f in said or config.owner(cfg, f) is None and not config.paper(f)}
+
+
+def _unseen(wt: Path, cfg: dict, before: dict) -> list[str]:
+    """内容指纹没变，上次没过以后这些文件却变了：检查要是读了没登记的文件，上次的报错就是旧的，不能再当成现在的。"""
+    was, now = before.get("near") or {}, _near(wt, cfg, before["text"]) if "near" in before else {}
+    return sorted(f for f in was.keys() | now.keys() if was.get(f) != now.get(f))
+
+
 FAILED_LINE = re.compile(r"^FACTORY-FAILED (\S+)\s*$", re.M)
 
 
@@ -777,6 +825,7 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
     light = kind == "lint" and not any(cfg["modules"][n]["heavy_lint"] for n in todo)      # 和逐个跑时一样：静态检查不排队
     with channels.reading(project, job) if light else channels.build(project, job, heavy, seconds=sum(records.expected(project, kind, n) for n in todo)) as lane:
         env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)
+        _turn(todo, kind)
         started = time.time()
         code, seconds, timed_out = execute(project, job, cfg["together"][kind], wt, env, limit, log, own=wt, heavy=heavy)
         forget(wt)
@@ -793,7 +842,7 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
     for n in failed:
         results[n] = (*_settle(project, wt, cfg, n, kind, job, picked[n], allow, baseline, n in upstream, False, text, started, fps[n],
                                share, wait, False, False, heavy, together=True), False, False)
-        store.write_json(_before(project, n, kind, job, fps[n])[0], {"final": light, "text": results[n][1]})
+        store.write_json(_before(project, n, kind, job, fps[n])[0], {"final": light, "text": results[n][1], "near": _near(wt, cfg, results[n][1])})
     return results
 
 
@@ -812,6 +861,9 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
         return hit
     fp = fingerprint(wt, cfg, name, kind, changed)
     said, before = _before(project, name, kind, job, fp)
+    moved = _unseen(wt, cfg, before) if before.get("final") else []
+    if moved:
+        before = {}
     if before.get("final"):
         store.write_json(_ran(project, wt, name, kind, job), before.get("ran") or [])
         store.write_json(_bad(project, wt, name, kind, job), before.get("bad") or {})
@@ -823,7 +875,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
             if before and not asked:
                 records.add(project, step="flaky", module=name, kind=kind, job=job)
         else:
-            store.write_json(said, {"final": True, "text": done[1], **_left(project, wt, name, kind, job)})
+            store.write_json(said, {"final": True, "text": done[1], "near": _near(wt, cfg, done[1]), **_left(project, wt, name, kind, job)})
         return *done, False, False
     queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
     log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
@@ -840,6 +892,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     light = kind == "lint" and not cfg["modules"][name]["heavy_lint"]     # 静态检查不构建，不排队；要类型信息、和构建一样重的（tsc 这类）照样排
     with channels.reading(project, job) if light else channels.build(project, job, heavy, alone=retry, seconds=records.expected(project, kind, name)) as lane:
         env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)       # 同时跑的构建各自一个号，测试拿它错开端口和库名；不排队的静态检查另一个号
+        _turn([name], kind)
         started = time.time()
         code, seconds, timed_out = execute(project, job, cfg["modules"][name][kind], wt / cfg["modules"][name]["path"], env, limit, log,
                                            own=wt, heavy=heavy)
@@ -854,8 +907,10 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
         said.unlink(missing_ok=True)
         if before and not asked:
             records.add(project, step="flaky", module=name, kind=kind, job=job)
+        if moved:       # 只有这些文件变了就过了：检查读了它们，提醒登记
+            records.add(project, step="unseen", module=name, kind=kind, job=job, files=moved[:FEW])
     else:
         shutil.copy(log, failed)
         if not timed_out and code != 0:     # 命令过了、只是用例比原来少的不记：工单补写了要改的旧测试，再验就过
-            store.write_json(said, {"final": retry or light, "text": text, **_left(project, wt, name, kind, job)})
+            store.write_json(said, {"final": retry or light, "text": text, "near": _near(wt, cfg, text), **_left(project, wt, name, kind, job)})
     return ok, text, False, timed_out

@@ -81,6 +81,17 @@ def _stranded(project: Path) -> list[str]:
     return out
 
 
+def restart(project: Path, bid: str) -> None:
+    """用户要停掉重来：这一批在跑的作业连同它起的进程结束干净，跟上主分支后由现在装的工厂接着做。做完的工单、没提交的改动都留着，不算它失败过。"""
+    j = next((j for j in store.every(project, "jobs") if j["kind"] == "batch" and j["target"] == bid and j["state"] == "running"), None)
+    if not j:
+        raise ValueError(f"{bid} 现在没有作业在跑")
+    stop([p for p in [j.get("pid"), *j.get("children", [])] if p])
+    store.change(project, "jobs", j["id"], {"state": "failed", "note": "你停掉重来", "ended": time.time(), "children": []})
+    if (store.load(project, "batches", bid) or {}).get("state") == "running":       # 刚好这会儿做完了的不动
+        store.change(project, "batches", bid, {"state": "ready", "behind": True, "note": "停掉重来"})
+
+
 def slept(project: Path, seconds: float) -> None:
     """电脑睡了这么多秒才醒：在跑的作业期限跟着往后挪，睡着时没动静不算它失联。"""
     for j in store.every(project, "jobs"):

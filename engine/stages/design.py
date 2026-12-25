@@ -8,6 +8,7 @@ from pathlib import Path
 
 import config
 import decisions
+import evidence
 import gate
 import git
 import questions
@@ -277,6 +278,21 @@ def _duplicated(job, plan: dict, batches: list) -> list[str]:
     return out
 
 
+def _unproved(job, plan: dict) -> list[str]:
+    """工单要靠现有的东西才做得成的，附上代码或配置里的原文，程序核对真有：凭文档、笔记、名字猜出来的能力，做到一半才发现没有。"""
+    relies = plan.get("relies")
+    if not isinstance(relies, list) or not all(isinstance(r, dict) and str(r.get("what") or "").strip() for r in relies):
+        return ["relies 是列表，每项写 what（靠现有的什么能力）、file 和 quote（在哪份代码或配置里，照抄那一段原文）；不靠现有的东西就给空列表"]
+    out = []
+    for r in relies:
+        rel = evidence.place(job.wt, r.get("file"))[0]
+        why = ("" if rel and not rel.startswith(evidence.OURS) and not rel.lower().endswith(config.DOCS) and evidence.cited(job.wt, rel, r.get("quote"))
+               else "文档和笔记证明不了现在真是这样，引代码或配置" if rel and (rel.startswith(evidence.OURS) or rel.lower().endswith(config.DOCS)) and (job.wt / rel).is_file()
+               else f"{r.get('file') or '（没写文件）'} 里没有引的这段原文")
+        out += [f"relies“{r['what']}”：{why}。现在其实没有的，加工单先补上；这里证实不了的，挪到 assumptions 让开发先验证"] if why else []
+    return out
+
+
 def _plan_flaws(job, plan: dict) -> list[str]:
     """程序校验设计的产出：字段齐全、依赖成立、批次大小、只动了设计文档。"""
     if plan.get("questions"):       # 有要用户定的：这一次只提问题
@@ -302,6 +318,7 @@ def _plan_flaws(job, plan: dict) -> list[str]:
     for a in plan.get("assumptions") if isinstance(plan.get("assumptions"), list) else [None]:
         if not (isinstance(a, dict) and str(a.get("what") or "").strip() and _assumed(plan, a)):
             out.append("assumptions 是列表，每项写 what（没验证过的假设）和 batch、ticket（本次第几批，或 revise 里的批次号；第几张工单先验证它）；没有就给空列表")
+    out += _unproved(job, plan)
     for rv in plan.get("revise") or []:
         b = known.get(rv.get("batch")) if isinstance(rv, dict) else None
         if not b or b["state"] not in ("waiting", "ready") or any(t["status"] != "todo" for t in b["tickets"]) or b.get("revising", job.target) != job.target:

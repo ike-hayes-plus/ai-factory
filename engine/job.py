@@ -48,7 +48,7 @@ class Job:
                 j["children"] = watchdog.living(j.get("children", [])) + [pid]
         store.change(self.project, "jobs", self.id, edit)
 
-    paused = staticmethod(lambda: paused())
+    paused = staticmethod(lambda: paused() or renewed())
 
     def waited(self) -> float:
         """排队等通道、跑构建一共用了多少秒：不算进会话的时限。"""
@@ -69,6 +69,12 @@ def service(**changes) -> dict:
 def paused() -> bool:
     """用户按了暂停，或这一周的花费到了上限：不派新活，在跑的做完手上这一步停下。"""
     return bool(service().get("paused") or records.over_budget())
+
+
+def renewed() -> bool:
+    """这个作业开工以后装过新版工厂：做完手上这一步就交还，由新版接着做，修好的毛病不在旧作业里接着犯。"""
+    home = store.HOME / "releases"
+    return build.FACTORY.parent == home and store.read_json(home / "current.json") != build.FACTORY.name
 
 
 def new(project: Path, kind: str, target: str) -> str:
@@ -107,7 +113,7 @@ def _batch(job: Job) -> tuple[bool, str]:
             did = develop.run(job)
             if did == "paused" or did == "done" and job.paused():       # 暂停：做完手上这一步就停，回到就绪等恢复
                 store.change(job.project, "batches", job.target, {"state": "ready"})
-                return "暂停了"
+                return "暂停了" if paused() else "工厂装了新版，换成新版接着做"
             if did == "dropped":
                 notice = "被新需求取代，没有留下的工单"
                 break
@@ -228,7 +234,7 @@ def _daily(job: Job) -> tuple[bool, str]:
         for n in bad[:10]:
             came.setdefault(_traced(job, n, last.get("ok_at", "")), []).append(n)
         requirement.mend(project, bad, "".join(f"\n\n{'、'.join(names)}：{said}" for said, names in came.items()) + f"\n\n每日检查查出来的。各模块的报错：\n\n{gate.clip(text)}", again=True)
-    notes = [n for n in (_drift(job), _idle(job), _long_rules(job), _stale_notes(job), records.late(project)) if n]
+    notes = [n for n in (_drift(job), _idle(job), _long_rules(job), _stale_notes(job), _unseen(job), records.late(project)) if n]
     used = {u["name"]: u["stamp"] for u in config.used(project, job.cfg)}
 
     def edit(d: dict) -> None:
@@ -287,6 +293,13 @@ def _stale_notes(job: Job) -> str:
     bad = [f"{f.stem}（{'没有这个模块了' if f.stem not in job.cfg['modules'] else f'{n} 行'}）" for f in sorted(folder.glob("*.md"))
            if (n := len(f.read_text(encoding="utf-8", errors="replace").splitlines())) > design.NOTES_LONG or f.stem not in job.cfg["modules"]] if folder.is_dir() else []
     return f"{design.NOTES} 里这些笔记该清理了：{'、'.join(bad)}" if bad else ""
+
+
+def _unseen(job: Job) -> str:
+    """检查读了没登记成输入的文件（build._unseen 记下的），到现在还没登记的，提醒登记。"""
+    found = sorted({(r["module"], f) for r in records.rows(job.project) if r.get("step") == "unseen" for f in r["files"]
+                    if r["module"] in job.cfg["modules"] and config.owner(job.cfg, f) != r["module"] and r["module"] not in config.users(job.cfg, f)})
+    return f"这些文件模块的检查会读，却没写进它的 inputs，改了不会重新验：{'；'.join(f'{m} 读 {f}' for m, f in found[:10])}" if found else ""
 
 
 def _long_rules(job: Job) -> str:
