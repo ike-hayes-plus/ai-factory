@@ -50,9 +50,9 @@ def _allow(job, batch: dict, asked) -> tuple[list[dict], list[str]]:
     return ok, bad
 
 
-def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: str = "") -> None:
+def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: str = "", unfinished: bool = False) -> str:
     """架构接手一次：改好就提交；改不好就抛出 Stuck，带上它起草的问题。拆工单时漏掉的路径它可以补进白名单，记在 ticket 上（没给就记在最后一张）。
-    patch 是开发留下的半截改动，先打回来给它看，没解决再存回去。"""
+    patch 是开发留下的半截改动，先打回来给它看，没解决再存回去。unfinished 是开发没做完就停下的：只解决卡点，剩下的还给开发。返回它最后说的话。"""
     batch = store.load(job.project, "batches", job.target)
     paths = gate.allowed(batch)
     if patch and (lost := git.restore_patch(job.wt, patch)):
@@ -61,6 +61,8 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
     rc, out, use = _session(job, "\n\n".join([
         f"批次 {batch['id']} 里开发解决不了下面的问题，交给你接手一次。",
         f"```\n{gate.clip(problem)}\n```",
+        "开发没做完就停下了。你只解决卡住它的这件事，解决后工单还给它，对照验收标准把剩下的做完；最后说清你定了什么、改了什么、它接下来该怎么做。这张工单的验收标准：\n"
+        + "\n".join(f"- {a}" for t in batch["tickets"] if t["id"] == ticket for a in t["acceptance"]) if unfinished else "",
         f"契约：{batch['contract']}。里面的笔误、自相矛盾、和项目检查规则对不上的，不改变业务规则、对外接口和数据含义的可以直接改正。" if batch.get("contract") else "", questions.decided(batch),
         f"写代码的规则，照着写：\n\n{rules}" if rules else "",
         f"本批允许改的路径：{' '.join(paths)}",
@@ -100,7 +102,7 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
                     b["changed_tests"] = [*(b.get("changed_tests") or []), *({"file": a["file"], "why": a["why"]} for a in tests)]
                 if more or tests or batch.get("contract") in files:
                     store.change(job.project, "batches", job.target, edit)
-                return
+                return out.strip()
             text = f"提交失败：{why[-300:]}"
         problem = f"{problem}\n\n架构接手后门禁仍没过：\n{gate.clip(chr(10).join([*refused, text]), 4000)}"
     git.save_patch(job.wt, patch or store.state(job.project) / "patches" / f"{batch['id']}-rescue.patch")
@@ -285,6 +287,8 @@ def _unproved(job, plan: dict) -> list[str]:
         return ["relies 是列表，每项写 what（靠现有的什么能力）、file 和 quote（在哪份代码或配置里，照抄那一段原文）；不靠现有的东西就给空列表"]
     out = []
     for r in relies:
+        if evidence.outside(job.project, job.cfg, r.get("file"), r.get("quote")):
+            continue
         rel = evidence.place(job.wt, r.get("file"))[0]
         why = ("" if rel and not rel.startswith(evidence.OURS) and not rel.lower().endswith(config.DOCS) and evidence.cited(job.wt, rel, r.get("quote"))
                else "文档和笔记证明不了现在真是这样，引代码或配置" if rel and (rel.startswith(evidence.OURS) or rel.lower().endswith(config.DOCS)) and (job.wt / rel).is_file()

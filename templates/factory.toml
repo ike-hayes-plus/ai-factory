@@ -23,7 +23,7 @@ main = "main"
 # ---------- 会话能看什么、不能动什么 ----------
 # protected = ["db/schema/"]       # 要改到它们，必须在确认需求时授权
 # not_secret = ["web/.env.development"]    # 名字像密钥、其实是提交在仓库里的普通文件
-# read = ["../platform/docs"]      # 工作间以外还能读的资料：依赖的平台的文档、源码。不写，会话只能猜它的接口
+# read = ["../platform/docs"]      # 工作间以外还能读的资料：依赖的平台的文档、和装着的构件同一版的源码。只给文档，设计就只能猜它的接口
 # docs_index = "docs/README.md"    # 文档的索引，会话先读它，只读相关的章节
 # rules_files = ["AGENTS.md"]      # 除了 CLAUDE.md，每个会话都要读的。写代码的规则不放这里，用 [[rules]]
 # lookup = "bash tools/lookup.sh"  # 替会话查公开信息（最新版本、镜像摘要），要查什么在 FACTORY_QUERY 里

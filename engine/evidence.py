@@ -129,6 +129,12 @@ def _replaced(project: Path, rid: str) -> bool:
     return any(r["state"] != "withdrawn" and (r.get("redo") == rid or r["id"] != rid and mine & set(r.get("follows") or [])) for r in later)
 
 
+def outside(project: Path, cfg: dict, file, quote) -> bool:
+    """项目声明的外部资料（read）里，依赖的代码或配置真有这段原文。文档不算。"""
+    real = Path(project, re.sub(r"(:\d+)([-:]\d+)*$", "", str(file or "").strip())).resolve()
+    return not real.name.lower().endswith(config.DOCS) and any(real.is_relative_to(d) for d in config.readable(project, cfg)) and within(quote, _text(real))
+
+
 def documented(project: Path, source) -> bool:
     """依据说是“项目已有文档”的，主分支上（或项目声明的外部资料里）真有这段原文。设计文档是会话自己写的，不算；用户确认过的需求文档算。"""
     if not isinstance(source, dict) or not str(source.get("file") or "").strip():

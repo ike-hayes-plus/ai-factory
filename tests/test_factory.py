@@ -194,6 +194,21 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(self.lines("calls"), ["T1 new", "T1 resume", "architect new", "review new"])
         self.assertEqual(git(self.remote, "show", "main:app/src/a.txt"), "好\n")
 
+    def test_stopped_ticket_goes_back(self):
+        """开发没做完就停下的：架构只改了契约，工单不算做完，还给开发接着原会话写完；一直停的不来回转，问用户。"""
+        store.write_text(self.repo / "factory/design/x.md", "列表用现成的翻页\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "契约")
+        b = self.run_job(self.batch(ticket("T1", ["stop 翻页不支持按名称排"], ["put app/src/a.txt 好", "selftest"]), contract="factory/design/x.md",
+                                    architect_script=[["put factory/design/x.md 列表自己组游标", 'say 改了契约 {"contract": "翻页改成自己组"}']]))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "architect new", "T1 resume", "review new"]))
+        self.assertEqual(git(self.repo, "show", "main:app/src/a.txt"), "好\n")
+        self.assertEqual((b["contract_changed"], git(self.repo, "log", "--format=%s", "-1", "main").strip()), ("翻页改成自己组", "T1: 工单 T1"))
+        (self.box / "calls").unlink()
+        b = self.run_job(self.batch(ticket("T2", ["stop 还是不行"]), architect_script=[[f"put app/src/{n}.txt 好", "selftest"] for n in range(5)]))
+        self.assertEqual((b["state"], b["tickets"][0]["status"]), ("held", "doing"))
+        self.assertEqual([c.split()[0] for c in self.lines("calls")], ["T2", "architect"] * develop.HANDBACKS + ["T2"])
+
     def test_review_sends_back(self):
         """评审的阻断项交回开发、接着原会话修；复审接着评审的会话；指不出违反哪一处的不交回修。"""
         found = {"blocking": [{"ticket": "T1", "file": "app/src/a.txt:1", "problem": "少了一行", "violates": "T1.1"},
@@ -507,6 +522,15 @@ class FactoryTest(unittest.TestCase):
         self.assertIn("没有引的这段原文", flaws({**real, "quote": "findByName(String name)"})[0])
         self.assertIn("证明不了", flaws({"what": "有 curl", "file": "docs/a.md", "quote": "自带 curl 命令"})[0])
         self.assertTrue([f for f in design._plan_flaws(fake, plan) if "relies 是列表" in f])
+        lib = self.box / "platform"         # 依赖的代码不在这个仓库里：项目声明了 read 的认，没声明的、那边的文档不认
+        store.write_text(lib / "src/Page.java", "enum SortKind { TIME, NUMBER }\n")
+        store.write_text(lib / "README.md", "支持任意列排序\n")
+        code = {"what": "能按时间排", "file": f"{lib}/src/Page.java:1", "quote": "SortKind { TIME, NUMBER }"}
+        self.assertTrue(flaws(code))
+        fake.cfg = {**fake.cfg, "read": [str(lib)]}
+        self.assertEqual(flaws(code), [])
+        self.assertTrue(flaws({**code, "quote": "SortKind { NAME }"}))
+        self.assertTrue(flaws({"what": "随便排", "file": f"{lib}/README.md", "quote": "支持任意列排序"}))
 
     def test_requirement_two_kinds(self):
         """需求分两类，挑漏补上漏问的；有歧义的没答完不放行。验收场景单独存，不进需求文档。"""

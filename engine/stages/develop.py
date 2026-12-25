@@ -15,6 +15,7 @@ import store
 from stages import design, requirement
 
 FIXES = 3       # 自己最多修几次
+HANDBACKS = 2   # 没做完就停下的工单，架构解决了卡点还给开发，最多来回几次
 TOLD = 800      # 做完一张工单时说的话留末尾多少字，给同一批后面的工单看
 STOP = re.compile(r"^\W*FACTORY_STOP[:：]\s*(.+?)\W*$", re.M)
 ALREADY = re.compile(r"^\W*FACTORY_ALREADY[:：]\s*(.+?)\W*$", re.M)
@@ -261,7 +262,7 @@ def _set(job, tid: str, **fields) -> None:
 
 def work(job, t: dict, message: str, problem: str = "", resume: str = "") -> None:
     """让开发把一张工单做到过门禁并提交。problem 是要它解决的问题，resume 是接着哪次会话。
-    自己修不过的交给架构接手一次；还不行抛出 Stuck。"""
+    自己修不过的交给架构接手一次；没做完就停下的，架构解决卡点后还回来接着做。还不行抛出 Stuck。"""
     with records.ticket(t["id"]):
         _work(job, t, message, problem, resume)
 
@@ -272,9 +273,11 @@ def _last(job, batch: dict, tid: str) -> bool:
     return all(t["status"] == "done" for t in batch["tickets"] if t["id"] != tid) and deliver.together(job)
 
 
-def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
+def _work(job, t: dict, message: str, problem: str, resume: str, tried: int = 0, handed: int = 0, asked: str | None = None) -> None:
+    """tried 是这张工单已经写过几次，handed 是架构解决卡点后还回来过几次，asked 是最初要解决的问题。"""
     tid, batch = t["id"], store.load(job.project, "batches", job.target)
     patch = store.state(job.project) / "patches" / f"{tid}.patch"
+    asked = problem if asked is None else asked
     if lost := git.restore_patch(job.wt, patch):
         problem += f"\n上次存下的半截改动打不回去，照着它重做：\n{lost[-4000:]}"
     env = {"FACTORY_PROJECT": str(job.project), "FACTORY_BATCH": batch["id"], "FACTORY_TICKET": tid, "FACTORY_JOB": job.id}
@@ -282,10 +285,10 @@ def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
         env["FACTORY_SOON"] = "1"
     design_session = "" if resume or problem else t.get("design_session", "")      # 设计的会话还没交接过：接着它写
     last = ""
-    for attempt in range(1, FIXES + 2):
+    for attempt in range(tried + 1, tried + FIXES + 2):
         prompt = (f"工单 {tid} 还有下面的问题。一次改完，同类问题在本工单的改动里一并查，改完运行 `python3 {session.GATE}` 自测。\n\n```\n{gate.clip(problem)}\n```\n\n"
                   "核对下来不用改文件的（现有代码已经满足、只差补跑一次检查）：该补跑的跑完，写明依据，最后单独一行写 `FACTORY_ALREADY: <一句话说明>`，评审会核对。"
-                  + (f"\n\n{questions.decided(batch)}" if attempt == 1 else "") if resume
+                  + (f"\n\n{questions.decided(batch)}" if attempt == tried + 1 else "") if resume
                   else _prompt(job, batch, t, bool(git.changed(job.wt))) + (f"\n\n要解决的问题：\n{gate.clip(problem)}" if problem else ""))
         go = lambda prompt, resume: session.run(
             job.wt, prompt, skill=t["role"], models=job.cfg["models"], tools=TOOLS, limit=records.limit(job.project, "ticket"), near=t["allowed_paths"],
@@ -308,6 +311,7 @@ def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
         t = next(x for x in store.load(job.project, "batches", batch["id"])["tickets"] if x["id"] == tid)      # 会话里可能补登记过文件
         files = set(git.changed(job.wt))
         stop = STOP.findall(out)
+        unfinished = bool(stop) or not files or rc != 0      # 开发没说做完：停下了、什么都没写、会话断在半路
         already = ALREADY.findall(out) if rc == 0 and not files and not stop else []
         if already:         # 没有要改的：记下来由评审按现有代码核对，不当成没做完一路升级到用户
             records.add(job.project, step="ticket", batch=batch["id"], ticket=tid, attempt=attempt, ok=True, **use)
@@ -334,12 +338,23 @@ def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
                 return
             problem, stop = f"提交失败：{why[-300:]}", [why]
         same = signature(problem) == last
-        if stop or same or attempt == FIXES + 1:
+        if stop or same or attempt == tried + FIXES + 1:
             git.save_patch(job.wt, patch)
             why = (f"开发说做不了：{problem}" if stop else f"同一个错连续出现，不再原样重试：\n{gate.clip(problem)}" if same
                    else f"修了 {FIXES} 次仍没过：\n{gate.clip(problem)}")
-            design.rescue(job, f"工单 {tid}（{t['title']}）{why}", message, patch, tid)
-            return
+            why = f"工单 {tid}（{t['title']}）{why}"
+            if not unfinished:      # 开发做完了、只是门禁没过：架构改到过就算做完
+                design.rescue(job, why, message, patch, tid)
+                return
+            if handed == HANDBACKS:
+                raise questions.Stuck(f"架构已经解决过 {handed} 次卡点，开发接着做又停下了。{why}")
+            # 没做完就停下的，解决了卡点不等于做完了：还给开发对照验收标准做完。提交标题不能用工单的，断了重来时会当成做完了
+            told = design.rescue(job, why, f"{tid} 接手：解决开发停下的原因", patch, tid, unfinished=True)
+            t = next(x for x in store.load(job.project, "batches", batch["id"])["tickets"] if x["id"] == tid)
+            left = ("你上次没做完就停下了，架构已经解决了卡点并提交（用 `git log -p -1` 看改动，契约改过的重新读）。它说：\n" + told[-TOLD:]
+                    + "\n\n接着把这张工单做完，逐条对照验收标准，还没写的都要写出来：\n" + "\n".join(f"- {a}" for a in t["acceptance"])
+                    + f"\n\n现在允许改的路径：{' '.join(t['allowed_paths'])}" + (f"\n\n原来要解决的问题也要解决：\n{asked}" if asked else ""))
+            return _work(job, t, message, left, use.get("session", "") if rc == 0 else "", attempt, handed + 1, asked)
         last, resume = signature(problem), use.get("session", "") if rc == 0 else ""
 
 
