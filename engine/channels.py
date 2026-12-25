@@ -54,7 +54,7 @@ def cancelled() -> bool:
 def _artifacts(producer: Path) -> tuple[Path, Path]:
     """一个项目装进本机仓库的构件的锁：构建拿共享锁，它的合入后命令拿独占锁；闸门是合入后命令占着等的，新来的构建排在它后面。
     按产出构件的项目分开：一个项目换构件，只挡读它构件的项目（它自己、[[uses]] 里写了它的），别的项目照跑。"""
-    key = hashlib.sha256(str(Path(producer).resolve()).encode()).hexdigest()[:12]
+    key = _key(producer)
     return store.HOME / "channels" / f"artifacts-{key}.lock", store.HOME / "channels" / f"artifacts-gate-{key}.lock"
 
 
@@ -247,6 +247,14 @@ def number():
 
 
 def merge(project: Path, job: str = ""):
-    """同一个项目一次只让一批合入。"""
-    name = hashlib.sha256(str(Path(project).resolve()).encode()).hexdigest()[:12]
-    return _channel([store.HOME / f"channels/merge-{name}.lock"], project, job)
+    """同一个项目一次只让一批变基、再验、合入。"""
+    return _channel([store.HOME / f"channels/merge-{_key(project)}.lock"], project, job)
+
+
+def landing(project: Path, job: str = ""):
+    """动主分支的那几秒，谁都要占。再验不占它：只改工厂文档的不用等别人再验完。"""
+    return _channel([store.HOME / f"channels/landing-{_key(project)}.lock"], project, job)
+
+
+def _key(project: Path) -> str:
+    return hashlib.sha256(str(Path(project).resolve()).encode()).hexdigest()[:12]

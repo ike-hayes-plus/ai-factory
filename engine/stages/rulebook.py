@@ -184,7 +184,7 @@ def _save(job, ops: list[dict], now: dict[str, int]) -> None:
     """把排队的改动写进项目仓库，合进主分支。now 是比对过的规则。"""
     project = job.project
     job.beat("等合入")
-    with channels.merge(project, job.id):
+    with channels.landing(project, job.id):
         for _ in range(PUSHES):
             if why := git.sync_main(project, job.cfg["main"]):
                 raise questions.Stuck(why, scope="global")

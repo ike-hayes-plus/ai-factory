@@ -55,7 +55,7 @@ def _ticket(t: dict) -> str:
     if t.get("assertions"):
         head += f"\n  - 旧行为要变，允许改断言的旧测试：{' '.join(t['assertions'])}"
     if t.get("already"):
-        head += f"\n  - 开发说现有代码已经满足，没有改动：{t['already']}。按现有代码逐条核对，没满足的是阻断项"
+        head += f"\n  - 开发说现有代码已经满足，这次没有改动：{t['already']}。按现有代码和检查记录逐条核对，没满足的是阻断项"
     if t.get("told"):
         head += "\n  - 开发做完时说（它自己说的，不算证据）：" + " ".join(t["told"].split())
     return "\n".join([head, *(f"  - 〔{t['id']}.{n}〕{a}" for n, a in enumerate(t["acceptance"], 1))])
@@ -103,6 +103,7 @@ CHECKED = 40      # 检查记录最多列几条
 
 def _records(job, every: bool = False) -> list[str]:
     """这一批真跑过的检查，程序记的，先后排好：单个测试每次都列（先没过、后过了，就是复现过），别的一个模块一步只列最近一次。
+    列不下时先省掉过了的构建和静态检查：上百个模块各一条，会把测试的记录挤没，评审就当成没跑过。
     every 是一条不落全列出来，核对证据用。"""
     jobs = {j["id"] for j in store.every(job.project, "jobs") if j["kind"] == "batch" and j["target"] == job.target}
     rows: dict = {}
@@ -110,9 +111,12 @@ def _records(job, every: bool = False) -> list[str]:
         if r.get("job") in jobs and r.get("step") in ("lint", "build", "quick", "test", "full", "one", "again") and not r.get("skipped"):
             key = n if every or r["step"] == "one" else (r["module"], r.get("kind") or r["step"])
             rows.pop(key, None)
-            rows[key] = (f"{r['at'][5:16]} {r['module']} {records.STEPS[r['step']]}" + (f" {r['case']}" if r.get("case") else "")
+            rows[key] = (r["step"] in ("lint", "build") and r["ok"], f"{r['at'][5:16]} {r['module']} {records.STEPS[r['step']]}" + (f" {r['case']}" if r.get("case") else "")
                          + ("：没挑到相关的测试，只编译过" if r.get("untried") else "：过了" if r["ok"] else "：没过"))
-    return list(rows.values()) if every else list(rows.values())[-CHECKED:]
+    listed = list(rows.values())
+    spare = 0 if every else len(listed) - CHECKED
+    dropped = set(sorted(range(len(listed)), key=lambda n: (not listed[n][0], n))[:max(0, spare)])
+    return [text for n, (_, text) in enumerate(listed) if n not in dropped]
 
 
 def _recorded(job, said: str, given: str) -> bool:
@@ -124,6 +128,7 @@ def _recorded(job, said: str, given: str) -> bool:
 def _checks(job) -> str:
     rows = _records(job)
     return ("这一批跑过的检查，程序记的，不是开发自己说的。要求“跑过、复现过”的验收标准拿它当证据（checked 里写 record，照抄那一行）；"
+            + (f"最多列 {CHECKED} 条，更早的、过了的构建和静态检查没列全，没列的不等于没跑；" if len(rows) >= CHECKED else "") +
             "整批门禁另外跑，没过不会合入，不用你管：\n" + "\n".join(f"- {r}" for r in rows)) if rows else ""
 
 
@@ -419,7 +424,8 @@ def _review(job, batch: dict, rv: dict) -> dict:
     how, held = {"items": items, "later": later, "base": job.cfg["main"]}, _held(job, rv, items, later)
     if rv.get("session"):
         data, sid, why = _verdict(job, (fixed or f"开发改完了，改动是 `git diff {rv.get('head')}..HEAD`。只核对上一轮的问题改好没有、修改有没有带来新的阻断项，"
-                                  "不重新通读。") + (f"\n\n{told}" if (told := _checks(job)) else "") + (f"\n\n{tests}\n\n" if tests else "") + (f"\n\n{ruled}\n\n" if (ruled := _told({}, settled)) else "") + (_running(job) + "这一轮也要。" + (SHOWN if pages(job) else "") if start else "") + "按同样的格式给结论。", rv["session"], "review", batch["id"], start, held=held, given=fresh, **how)
+                                  "不重新通读。") + "".join(f"\n\n{t['id']} 开发说不用改：{t['already']}。按现有代码和检查记录核对，说得不对的照旧是阻断项。" for t in batch["tickets"] if t.get("already"))
+                                  + (f"\n\n{told}" if (told := _checks(job)) else "") + (f"\n\n{tests}\n\n" if tests else "") + (f"\n\n{ruled}\n\n" if (ruled := _told({}, settled)) else "") + (_running(job) + "这一轮也要。" + (SHOWN if pages(job) else "") if start else "") + "按同样的格式给结论。", rv["session"], "review", batch["id"], start, held=held, given=fresh, **how)
     if data is None:
         data, sid, why = _verdict(job, fresh + (f"\n\n{fixed}" if fixed else ""), "", "review", batch["id"], start, held=held if fixed else {}, **how)
     if data is None:

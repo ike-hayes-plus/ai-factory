@@ -258,9 +258,9 @@ def standing(args: list[str]) -> str:
 
 
 def withdraw(rid: str) -> str:
-    dropped = any(r["id"] == rid for r in _api("state")["pending"])
     _api("withdraw", {"id": rid})
-    return f"{rid} 不做了" if dropped else f"{rid} 已撤回到待确认"
+    back = any(r["id"] == rid for r in _api("state")["pending"])
+    return f"{rid} 已撤回到待确认" if back else f"{rid} 不做了"
 
 
 def auto(switch: str) -> str:

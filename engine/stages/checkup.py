@@ -9,13 +9,15 @@ import gate
 import git
 import questions
 import records
+import resources
 import session
 import store
 import watchdog
 
 EVERY = 5 * 60          # 隔多久看一遍，秒。只读记录，不开会话
 QUIET = 45 * 60         # 一张工单这么久没有一步做成（排队不算），派会话去查，秒
-IDLE = 10 * 60          # 能做的活只剩一件，持续这么久才提醒，秒
+IDLE = 10 * 60          # 后面没有排着的需求、或互相等住了，持续这么久才提醒，秒
+AHEAD = 6               # 剩下的活粗估不到这么多小时、后面又没有需求，就提前提醒
 WASTED = 10 * 60        # 一天里同样的内容重跑，合起来超过这么久才提醒，秒
 MOST = 8                # 一个项目 24 小时里最多派几次会话：防的是体检自己一直花钱
 TWICE = 2               # 同一批最多替用户处理几次；同一个原因出现几次就提醒从根上改
@@ -31,20 +33,25 @@ def _ago(row: dict) -> float:
 
 # ---------- 只靠记录就看得出来的 ----------
 def _supply(project: Path, jobs: list[dict]) -> dict[str, str]:
-    """活快没了：还有没做完的，能做的却只剩一件或没有。后面还有需求在分析、设计、等确认的不算；每日检查在跑的也不算，机器没空着。"""
-    batches = [b for b in store.every(project, "batches") if b["state"] not in ("delivered", "withdrawn")]
-    coming = [r for r in store.every(project, "requirements") if r["state"] in ("new", "analyzing", "pending", "confirmed", "designing", "checking")]
-    going = [b for b in batches if b["state"] in ("ready", "running", "building")]
-    if not batches or coming or len(going) > 1 or any(j["kind"] not in ("batch", "checkup") for j in jobs):
+    """后面没有排着的需求了：提前说，写明是该排新的，还是提过的全部做完了。还有需求在分析、等确认、设计的不算；每日检查在跑的也不算，机器没空着。"""
+    reqs, every = store.every(project, "requirements"), store.every(project, "batches")
+    batches = [b for b in every if b["state"] not in ("delivered", "withdrawn")]
+    if any(r["state"] in ("new", "analyzing", "pending", "confirmed", "designing", "checking") for r in reqs) or any(j["kind"] not in ("batch", "checkup") for j in jobs):
         return {}
-    rest = [b for b in batches if b not in going]
+    if not batches:
+        return {"empty": "提过的需求全部做完了，后面没有排着的。还有要做的，现在就可以提"} if any(r["state"] == "delivered" for r in reqs) else {}
+    going = [b for b in batches if b["state"] in ("ready", "running", "building")]
     if going:
-        return {"idle": f"活快没了：只剩 {going[0]['id']} 能做" + (f"，另外 {len(rest)} 批要等前面的做完，或等你答问题" if rest else "") + "。想让机器不空着，现在就可以提下一批需求"}
+        left = sum(t["status"] != "done" for b in batches for t in b["tickets"])
+        hours = records.progress(project, resources.capacity())["overall"]["left"] / 3600
+        return {"idle": f"该排新需求了：提过的都已经拆成工单，后面没有排着的。还剩 {len(batches)} 批、{left} 张工单，粗估 {max(hours, 0.5):.1f} 小时做完，"
+                        f"现在能做的有 {len(going)} 批。新需求要先分析、等你确认，现在提才接得上"} if hours < AHEAD or len(going) == 1 else {}
     if questions.waiting(project):      # 都在等用户的，页面顶部已经写着
         return {}
-    known = {b["id"]: b["state"] for b in store.every(project, "batches")}
-    stuck = [f"{b['id']} 在等 {'、'.join(d for d in b.get('depends', []) if known.get(d) != 'delivered') or '自己放开'}" for b in rest]
-    return {"dead": f"没有活能做，也没有问题在等你，剩下的 {len(rest)} 批互相等住了：{'；'.join(stuck[:5])}"}
+    known = {b["id"]: b["state"] for b in every}
+    known |= {r["id"]: "delivered" if r["state"] == "withdrawn" else r["state"] for r in reqs}      # 先做的修复撤回了的不算在等
+    stuck = [f"{b['id']} 在等 {'、'.join(d for d in [*b.get('depends', []), *b.get('after', [])] if known.get(d) != 'delivered') or '自己放开'}" for b in batches]
+    return {"dead": f"没有活能做，也没有问题在等你，剩下的 {len(batches)} 批互相等住了：{'；'.join(stuck[:5])}"}
 
 
 def _slow(rows: list[dict]) -> dict[str, str]:
@@ -84,7 +91,7 @@ def look(project: Path) -> None:
     lately = [r for r in records.rows(project)[-20000:] if r.get("at") and _ago(r) < 2 * 86400]
     seen = {**_supply(project, jobs), **_slow(lately), **_repeated(lately), **_roots(project)}
     since = {k: last.get("since", {}).get(k, time.time()) for k in seen}
-    notes = {k: text for k, text in seen.items() if k not in ("idle", "dead") or time.time() - since[k] >= IDLE}
+    notes = {k: text for k, text in seen.items() if k not in ("idle", "dead", "empty") or time.time() - since[k] >= IDLE}
     for k in notes.keys() - (last.get("notes") or {}).keys():
         records.add(project, step="checkup", sign=k, said=notes[k], seconds=0)
     store.write_json(f, {"at": time.time(), "since": since, "notes": notes})
@@ -138,6 +145,14 @@ def examining(project: Path) -> set[str]:
     return {q["id"] for q in questions.waiting(project) if q["id"] in busy and fresh(q)}
 
 
+def _reviewed(b: dict) -> str:
+    """评审评到哪了：做完的工单又交回开发，多半是因为它。"""
+    rv = b.get("review") or {}
+    if rv.get("blocking"):
+        return "评审没通过，下面这些问题交回了对应的工单：\n" + "\n".join(f"- {x.get('ticket') or ''} {x.get('file') or ''} {x['problem']}" for x in rv["blocking"])
+    return "评审已经通过。" if rv.get("passed") else "还没有评审结论。"
+
+
 def _facts(project: Path, b: dict) -> str:
     """会话读不到工厂的状态目录，查原因用得上的都写给它。"""
     every = store.every(project, "batches")
@@ -150,7 +165,7 @@ def _facts(project: Path, b: dict) -> str:
     return "\n\n".join(part for part in [
         f"批次 {b['id']}（{b.get('title', '')}）的工单，一张一张按顺序做：\n" + "\n".join(
             f"- {t['id']} {t['title']}：{ {'done': '已做完', 'doing': '正在做'}.get(t['status'], '没做') }；要等 {'、'.join(t.get('depends_on') or []) or '无'}；只许改 {'、'.join(t.get('allowed_paths') or [])}" for t in b["tickets"]),
-        f"契约：{b['contract']}" if b.get("contract") else "", questions.decided(b),
+        f"契约：{b['contract']}" if b.get("contract") else "", questions.decided(b), _reviewed(b),
         "这一批以前卡住过，当时是这样答的：\n" + "\n".join(f"- {q['asked']} {q['title']}：{gate.clip(q['detail'], 600)}\n  答：{q['options'][q['choice']]['label']} {q.get('note') or ''}" for q in asked[-4:]) if asked else "",
         "这一批最近的检查和会话（旧的在前）：\n" + "\n".join(map(tell, rows)) if rows else "",
         "别的没合入的批次：\n" + "\n".join(f"- {x['id']} {x.get('title', '')}：{x['state']}，要等 {'、'.join(x.get('depends') or []) or '无'}" for x in every

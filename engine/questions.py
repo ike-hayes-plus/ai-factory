@@ -10,6 +10,7 @@ import evidence
 import git
 import store
 
+NUMBER = re.compile(r"R-\d+")
 BASES = ("项目已有文档", "业内通行做法", "模型自己的判断", "没有依据")
 RETRY_AFTER = (2 * 60, 10 * 60, 30 * 60)      # 环境坏了先自己重试：隔多久试第 1、2、3 次，秒；还不行才要用户处理
 RETRY_WINDOW = 2 * 3600       # 这么多秒里的重试算同一回事
@@ -41,6 +42,10 @@ def flaws(q: dict, project: Path | None = None) -> list[str]:
         out.append("缺 recommend：推荐第几个选项（从 0 数）")
     elif not all(isinstance(o.get("grant", []), list) and all(isinstance(p, str) and p.strip() for p in o.get("grant", [])) for o in options):
         out.append("选项的 grant 是路径的列表")
+    elif not all(isinstance(o.get("first", ""), str) for o in options):
+        out.append("选项的 first 是一段话：先另做的修复要改什么")
+    elif project and (gone := [o["first"] for o in options if NUMBER.fullmatch(o.get("first", "").strip()) and not store.load(project, "requirements", o["first"].strip())]):
+        out.append(f"选项的 first 写的需求不存在：{'、'.join(gone)}")
     if q.get("basis") not in BASES:
         out.append(f"basis 必须是其中之一：{'、'.join(BASES)}")
     if project and q.get("basis") == BASES[0] and not evidence.documented(project, q.get("source")):
@@ -99,6 +104,26 @@ def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user
     return _apply(project, store.change(project, "questions", qid, {"state": "answered", "choice": choice, "note": note, "by": by, "answered": store.now()}))
 
 
+def _first(project: Path, q: dict, text: str, note: str) -> str:
+    """选了“先另做一个修复”的：替用户提这条需求，返回编号；写的是已有需求的编号就等那一条。提过了的（断在半路又来一遍）不重复提。"""
+    from stages import requirement      # 它也要用本文件
+    if NUMBER.fullmatch(text.strip()):
+        return text.strip()
+    owner = q["batch"] or q["requirement"]
+    made = next((r["id"] for r in store.every(project, "requirements") if r.get("asked_in") == q["id"]), "")
+    said = requirement.masked(text.strip() + (f"\n用户的补充说明：{note.strip()}" if note.strip() else ""))
+    return made or requirement.submit(project, f"{said}\n\n{owner} 停下来等它合入才能接着做：只做上面说的，不依赖 {owner}，也不改 {owner} 正在做的内容。", asked_in=q["id"])
+
+
+def freed(project: Path, kind: str, x: dict) -> bool:
+    """这个批次或需求能不能接着走：等着先做的修复（after）都有结果了，交付了，或用户撤回了不做。"""
+    if any((store.load(project, "requirements", rid) or {}).get("state") not in (None, "delivered", "withdrawn") for rid in x.get("after") or []):
+        return False
+    if x.get("after"):
+        store.change(project, kind, x["id"], {"after": [], "note": ""})
+    return True
+
+
 def _apply(project: Path, q: dict) -> dict:
     """把一个答过的问题落到等它的批次或需求上。答案记下了、没来得及落就断了的，由 mend 再来一遍，重复做结果一样。"""
     qid, choice, note, by = q["id"], q["choice"], q["note"], q["by"]
@@ -111,6 +136,8 @@ def _apply(project: Path, q: dict) -> dict:
         rid = q["requirement"] or (store.load(project, "batches", q["batch"]) or {}).get("requirement", "")
         granted = {"what": q["title"], "why": "用户的决定", "paths": option["grant"]}
         store.change(project, "requirements", rid, lambda r: granted in r.setdefault("grants", []) or r["grants"].append(granted))
+    fix = _first(project, q, option["first"], q["note"]) if option.get("first", "").strip() and (q["batch"] or q["requirement"]) else ""
+    wait = f"先做 {fix}，合入后自动接着做" if fix else ""
     if q.get("daily") and "wide" in option:      # 每日检查要不要验全部模块：下回检查按它定
         store.update(store.state(project) / "daily.json", lambda d: d.update(wide=option["wide"], date=""))
     if q["batch"]:
@@ -129,17 +156,21 @@ def _apply(project: Path, q: dict) -> dict:
             b.pop("gate_fixes", None)
             b.pop("rebase_fixes", None)
             b["behind"] = True          # 等用户的这段时间主分支可能修好了、变了：接着做之前先跟上
+            if fix and fix not in b.setdefault("after", []):
+                b["after"].append(fix)
             if option.get("change"):
                 b["pending_change"] = qid
             elif not b.get("pending_change"):       # 上一个决定还没落实的，落实了才放开
-                b.update(state="ready", note="", ready_at=time.time())
+                b.update(state="waiting" if fix else "ready", note=wait, ready_at=time.time())
         store.change(project, "batches", q["batch"], edit)
     elif q["requirement"]:
         def edit(r: dict) -> None:
             if by != "retry" and decision not in r.setdefault("decisions", []):
                 r["decisions"].append(decision)
+            if fix and fix not in r.setdefault("after", []):
+                r["after"].append(fix)
             if not any(x["requirement"] == r["id"] and not x["batch"] for x in waiting(project)):      # 这个需求的问题都答完了才接着走
-                r.update(state=r.get("resume_as", "confirmed"), note="")
+                r.update(state=r.get("resume_as", "confirmed"), note=wait)
         store.change(project, "requirements", q["requirement"], edit)
     return q
 

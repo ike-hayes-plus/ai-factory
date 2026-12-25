@@ -101,8 +101,8 @@ def expected(project: Path, step: str, module: str = "") -> int:
 
 
 def limit(project: Path, step: str, module: str = "") -> int:
-    """时限：预计用时的 2 倍和起步值里较大的。"""
-    return max(2 * expected(project, step, module), BASE.get(step, 40 * 60))
+    """时限：预计用时的 2 倍和起步值里较大的。快测按改动挑测试，改到公共的几乎等于跑整套，平常的几秒说明不了：时限不比整套测试的短。"""
+    return max(2 * expected(project, step, module), BASE.get(step, 40 * 60), limit(project, "test", module) if step == "quick" else 0)
 
 
 def progress(project: Path, lines: int) -> dict:

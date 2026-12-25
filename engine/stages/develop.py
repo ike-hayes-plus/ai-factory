@@ -278,7 +278,8 @@ def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
     design_session = "" if resume or problem else t.get("design_session", "")      # 设计的会话还没交接过：接着它写
     last = ""
     for attempt in range(1, FIXES + 2):
-        prompt = (f"工单 {tid} 还有下面的问题。一次改完，同类问题在本工单的改动里一并查，改完运行 `python3 {session.GATE}` 自测。\n\n```\n{gate.clip(problem)}\n```"
+        prompt = (f"工单 {tid} 还有下面的问题。一次改完，同类问题在本工单的改动里一并查，改完运行 `python3 {session.GATE}` 自测。\n\n```\n{gate.clip(problem)}\n```\n\n"
+                  "核对下来不用改文件的（现有代码已经满足、只差补跑一次检查）：该补跑的跑完，写明依据，最后单独一行写 `FACTORY_ALREADY: <一句话说明>`，评审会核对。"
                   + (f"\n\n{questions.decided(batch)}" if attempt == 1 else "") if resume
                   else _prompt(job, batch, t, bool(git.changed(job.wt))) + (f"\n\n要解决的问题：\n{gate.clip(problem)}" if problem else ""))
         go = lambda prompt, resume: session.run(
@@ -324,7 +325,7 @@ def _work(job, t: dict, message: str, problem: str, resume: str) -> None:
             done, why = git.commit(job.wt, message, files)
             if done:
                 patch.unlink(missing_ok=True)
-                _set(job, tid, session=use["session"], attempts=attempt, told=out.strip()[-TOLD:])
+                _set(job, tid, session=use["session"], attempts=attempt, told=out.strip()[-TOLD:], already="")
                 return
             problem, stop = f"提交失败：{why[-300:]}", [why]
         same = signature(problem) == last

@@ -441,10 +441,11 @@ def carry(wt: Path, cfg: dict, names: set[str]) -> None:
         store.write_json(_products(wt), {**(store.read_json(_products(wt)) or {}), **{n: fingerprint(wt, cfg, n, "build") + UPSTREAM for n in names}})
 
 
-def unneeded(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], changed, upstream, light) -> set[str]:
+def unneeded(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], changed, upstream, light, used=frozenset()) -> set[str]:
     """哪些模块这次不用构建：后面没有要真跑的步骤用到它的产物，而且同样的内容构建通过过（只为下游构建的不用凭据）。
+    used 是计划跑完后还有别的命令要用产物的（单跑一个测试、单独对照几个用例），不能省。
     light 是只编译、不跑检查插件的（_passed 的 upstream）。"""
-    needed, out = set(), set()
+    needed, out = set(used), set()
     built = lambda n, fp: _proof(project, n, "build", fp).is_file() or n in light and _proof(project, n, "build", fp + UPSTREAM).is_file()
     for n, kind in reversed(plan):
         if kind == "build" and n not in needed and (n in upstream or built(n, fingerprint(wt, cfg, n, kind))):

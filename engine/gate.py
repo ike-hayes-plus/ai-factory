@@ -242,12 +242,12 @@ def _cut(text: str, most: int) -> str:
 
 
 def _verify(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-            allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset(), light=frozenset(), original=None, known=frozenset()) -> tuple[bool, str, list[str]]:
+            allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset(), light=frozenset(), original=None, known=frozenset(), used=frozenset()) -> tuple[bool, str, list[str]]:
     """按顺序跑这些模块的这些步骤。返回 (通过, 说明, 没过的和没验成的模块)。
     一轮把错报全：测试没过的接着跑别的模块，构建没过的只跳过它自己的测试和依赖它的模块。只报第一个的，修一轮暴露下一个，轮数成倍地多。
     只编译看有没有编坏的下游（compiled）例外：要验的模块已经没过，改完它们得重编，先不编，早点把错交出去。"""
     with build.steady(wt):
-        return _run_plan(project, wt, cfg, plan, job, heavy, changed, allow, baseline, upstream, compiled, light, original, known)
+        return _run_plan(project, wt, cfg, plan, job, heavy, changed, allow, baseline, upstream, compiled, light, original, known, used)
 
 
 CUT = "……（报错太多，这里没列全）"
@@ -262,16 +262,17 @@ def _short(out: str, share: int) -> str:
 
 
 def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], job: str, heavy: bool, changed: set[str],
-              allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset(), light=frozenset(), original=None, known=frozenset()) -> tuple[bool, str, list[str]]:
+              allow=(), baseline: bool = False, upstream=frozenset(), compiled=frozenset(), light=frozenset(), original=None, known=frozenset(), used=frozenset()) -> tuple[bool, str, list[str]]:
     """light 是下游里只编译、不跑检查插件的（构建命令分 FACTORY_ROLE 的，见 build.roled）；要验它们自己时再完整构建。
     original 是只为下游构建、改动又影响不到的模块在主分支上的构建指纹（build.originals）：可以直接用那时的产物。
+    used 是跑完这些步骤后还有别的命令要用产物的模块。
     known 是测试没过、但已经查明是主分支上本来就有的错的模块：不为它们跳过依赖它们的。"""
     lines, passed, failures, broken, early, unrun = [], set(), [], set(), {}, []
     shaky: set[str] = set()     # 测试没过的：这一批合不了，修完依赖它们的还得重跑，这一轮先不跑。每日检查不省，要一次看全
     blocked = lambda n, k: (broken & ({n} | config.upstream(cfg, {n}))) or (shaky & config.upstream(cfg, {n}) if k in TESTS else set())
     light, original = upstream | light, original or {}
     plan = [(n, k) for n, k in plan if cfg["modules"][n][k]]
-    spared = build.unneeded(project, wt, cfg, plan, changed, upstream, light)
+    spared = build.unneeded(project, wt, cfg, plan, changed, upstream, light, used)
     for name in sorted(spared):
         records.add(project, step="build", module=name, job=job, ok=True, skipped=True, seconds=0, wait_seconds=0)
         lines.append(f"[{name} {build.LABEL['build']}] 同样的内容构建通过过，这次也没有要用它产物的，跳过")
@@ -748,7 +749,7 @@ def recheck(project: Path, at: str, name: str, cases: list[str], files: set[str]
         if not was["modules"].get(name, {}).get("again"):
             return None
         names = {name} | (config.upstream(was, {name}) if was["prebuild"] else set())
-        ok, _, _ = _verify(project, old, was, [(n, "build") for n in config.ordered(was, names)], job, True, files, upstream=names)
+        ok, _, _ = _verify(project, old, was, [(n, "build") for n in config.ordered(was, names)], job, True, files, upstream=names, used=names)
         return build.recheck(project, old, was, name, cases, job) if ok else None
 
 
@@ -762,7 +763,7 @@ def _one(project: Path, wt: Path, args: list[str], job: str) -> int:
     build.forget(wt)
     name, files = args[0], set(git.changed(wt))
     feeding = config.upstream(cfg, {name}) - {name} if cfg["prebuild"] else set()
-    ok, text, _ = _verify(project, wt, cfg, [(n, "build") for n in config.ordered(cfg, feeding)], job, False, files, upstream=feeding)
+    ok, text, _ = _verify(project, wt, cfg, [(n, "build") for n in config.ordered(cfg, feeding)], job, False, files, upstream=feeding, used=feeding)
     if ok:
         ok, text = build.one(project, wt, cfg, name, args[1], job)
     print(text[-8000:] + ("\n过了。这只是一个测试，结束前还要不带参数自测一遍" if ok else "\n没过"))

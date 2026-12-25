@@ -1,6 +1,7 @@
 """交付一批（规格 5.3、5.6，结构 7.5）：整批门禁，占合入通道，跟上主分支，变基，再验，推送，合入。"""
 import os
 import threading
+from contextlib import nullcontext
 
 import build
 import channels
@@ -215,37 +216,48 @@ def run(job, early: Early | None = None) -> tuple[bool, str, str]:
 
 def land(job, verified=lambda base, built: True) -> tuple[bool, str, str]:
     """把作业的分支推送并合进主分支。verified(变基前主分支的位置, 变基前现成的产物) 在变基之后调用，返回 False 就先不合。
-    返回 (合入了没有, 推送的问题, 合入后命令的问题)：推送没成算全局问题（结构 7.5），合入后命令没成只提醒。"""
-    main, branch = job.cfg["main"], f"factory/{job.target}"
+    返回 (合入了没有, 推送的问题, 合入后命令的问题)：推送没成算全局问题（结构 7.5），合入后命令没成只提醒。
+    只改工厂文档的不用排在别的批次的再验后面，随时能合；正在再验的那批验完发现主分支动了，再变基一次，只补验新进来的影响得到的。"""
+    main = job.cfg["main"]
     job.beat("等合入")
-    problem = f"推送被拒了 {PUSHES} 次：远程一直有新提交"
-    with channels.merge(job.project, job.id):
-        for _ in range(PUSHES):
+    files = git.batch_files(job.wt, main)
+    with nullcontext() if files and all(map(config.paper, files)) else channels.merge(job.project, job.id):
+        return _land(job, main, f"factory/{job.target}", verified)
+
+
+def _land(job, main: str, branch: str, verified) -> tuple[bool, str, str]:
+    problem, tries = f"推送被拒了 {PUSHES} 次：远程一直有新提交", 0
+    while tries < PUSHES:
+        tries += 1
+        with channels.landing(job.project, job.id):
             why = git.sync_main(job.project, main)
-            if why and not why.startswith("拉取远程失败") and git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", f"{job.cfg['remote']}/{main}")[0] == 0:
-                # 本批已经推上远程，推完的那几秒里有人往本地主分支提交了：只卡这一批，说清楚怎么理
-                raise questions.Stuck(f"本批已推到远程 {main}，但本地 {main} 上有推送前后新提交的内容，合不进来：{why}。"
-                                      f"把本地 {main} 上新提交的内容变基到 {job.cfg['remote']}/{main} 上，然后重试")
-            if why:
-                raise questions.Stuck(why, scope="global")
-            if git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", main)[0] == 0:
-                return True, "", _after_merge(job)      # 上次合入后、记账前断的：主分支上已经有了，合入后命令补跑一次
-            job.beat("变基")
-            base = git.sh(job.wt, "merge-base", "HEAD", main)[1].strip()
-            onto = git.sh(job.project, "rev-parse", main)[1]
-            built = build.standing(job.wt, job.cfg)
-            why = git.rebase(job.wt, main, lambda files: design.resolve(job, files), fold=True)
-            if why:
-                raise questions.Stuck(f"变基到 {main} 没成：{why}")
-            if not verified(base, built):
-                return False, "", ""
+        if why and not why.startswith("拉取远程失败") and git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", f"{job.cfg['remote']}/{main}")[0] == 0:
+            # 本批已经推上远程，推完的那几秒里有人往本地主分支提交了：只卡这一批，说清楚怎么理
+            raise questions.Stuck(f"本批已推到远程 {main}，但本地 {main} 上有推送前后新提交的内容，合不进来：{why}。"
+                                  f"把本地 {main} 上新提交的内容变基到 {job.cfg['remote']}/{main} 上，然后重试")
+        if why:
+            raise questions.Stuck(why, scope="global")
+        if git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", main)[0] == 0:
+            return True, "", _after_merge(job)      # 上次合入后、记账前断的：主分支上已经有了，合入后命令补跑一次
+        job.beat("变基")
+        base = git.sh(job.wt, "merge-base", "HEAD", main)[1].strip()
+        onto = git.sh(job.project, "rev-parse", main)[1]
+        built = build.standing(job.wt, job.cfg)
+        why = git.rebase(job.wt, onto, lambda files: design.resolve(job, files), fold=True)
+        if why:
+            raise questions.Stuck(f"变基到 {main} 没成：{why}")
+        if not verified(base, built):
+            return False, "", ""
+        with channels.landing(job.project, job.id):
+            if git.sh(job.project, "rev-parse", main)[1] != onto:       # 再验的这几分钟里主分支动过：推上去本地会合不进来，重来
+                problem = f"再验期间 {main} 一直有新提交"
+                if all(map(config.paper, git.sh(job.project, "diff", "--name-only", "--no-renames", onto, main)[1].splitlines())):
+                    tries -= 1      # 只进了工厂文档：重来只要几秒，不算次数
+                continue
             mine = git.batch_files(job.wt, main)
             if clash := git.blocking(job.project, main, mine):
                 raise questions.Stuck(f"项目主目录停在 {main} 上，有没提交的改动碰到本批要改的文件：{' '.join(clash[:20])}。"
                                       "提交或挪开这些改动后重试；不先处理，推送后本地合不进来，远程和本地会分叉")
-            if git.sh(job.project, "rev-parse", main)[1] != onto:       # 再验的这几分钟里主分支动过：推上去本地会合不进来，重来
-                problem = f"再验期间 {main} 一直有新提交"
-                continue
             store.change(job.project, "jobs", job.id, {"merged_files": sorted(mine)})       # 合入后命令要知道改了什么
             job.beat("推送")
             state, out = git.push(job.project, main, branch)
@@ -255,5 +267,5 @@ def land(job, verified=lambda base, built: True) -> tuple[bool, str, str]:
             if why:     # 多半是这几秒里用户往主分支提交了：重来一遍（推送过的，下一轮看到主分支已含本批就直接算合入）
                 problem = f"合入 {main} 没成：{why}"
                 continue
-            return True, f"已合入本地 {main}，但推送远程失败：{out}" if state == "failed" else "", _after_merge(job)
+        return True, f"已合入本地 {main}，但推送远程失败：{out}" if state == "failed" else "", _after_merge(job)
     raise questions.Stuck(problem, scope="global" if problem.startswith("合入") else "batch")

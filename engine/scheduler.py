@@ -42,6 +42,8 @@ def _wanted(project: Path) -> list[tuple[str, str]]:
     asked = {q["batch"] for q in questions.waiting(project)}
     out = []
     for r in reqs:
+        if not questions.freed(project, "requirements", r):         # 先做的修复还没合入
+            continue
         mine = [b for b in batches if b.get("requirement") == r["id"] or b["id"] in r.get("follows", [])]    # 它出的批次，和它改过内容的批次
         if r["state"] == "new":
             out.append(("requirement", r["id"]))
@@ -57,6 +59,8 @@ def _wanted(project: Path) -> list[tuple[str, str]]:
         elif r["state"] == "checking":
             out.append(("check", r["id"]))
     for b in batches:
+        if not questions.freed(project, "batches", b):
+            continue
         if b["state"] == "waiting" and set(b.get("depends", [])) <= delivered:
             b = store.change(project, "batches", b["id"], {"state": "ready", "ready_at": time.time()})
         if b.get("pending_change"):
