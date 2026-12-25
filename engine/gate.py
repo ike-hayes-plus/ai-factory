@@ -721,13 +721,13 @@ def _repeated(wt: Path, cfg: dict) -> list[str]:
     return out
 
 
-def original(project: Path, wt: Path, cfg: dict, files: set[str], failed: dict[str, set[str]], job: str, fresh: bool = False) -> tuple[str, dict[str, list[str]], set[str]]:
-    """在拉出工作间时的主分支上，跑同样这些模块的这些步骤（failed：模块 → 步骤的叫法），返回 (那边的报错，都过是空串；
+def original(project: Path, wt: Path, cfg: dict, files: set[str], failed: dict[str, set[str]], job: str, fresh: bool = False, at: str = "") -> tuple[str, dict[str, list[str]], set[str]]:
+    """在主分支的这个提交（at，不给就是现在的）上，跑同样这些模块的这些步骤（failed：模块 → 步骤的叫法），返回 (那边的报错，都过是空串；
     每一步跑到了哪些测试类；以前同样的内容过了的步骤)，后两样的键是“模块 步骤”。
     主分支上的内容验过、过了的直接跳过，不重跑；fresh 是怀疑环境坏了：以前过了的不算，现跑一次。"""
     kinds = {v: k for k, v in build.LABEL.items()}
     with store.locked(store.state(project) / "worktrees/.baseline"):
-        old = git.pinned(project, "baseline", git.sh(wt, "merge-base", cfg["main"], "HEAD")[1])
+        old = git.pinned(project, "baseline", at or cfg["main"])
         was = {**config.load(old), "fresh": fresh}
         names = {n for n in failed if n in was["modules"]}
         if not names:
@@ -738,6 +738,18 @@ def original(project: Path, wt: Path, cfg: dict, files: set[str], failed: dict[s
         ok, said, _ = _verify(project, old, was, plan, job, True, files, upstream=feeding, known={n for n, _ in plan})      # 要逐个知道那边过没过，不因为上游没过就跳过
         ran = {f"{n} {label}": build.ran(project, old, n, label, job) for n, label in steps}
     return "" if ok else said, ran, passed
+
+
+def recheck(project: Path, at: str, name: str, cases: list[str], files: set[str], job: str) -> dict[str, str] | None:
+    """在主分支的这个提交上只跑这几个用例（模块配的 again 命令），返回那边没过的各报了什么；说明不了问题的返回 None，照旧跑整步。"""
+    with store.locked(store.state(project) / "worktrees/.baseline"):
+        old = git.pinned(project, "baseline", at)
+        was = config.load(old)
+        if not was["modules"].get(name, {}).get("again"):
+            return None
+        names = {name} | (config.upstream(was, {name}) if was["prebuild"] else set())
+        ok, _, _ = _verify(project, old, was, [(n, "build") for n in config.ordered(was, names)], job, True, files, upstream=names)
+        return build.recheck(project, old, was, name, cases, job) if ok else None
 
 
 def _one(project: Path, wt: Path, args: list[str], job: str) -> int:

@@ -387,6 +387,12 @@ def _moved(job, rv: dict) -> str:
             "只核对两边的功能是不是都留着、动过的地方有没有带来新的阻断项，别的上次已经评过，不重新通读。")
 
 
+def _outside(job, batch: dict) -> bool:
+    """那一批已经合入主分支，可这一批的分支是在那之前拉的，里面还没有它的提交。"""
+    names = "|".join(re.escape(x) for x in [batch["id"], *(t["id"] for t in batch["tickets"])])
+    return bool(git.sh(job.wt, "log", "-1", "--format=%h", "-E", f"--grep=^({names}): ", f"HEAD..{job.cfg['main']}")[1])
+
+
 def _review(job, batch: dict, rv: dict) -> dict:
     """评一轮。复审接着上一轮的会话，接不上就换新会话从头评。返回新的评审状态。"""
     head, start = git.sh(job.wt, "rev-parse", "HEAD")[1], runs(job, batch)
@@ -398,9 +404,9 @@ def _review(job, batch: dict, rv: dict) -> dict:
     tests, fresh = _tests(job, batch), _prompt(job, batch)
     mine = _scenarios(job.project, batch.get("requirement", ""))
     items = {f"{t['id']}.{n}": a for t in batch["tickets"] for n, a in enumerate(t["acceptance"], 1)}
-    # 能说不归这一批的：一个需求的场景归它还没交付的别的批次（它出的、它改过工单的；不止一批的，都合入后还有整体检查）；原需求的还能归取代、叫停它的需求（取代它的需求自己的场景不行）；用户答过写错了的
+    # 能说不归这一批的：一个需求的场景归它还没交付、或交付了但这一批的分支里还没有的别的批次（它出的、它改过工单的；不止一批的，都合入后还有整体检查）；原需求的还能归取代、叫停它的需求（取代它的需求自己的场景不行）；用户答过写错了的
     undone = lambda r: [b["id"] for b in store.every(job.project, "batches") if r and (b.get("requirement") == r or b["id"] in (store.load(job.project, "requirements", r) or {}).get("follows", []))
-                        and b["id"] != batch["id"] and b["state"] not in ("delivered", "withdrawn")]
+                        and b["id"] != batch["id"] and b["state"] != "withdrawn" and (b["state"] != "delivered" or _outside(job, b))]
     later = {x: set(mine) for x in [*undone(batch.get("requirement")), *_others(job, batch), batch.get("stop")] if x}
     for r in _others(job, batch):
         theirs = _scenarios(job.project, r)

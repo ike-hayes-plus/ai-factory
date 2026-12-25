@@ -20,7 +20,7 @@ import questions
 import records
 import store
 import watchdog
-from stages import deliver, design, develop, requirement, review, rulebook
+from stages import checkup, deliver, design, develop, requirement, review, rulebook
 
 
 LAPS = 8        # 一批最多来回几遍（评审、整批门禁、变基后再验）还交付不了就问用户
@@ -99,37 +99,10 @@ def _on_batch(job: Job, stage) -> tuple[bool, str]:
         return False, stuck.why
 
 
-def _catch_up(job: Job) -> None:
-    """停下等过别人的批次，接着做之前先跟上主分支。没提交的半截改动先收起来，跟上以后放回去（中途断了的，下次接着放）；
-    放不回去的留给做它的那张工单，照着重做。"""
-    batch, main, why = store.load(job.project, "batches", job.target), job.cfg["main"], ""
-    if not batch.get("behind"):
-        return
-    halfway = store.state(job.project) / "patches" / f"{batch['id']}-behind.patch"
-    if git.sh(job.wt, "merge-base", "--is-ancestor", main, "HEAD")[0] != 0:
-        git.save_patch(job.wt, halfway)
-        count = lambda span: int(git.sh(job.wt, "rev-list", "--count", span)[1])
-        rv = batch.get("review") or {}
-        before, since = count(f"{main}..HEAD"), count(f"{rv['head']}..HEAD") if rv.get("head") else 0
-        why = git.rebase(job.wt, main, lambda files: design.resolve(job, files))
-        if rv.get("head") and not why:      # 上一轮评审看到哪一笔，换成变基后的同一笔；变基时少掉的算评审之后的：宁可多修一遍，不当成修过了
-            since = max(0, since - (before - count(f"{main}..HEAD")))
-            store.change(job.project, "batches", job.target, lambda b: b["review"].update(head=git.sh(job.wt, "rev-parse", f"HEAD~{since}")[1]))
-    if lost := git.restore_patch(job.wt, halfway):
-        asked = {b.get("ticket") for b in (batch.get("review") or {}).get("blocking") or []}       # 都做完了的，是在改评审指出的问题
-        mine = [t for t in batch["tickets"] if any(p.rstrip("/") in lost for p in t["allowed_paths"])] or batch["tickets"][-1:]
-        t = next((t for t in batch["tickets"] if t["status"] == "doing"), None) or next((t for t in mine if t["id"] in asked), mine[0])
-        halfway.replace(halfway.with_name(f"{t['id']}.patch"))
-    if why:
-        raise questions.Stuck(f"变基到 {main} 没成：{why}")
-    job.cfg = config.load(job.wt)
-    store.change(job.project, "batches", job.target, {"behind": False})
-
-
 def _batch(job: Job) -> tuple[bool, str]:
     def stage() -> str:
         delivered, pushing, notice, laps = False, "", "", 0
-        _catch_up(job)
+        develop.catch_up(job)      # 停下等过别人的，接着做之前先跟上主分支
         while not delivered:        # 交付时代码又改过的，回头重新评审
             did = develop.run(job)
             if did == "paused" or did == "done" and job.paused():       # 暂停：做完手上这一步就停，回到就绪等恢复
@@ -273,6 +246,14 @@ def _rulebook(job: Job) -> tuple[bool, str]:
     return True, ""
 
 
+def _checkup(job: Job) -> tuple[bool, str]:
+    """体检是额外的：自己出了错只记下来，那件卡住的事照旧等用户，不再添一个问题。"""
+    try:
+        return True, checkup.run(job)
+    except Exception as error:      # noqa: BLE001
+        return False, _unexpected(job, error).why
+
+
 def discover(project: Path, cfg: dict, wt: Path, key: str = "") -> tuple[dict | None, str]:
     """跑项目的 discover 命令，返回 (构建工具知道的模块和依赖, 输出)；没跑成的是 None。"""
     log = store.state(project) / "logs" / f"discover-{key or 'manual'}.log"
@@ -334,7 +315,7 @@ def _traced(job: Job, name: str, since: str) -> str:
             + (f"其中 {'、'.join(untested)} 的整批门禁没跑它的测试（当时判断它不受影响）：修的时候看看要不要补测试，或给项目配上范围命令（scope）。" if untested else ""))
 
 
-KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply": _apply, "check": _check, "daily": _daily, "rules": _rulebook}
+KINDS = {"requirement": _requirement, "design": _design, "batch": _batch, "apply": _apply, "check": _check, "daily": _daily, "rules": _rulebook, "checkup": _checkup}
 
 
 def main() -> int:

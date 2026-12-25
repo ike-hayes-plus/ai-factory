@@ -189,7 +189,7 @@ def _core(project: Path, q: dict) -> bool:
     return bool(core & set(r.get("modules") or [])) or any(git.within(p, [cfg["modules"][n]["path"]]) or git.within(cfg["modules"][n]["path"], [p]) for p in paths for n in core)
 
 
-def _automatic(project: Path, q: dict) -> bool:
+def automatic(project: Path, q: dict) -> bool:
     """这个问题能不能不等用户、按推荐定。"""
     return (not _core(project, q) and q["scope"] != "global" and q["reversible"] and not q["costs_money"]
             and not q["options"][q["recommend"]].get("grant")               # 授权改受保护的路径
@@ -207,7 +207,7 @@ def auto(project: Path) -> list[str]:
     same = lambda q: (owner(q), re.sub(r"[\W\d_]+", "", q["title"]))
     used_by = Counter(k for x in every if x.get("by") == "auto" for k in (owner(x), same(x)))
     for q in every:
-        if q["state"] == "open" and owner(q) and _automatic(project, q) and used_by[same(q)] < AUTO_SAME and used_by[owner(q)] < AUTO_ALL:
+        if q["state"] == "open" and owner(q) and automatic(project, q) and used_by[same(q)] < AUTO_SAME and used_by[owner(q)] < AUTO_ALL:
             answer(project, q["id"], q["recommend"], by="auto")
             used_by.update((owner(q), same(q)))
             done.append(q["id"])

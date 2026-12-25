@@ -23,7 +23,7 @@ import resources
 import session
 import store
 import watchdog
-from stages import requirement, rulebook
+from stages import checkup, requirement, rulebook
 
 EVERY = 3       # 隔几秒过一遍
 LOCK = threading.Lock()     # 调度和页面上的操作一个一个来：不会一边撤回一边把它派出去
@@ -79,9 +79,11 @@ def _push_again(project: Path) -> None:
 
 
 def _notify(project: Path) -> None:
-    """有新的事等用户（待决定的问题、待确认的需求），或整个停下了（到了花费上限、额度用完、断网）：运行用户配的通知命令，说的话在 FACTORY_MESSAGE 里。同一件事只说一次；没配就不通知。"""
-    needs = {q["id"]: q["title"] for q in questions.waiting(project) if not q.get("retry_at")}      # 还会自己重试的先不打扰
+    """有新的事等用户（待决定的问题、待确认的需求），整个停下了（到了花费上限、额度用完、断网），或体检看出了问题：运行用户配的通知命令，说的话在 FACTORY_MESSAGE 里。同一件事只说一次；没配就不通知。"""
+    examining = set() if job.paused() else checkup.examining(project)
+    needs = {q["id"]: q["title"] for q in questions.waiting(project) if not q.get("retry_at") and q["id"] not in examining}      # 还会自己重试的、正在查原因的先不打扰
     needs |= {r["id"]: f"需求待确认：{r.get('title', '')}" for r in store.every(project, "requirements") if r["state"] == "pending"}
+    needs |= {f"体检 {k}": text for k, text in checkup.notes(project).items()}
     now = overview(project)
     needs |= {"停下了": now["why"]} if now["stopped"] and not now["answer_first"] else {}      # 有问题要答的，上面已经说了；环境坏了还在自动重试的先不打扰
     told = store.state(project) / "notified.json"
@@ -190,6 +192,7 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     if not job.paused():        # 暂停时不替用户答问题：答完的批次会在恢复前就被放开
         questions.auto(project)
         questions.retry(project)
+        checkup.look(project)
     _notify(project)
     _push_again(project)
     jobs = [j for j in store.every(project, "jobs") if j["state"] in ("queued", "running")]
@@ -221,6 +224,8 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     wanted.sort(key=lambda w: (w[0] == "batch" and _clash(project, cfg, w[1], running)[1], not begun(w), -waiting_on.get(w[1], 0) if w[0] == "batch" else 0))
     # 等通道的作业不占名额；它一等到就接着做，不用再排，所以这里只管新派的
     started, room = [], capacity - sum(1 for j in jobs if j.get("holds_slot", True))
+    if room > 0 and (sick := checkup.due(project)):     # 先查卡住的：一次会话就可能放开一串
+        started.append(_start(project, "checkup", sick))
     for kind, target in wanted:
         if len(started) >= room:
             break
@@ -239,12 +244,12 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
 
 
 def notes(project: Path) -> list[str]:
-    """要告诉用户、不用马上决定的：每日检查的提醒，主分支上没过、修复需求还等着确认的模块。"""
+    """要告诉用户、不用马上决定的：每日检查的提醒，体检看出来的，主分支上没过、修复需求还等着确认的模块。"""
     out = list((store.read_json(store.state(project) / "daily.json") or {}).get("notes") or [])
     fixing: dict[str, list[str]] = {}
     for m, rid in sorted(requirement.mending(project).items()):
         fixing.setdefault(rid, []).append(m)
-    return out + [f"主分支上模块 {'、'.join(ms)} 的检查没过，{rid} 等你确认了才修；修好之前这些模块原有的错没人拦" for rid, ms in fixing.items()
+    return out + list(checkup.notes(project).values()) + [f"主分支上模块 {'、'.join(ms)} 的检查没过，{rid} 等你确认了才修；修好之前这些模块原有的错没人拦" for rid, ms in fixing.items()
                   if store.load(project, "requirements", rid)["state"] == "pending"]
 
 

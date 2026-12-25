@@ -28,10 +28,10 @@ class Early:
         def run() -> None:
             try:
                 with channels.cancellable(self.stop):
-                    done = _gate(job, full=True)
+                    done = _gate(job, full=True, still=True)
                 if not (self.stop.is_set() and done[0]):      # 停下时没跑全的“过了”不算
                     self.result = done
-            except channels.Cancelled:
+            except (channels.Cancelled, develop.Behind):       # 要先跟上主分支的：评审正读着工作间，等它评完由 verified 来做，过了的不重跑
                 pass
             except Exception as e:      # noqa: BLE001 —— 交给等它的那一边抛出
                 self.error = e
@@ -151,10 +151,11 @@ def add_modules(job) -> None:
     if not text:
         return
     current = (job.wt / "factory.toml").read_text(encoding="utf-8")
-    names = [n for n in config.parse(current + "\n" + text)["modules"] if n not in config.parse(current)["modules"]]
-    if not names:
+    text = config.unlisted(current, text)
+    if not text:        # 前面的批次、或这一批上次已经写进去了
         return
-    combined = config.parse(current + "\n" + text)
+    combined, known = config.parse(current + "\n" + text), config.parse(current)["modules"]
+    names = [n for n in combined["modules"] if n not in known]
     missing = [n for n in names if combined["modules"][n]["path"] and not (job.wt / combined["modules"][n]["path"]).is_dir()]
     if missing:
         rest = [b for b in store.every(job.project, "batches") if b.get("requirement") == r["id"] and b["id"] != batch["id"]

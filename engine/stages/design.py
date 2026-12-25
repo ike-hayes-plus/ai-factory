@@ -468,28 +468,58 @@ def _tickets(bid: str, drafts: list[dict], start: int) -> list[dict]:
 
 
 # ---------- 落实用户的决定 ----------
+def _order(bid: str, old: list[dict], given: list[dict]) -> dict[str, list]:
+    """落实决定以后每张工单要等哪几张。given 是架构给的改后的和新增的：depends_on 里写工单号，或 given 里第几张（从 0 数）；没给的照旧。"""
+    n, ids = len(old), []
+    for t in given:
+        n += not t.get("id")
+        ids.append(t.get("id") or f"{bid}-T{n}")
+    order = {t["id"]: t.get("depends_on") or [] for t in old}
+    return order | {i: [ids[d] if isinstance(d, int) and 0 <= d < len(ids) else d for d in t.get("depends_on") or []]
+                    for i, t in zip(ids, given) if i not in order or "depends_on" in t}
+
+
+def _order_flaws(bid: str, old: list[dict], given: list[dict]) -> list[str]:
+    """补了新工单的，没做的和新增的都要写明等谁：不写，程序会按老次序先做靠新工单才过得了的那张，白跑一遍。"""
+    if any(not isinstance(t.get("depends_on") or [], list) for t in given):
+        return ["depends_on 是列表"]
+    told, out = {t.get("id") for t in given if "depends_on" in t}, []
+    if any(not t.get("id") for t in given):
+        out += [f"补了新工单，{t['id']} 还没做：把它也列出来，用 depends_on 写明要等哪几张（要不要等新的），别的没改的不用写" for t in old if t["status"] != "done" and t["id"] not in told]
+        out += [f"第 {n} 张是新工单，要写 depends_on（不用等谁就给空列表）" for n, t in enumerate(given) if not t.get("id") and "depends_on" not in t]
+    order = _order(bid, old, given)
+    if wrong := sorted({str(d) for ds in order.values() for d in ds if d not in order}):
+        return out + [f"depends_on 只能写本批的工单号，或这次给的第几张（从 0 数）：{'、'.join(wrong)} 不是"]
+    done = {t["id"] for t in old if t["status"] == "done"}
+    while more := {i for i, ds in order.items() if i not in done and set(ds) <= done}:
+        done |= more
+    return out + ([f"这几张互相等，做不下去：{'、'.join(sorted(left))}"] if (left := set(order) - done) else [])
+
+
 def apply(job) -> None:
     """用户答了一个要改东西的问题：没做的工单直接改，已做的补修正工单，契约要改的改设计文档。"""
     project, bid = job.project, job.target
     batch = store.load(project, "batches", bid)
     q = store.load(project, "questions", batch["pending_change"])
     current = {t["id"]: t for t in batch["tickets"]}
+    whole = lambda t: {**current.get(t.get("id"), {}), **t} if isinstance(t, dict) else t      # 改已有的可以只给要改的几项
 
     def flaws(d: dict) -> list[str]:
         tickets = d.get("tickets") if isinstance(d.get("tickets"), list) else None
         if tickets is None:
             return ["tickets 是列表"]
-        out = [f for n, t in enumerate(tickets) for f in ticket_flaws(job, t, f"第 {n} 张工单", batch.get("requirement", ""))]
+        out = [f for n, t in enumerate(tickets) for f in ticket_flaws(job, whole(t), f"第 {n} 张工单", batch.get("requirement", ""))]
         out += [f"{t['id']} 不是没做的工单：已做完的不能改，要改就补一张新的" for t in tickets
                 if isinstance(t, dict) and t.get("id") and (t["id"] not in current or current[t["id"]]["status"] == "done")]
-        return out + [f"只许改 factory/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("factory/design/")]
+        return (out or _order_flaws(bid, batch["tickets"], tickets)) + [f"只许改 factory/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("factory/design/")]
 
     data, _, why = session.ask(job.wt, "\n\n".join([
         f"落实用户对批次 {bid} 的决定。", f"问题：{q['title']}\n{q['detail']}",
         f"用户选了：{q['options'][q['choice']]['label']}（{q['options'][q['choice']]['effect']}）" + (f"\n补充说明：{q['note']}" if q.get("note") else ""),
         f"契约：{batch.get('contract', '')}", questions.decided(batch),
-        "批次现状：\n" + "\n".join(f"- {t['id']} {t['title']}：{'已做完' if t['status'] == 'done' else '没做'}" for t in batch["tickets"])]),
-        check=flaws, advise=lambda d: f"{tip}\n\n按同样的格式重新给出完整的结论。" if d["tickets"] and (tip := missed(job, [*batch["tickets"], *d["tickets"]])) else "", skill="architect", models=job.cfg["models"], tools=session.READ_ONLY + ["Edit", "Write"], limit=records.limit(project, "apply"),
+        "批次现状：\n" + "\n".join(f"- {t['id']} {t['title']}：{'已做完' if t['status'] == 'done' else '没做'}"
+                                 + (f"，要等 {'、'.join(t['depends_on'])}" if t["status"] != "done" and t.get("depends_on") else "") for t in batch["tickets"])]),
+        check=flaws, advise=lambda d: f"{tip}\n\n按同样的格式重新给出完整的结论。" if d["tickets"] and (tip := missed(job, [*batch["tickets"], *map(whole, d["tickets"])])) else "", skill="architect", models=job.cfg["models"], tools=session.READ_ONLY + ["Edit", "Write"], limit=records.limit(project, "apply"),
         env={"FACTORY_PROJECT": str(project), "FACTORY_BATCH": bid}, log=store.state(project) / "logs" / f"{bid}-apply-{job.id}.log",
         beat=lambda doing, **more: job.beat(f"落实决定 {doing}", **more), waited=job.waited,
         record=lambda ok, use: records.add(project, step="apply", batch=bid, ok=ok, **use))
@@ -500,12 +530,14 @@ def apply(job) -> None:
         git.commit(job.wt, f"{bid}: 落实决定 {q['id']}", set(git.changed(job.wt)))
 
     def edit(b: dict) -> None:
-        new = [t for t in data["tickets"] if not t.get("id")]
+        new, order = [t for t in data["tickets"] if not t.get("id")], _order(bid, b["tickets"], data["tickets"])
         for t in b["tickets"]:
             change = next((x for x in data["tickets"] if x.get("id") == t["id"]), None)
             if change:
                 t.update({k: change[k] for k in ("title", "role", "acceptance", "allowed_paths", "assertions", "provides") if k in change}, out_of_scope=change.get("out_of_scope") or [])
-        b["tickets"] += _tickets(bid, new, len(b["tickets"]))
+        b["tickets"] += _tickets(bid, [{**t, "depends_on": []} for t in new], len(b["tickets"]))
+        for t in b["tickets"]:
+            t["depends_on"] = order[t["id"]]
         b.pop("pending_change")
         b.get("review", {}).pop("passed", None)
         b.update(state="ready", note="", ready_at=time.time())

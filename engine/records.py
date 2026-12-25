@@ -15,8 +15,8 @@ BASE = {"ticket": 20 * 60, "build": 15 * 60, "test": 15 * 60, "quick": 15 * 60, 
 
 
 STEPS = {"requirement": "需求", "critic": "挑漏", "design": "设计", "ticket": "写代码", "review": "评审", "rescue": "架构接手", "resolve": "合冲突",
-         "apply": "落实决定", "check": "整体检查", "compare": "核对规则", "build": "构建", "test": "整套测试", "quick": "快测", "full": "完整检查", "lint": "静态检查", "one": "单个测试", "again": "只重跑没过的"}     # 给用户看的叫法
-KINDS = {"requirement": "需求", "design": "设计", "batch": "批次", "apply": "落实决定", "check": "整体检查", "daily": "每日检查", "rules": "核对规则"}       # 作业的叫法
+         "apply": "落实决定", "check": "整体检查", "checkup": "体检", "compare": "核对规则", "build": "构建", "test": "整套测试", "quick": "快测", "full": "完整检查", "lint": "静态检查", "one": "单个测试", "again": "只重跑没过的"}     # 给用户看的叫法
+KINDS = {"requirement": "需求", "design": "设计", "batch": "批次", "apply": "落实决定", "check": "整体检查", "daily": "每日检查", "rules": "核对规则", "checkup": "体检"}       # 作业的叫法
 BUILDS = ("build", "test", "quick", "full", "lint")
 
 
@@ -172,7 +172,7 @@ def per_requirement(project: Path) -> dict[str, dict]:
             out[rid]["cost"] = round(out[rid]["cost"] + row["cost"], 4)
     for q in store.every(project, "questions"):
         rid = q.get("requirement") or owner.get(q.get("batch", ""), "")
-        if rid in out and q.get("by") not in ("auto", "retry"):
+        if rid in out and q.get("by") not in ("auto", "retry", "checkup"):
             out[rid]["asked"] += 1
     for r in reqs:
         if r.get("redo") in out:
@@ -180,10 +180,10 @@ def per_requirement(project: Path) -> dict[str, dict]:
     return out
 
 
-def _waste(records: list[dict]) -> dict[tuple, tuple[int, int]]:
-    """同一指纹又跑了一遍的：上回通过了还重跑（跳过判断漏了），上回没过、内容没变又跑（原样重试，只会再错一遍）。"""
+def wasted(records: list[dict]) -> list[dict]:
+    """同一指纹又跑了一遍的那些记录，before 是上回过没过。"""
     last: dict[tuple, bool] = {}
-    out: dict[tuple, list[int]] = {}
+    out = []
     for r in records:
         if r.get("step") not in BUILDS or r.get("skipped") or not r.get("fingerprint"):
             continue
@@ -191,9 +191,15 @@ def _waste(records: list[dict]) -> dict[tuple, tuple[int, int]]:
         if r["step"] == "build":        # 换个工作间要用它的产物、原来只为下游构建的要验它自己，都得再构建一次，不算白跑
             key += (r.get("worktree", ""), bool(r.get("upstream")))
         if key in last and not r.get("retry"):
-            out.setdefault(key[:2], [0, 0])[0 if last[key] else 1] += 1
+            out.append({**r, "before": last[key]})
         last[key] = r["ok"]
-    return {k: tuple(v) for k, v in out.items()}
+    return out
+
+
+def _waste(records: list[dict]) -> dict[tuple, tuple[int, int]]:
+    """每个模块的每种检查白跑了几次：上回通过了还重跑（跳过判断漏了），上回没过、内容没变又跑（原样重试，只会再错一遍）。"""
+    count = Counter((r["module"], r["step"], r["before"]) for r in wasted(records))
+    return {(m, k): (count[m, k, True], count[m, k, False]) for m, k, _ in count}
 
 
 PROBLEM = re.compile(r"error|warn|fail|violat|错|违|没过|不得|必须|不许|超出|不能", re.I)
@@ -408,6 +414,11 @@ def report(project: Path) -> str:
         lines += [f"  {r['id']} {'还在提醒' if r['id'] in live else '你删掉了' if r['lesson'].get('dropped') else '已有检查拦着' if r['lesson']['rooted'] and r['state'] == 'delivered' else '又犯过'} {r['lesson']['why']}" for r in wrong]
         if engine := [f"  {r['id']} {r['lesson']['factory']}" for r in wrong if r["lesson"].get("factory")]:
             lines += ["其中要改工厂本身的（工厂不改自己的规矩和检查，由你定）："] + engine
+    if signs := [r for r in rows(project) if r.get("step") == "checkup" and r.get("sign")]:
+        lines += ["体检提醒过的：时间 什么事"] + [f"  {r['at'][5:16]} {r['said']}" for r in signs[-20:]]
+    if found := [c for c in store.every(project, "checkups") if c.get("did")]:
+        lines += ["体检查过的：编号 时间 批次 原因 怎么处理的 怎么防"]
+        lines += [f"  {c['id']} {c['at'][5:16]} {c['batch']} {c.get('cause') or '跑得慢'}（{c['did']}）{c.get('root', '')}" for c in found[-20:]]
     lines += ["评审的建议（没要求改，要做就提一条需求）："]
     lines += [f"  {b['id']} {s}" for b in store.every(project, "batches") for s in (b.get("review") or {}).get("suggestions") or []]
     return "\n".join(lines)

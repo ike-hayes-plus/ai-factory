@@ -320,8 +320,29 @@ def status() -> str:
     return "\n".join(lines)
 
 
+OPTIONS = {"submit": {"--redo", "--mistake"}, "confirm": {"--always", "-"}, "answer": {"--always"}, "standing": {"--drop"}}
+ALONE = {"install", "uninstall", "run", "pause", "resume", "open", "verify", "modules", "status", "todo", "report"}      # 后面不带东西的
+
+
+def _odd(cmd: str, args: list[str]) -> str:
+    """不认识的写法：宁可停下，不能当成内容提交上去、或当没看见照样执行。notify 后面是用户自己的命令，不管。"""
+    if cmd == "notify":
+        return ""
+    if odd := [a for a in args if a.startswith("-") and not re.search(r"\s", a) and a not in OPTIONS.get(cmd, ())]:
+        return f"{cmd} 没有 {odd[0]} 这个选项，什么都没做。用法：factory --help"
+    if cmd in ALONE and args:
+        return f"{cmd} 后面不用带东西，什么都没做。用法：factory --help"
+    return f"{cmd} 后面要写上需求的内容，什么都没做。用法：factory --help" if cmd == "submit" and not any(a.strip() for a in args) else ""
+
+
 def main(argv: list[str]) -> int:
     cmd, args = (argv[0], argv[1:]) if argv else ("", [])
+    if {"-h", "--help"} & set(argv[:2] if cmd == "notify" else argv):
+        print(__doc__)
+        return 0
+    if odd := _odd(cmd, args):
+        print(odd)
+        return 1
     if cmd == "remove" and args:
         _projects(lambda known: known - {str(Path(args[0]).resolve())})
     elif cmd == "add" and args or cmd in ("install", "modules"):

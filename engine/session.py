@@ -26,7 +26,7 @@ FACTORY = Path(__file__).resolve().parent.parent
 GATE = FACTORY / "engine/gate.py"
 # 各职责默认用强模型还是省的（结构 7.10）；没列的（后端、前端、项目自带的）用省的
 READERS = {"requirement": "需求", "critic": "挑漏", "architect": "架构", "develop": "开发", "review": "评审"}     # 用户指出的错提醒给谁
-STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong", "rulebook": "strong"}
+STRENGTH = {"requirement": "strong", "architect": "strong", "review": "strong", "critic": "strong", "rulebook": "strong", "checkup": "strong"}
 EDIT = ["Edit", "Write", f"Bash(python3 {GATE}:*)"]      # 能改文件的职责：只能通过工厂的入口跑测试
 READ_ONLY = ["Read", "Grep", "Glob", "Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(ls:*)",
              f"Bash(python3 {GATE} lookup:*)"]

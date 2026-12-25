@@ -31,7 +31,7 @@ def view(project: Path) -> dict:
                                              "batch", "requirement", "scope")} for q in questions.waiting(project)],
         "standing": decisions.kept(project),
         "auto_answered": [{"id": q["id"], "owner": q["batch"] or q["requirement"], "title": q["title"], "choice": q["options"][q["choice"]]["label"], "reason": q["reason"]}
-                          for q in store.every(project, "questions") if q.get("by") == "auto"][-20:],
+                          for q in store.every(project, "questions") if q.get("by") in ("auto", "checkup")][-20:],
         "progress": records.progress(project, lines), "stats": records.summary(project),
         "withdrawable": [r["id"] for r in reqs if requirement.can_withdraw(project, r)],
         "delivered": [{"id": r["id"], "title": r.get("title", "")} for r in reqs if r["state"] == "delivered"],

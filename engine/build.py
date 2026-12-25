@@ -526,6 +526,11 @@ def _seen(cfg: dict, name: str, kind: str, changed) -> set[str]:
     return {f for f in changed if config.users(cfg, f) & seen or config.shared(cfg, f)}
 
 
+def sees(cfg: dict, name: str, files: set[str]) -> bool:
+    """这些改动里有没有这个模块看得到的。"""
+    return bool(_seen(cfg, name, "full", files))
+
+
 def _skip(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, changed, allow, upstream: bool):
     """内容没变、上次通过的：返回跳过的结果；不能跳过的返回 None。"""
     if not _passed(project, wt, cfg, name, kind, changed, upstream):
@@ -558,8 +563,12 @@ def _settle(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, 
     cases = _cases(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started) if kind in ("test", "quick", "full") else {}
     if kind in ("test", "quick", "full"):
         store.write_json(_ran(project, wt, name, kind, job), sorted({c.split("#")[0] for c in cases}))
+    few = {}
     if not ok and cfg["modules"][name]["again"] and 0 < list(cases.values()).count("failed") <= FEW and text.rstrip().rsplit("\n", 1)[-1].strip() == ONLY_TESTS:
-        store.write_json(_halfway(project, name, kind, job, fp), {"cases": cases, "faults": _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started)})
+        few = {"cases": cases, "faults": _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started)}
+        store.write_json(_halfway(project, name, kind, job, fp), few)
+    if kind in ("test", "quick", "full"):
+        store.write_json(_bad(project, wt, name, kind, job), {"faults": few["faults"], "alone": False} if few else {})
     # 没跑通的不当对照：分几轮跑的，前一轮没过后面的就不跑了，报告只有一半，拿去和跑完的比会误报少了用例；接着用上次跑通时记的
     if ok and baseline and kind == "test" and cases:
         store.write_json(_baseline(project, name), cases)
@@ -602,6 +611,21 @@ def _ran(project: Path, wt: Path, name: str, kind: str, job: str) -> Path:
 def ran(project: Path, wt: Path, name: str, label: str, job: str) -> list[str]:
     """这个作业在这个工作间里最近一次跑这一步（label 是报错里的叫法），测试报告里有哪些类的用例；没配报告的是空的。"""
     return store.read_json(_ran(project, wt, name, next(k for k, v in LABEL.items() if v == label), job)) or []
+
+
+def _bad(project: Path, wt: Path, name: str, kind: str, job: str) -> Path:
+    return _ran(project, wt, name, kind, job).with_suffix(".bad.json")
+
+
+def bad(project: Path, wt: Path, name: str, label: str, job: str) -> dict:
+    """这个作业在这个工作间里最近一次跑这一步，没过的几个用例各报了什么（faults），alone 是它们单独重跑也没过。
+    说不准就是这几个的（没配 again、太多、没跑完）是空的。"""
+    return store.read_json(_bad(project, wt, name, next(k for k, v in LABEL.items() if v == label), job)) or {}
+
+
+def _left(project: Path, wt: Path, name: str, kind: str, job: str) -> dict:
+    """这一步没过时留下的：跑到了哪些类、没过的是哪几个用例。和没过的输出一起记，直接给上次的输出时放回去。"""
+    return {"ran": store.read_json(_ran(project, wt, name, kind, job)) or [], "bad": store.read_json(_bad(project, wt, name, kind, job)) or {}}
 
 
 def _call(project: Path, wt: Path, cfg: dict, name: str, step: str, job: str, more: dict, **lane_how) -> tuple[int, str, dict[str, str], dict]:
@@ -680,7 +704,9 @@ def _again(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, f
             break
         if code in (None, 0, *KILLED) or "failed" not in cases.values():       # 没跑成、名字对不上：说明不了是测试没过
             return None
-        if same := _same(cfg, last.get("faults") or {}, _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], since)):
+        faults = _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], since)
+        store.write_json(_bad(project, wt, name, kind, job), {"faults": faults, "alone": True} if set(bad) <= set(cases) else {})
+        if same := _same(cfg, last.get("faults") or {}, faults):
             break
     told = f"{AGAIN}（{len(bad)} 个）：{'、'.join(bad[:10])}\n" + ("和上次报的错一模一样，是真问题，不是偶发\n" if same else "") + text
     every = {**{k: v for k, v in before.items() if v != "failed"}, **cases}
@@ -691,6 +717,18 @@ def _again(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, f
         if baseline and kind == "test":
             store.write_json(_baseline(project, name), every)
     return ok, told
+
+
+def recheck(project: Path, wt: Path, cfg: dict, name: str, cases: list[str], job: str) -> dict[str, str] | None:
+    """在这个工作间里只跑这几个用例，返回没过的各报了什么；没跑成、像是机器忙或环境问题的说明不了，返回 None。只记账，不算通过。"""
+    listing, since = store.state(project) / "logs" / f"again-{name}-{job or 'manual'}-{wt.name}.tests", time.time()
+    store.write_text(listing, "".join(f"{c}\n" for c in cases))
+    code, _, seen, row = _call(project, wt, cfg, name, "again", job, {"FACTORY_TESTS": str(listing)}, heavy=True)
+    faults = _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], since)
+    records.add(project, ok=code == 0, cases=len(cases), worktree=wt.name, **row)
+    if code in (None, *KILLED) or (code != 0) != ("failed" in seen.values()) or any(BUSY.search(f) or _interrupted(cfg, 1, f) for f in faults.values()):
+        return None
+    return faults
 
 
 def _before(project: Path, name: str, kind: str, job: str, fp: str) -> tuple[Path, dict]:
@@ -775,6 +813,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     said, before = _before(project, name, kind, job, fp)
     if before.get("final"):
         store.write_json(_ran(project, wt, name, kind, job), before.get("ran") or [])
+        store.write_json(_bad(project, wt, name, kind, job), before.get("bad") or {})
         return False, before["text"], True, False
     asked, retry = retry, retry or bool(before)
     if retry and (done := _again(project, wt, cfg, name, kind, job, fp, allow, heavy, baseline)) is not None:
@@ -783,7 +822,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
             if before and not asked:
                 records.add(project, step="flaky", module=name, kind=kind, job=job)
         else:
-            store.write_json(said, {"final": True, "text": done[1], "ran": store.read_json(_ran(project, wt, name, kind, job)) or []})
+            store.write_json(said, {"final": True, "text": done[1], **_left(project, wt, name, kind, job)})
         return *done, False, False
     queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
     log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
@@ -817,5 +856,5 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     else:
         shutil.copy(log, failed)
         if not timed_out and code != 0:     # 命令过了、只是用例比原来少的不记：工单补写了要改的旧测试，再验就过
-            store.write_json(said, {"final": retry or light, "text": text, "ran": store.read_json(_ran(project, wt, name, kind, job)) or []})
+            store.write_json(said, {"final": retry or light, "text": text, **_left(project, wt, name, kind, job)})
     return ok, text, False, timed_out

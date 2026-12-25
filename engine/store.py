@@ -157,7 +157,7 @@ def tidy(project: Path) -> None:
                 f.unlink(missing_ok=True)
 
 
-KINDS = ("requirements", "batches", "jobs", "questions")
+KINDS = ("requirements", "batches", "jobs", "questions", "checkups")
 
 
 def broken(project: Path) -> list[Path]:

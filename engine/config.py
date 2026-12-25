@@ -54,12 +54,19 @@ def committed(project: Path) -> dict:
     return cfg
 
 
+def unlisted(text: str, fresh: str) -> str:
+    """fresh（需求新加的模块段）里 factory.toml 还没有的那些段：已经写进去的不再接一遍，同名的段写两次就读不通了。"""
+    known = set(tomllib.loads(text).get("modules", {}))
+    parts = re.split(r"(?m)^(?=[ \t]*\[\s*modules\s*\.)", fresh)
+    return "".join(p for p in parts if set(tomllib.loads(p).get("modules", {})) - known)
+
+
 def load(root: Path, fresh: str = "") -> dict:
     """读工作间（或测试里给的目录）里的配置。模块目录写错（不存在）的报出来：不然它的文件全变成不属于模块的，每批都问要不要验全部。
     fresh 是需求确认时同意新加、还没写进 factory.toml 的模块：目录已经建出来的算上，写它的那张工单当场就验得到。"""
     text = (Path(root) / "factory.toml").read_text(encoding="utf-8")
     cfg = parse(text)
-    if fresh and set(tomllib.loads(fresh).get("modules", {})) - set(cfg["modules"]):
+    if fresh := unlisted(text, fresh):
         known, cfg = set(cfg["modules"]), parse(text + "\n" + fresh)
         gone = {n for n, m in cfg["modules"].items() if n not in known and not (Path(root) / m["path"]).is_dir()}
         cfg["modules"] = {n: {**m, "deps": [d for d in m["deps"] if d not in gone]} for n, m in cfg["modules"].items() if n not in gone}
