@@ -517,8 +517,57 @@ def _order_flaws(bid: str, old: list[dict], given: list[dict]) -> list[str]:
     return out + ([f"这几张互相等，做不下去：{'、'.join(sorted(left))}"] if (left := set(order) - done) else [])
 
 
+def _idle(b: dict | None) -> bool:
+    """还没开工、也没有别的设计要改它：落实决定时可以一并改。"""
+    return bool(b) and b["state"] in ("waiting", "ready") and all(t["status"] == "todo" for t in b["tickets"]) and not b.get("revising") and not b.get("pending_change")
+
+
+def _merge(b: dict, given: list[dict]) -> None:
+    """把架构给的改后的和新增的工单并进这一批。"""
+    order = _order(b["id"], b["tickets"], given)
+    for t in b["tickets"]:
+        change = next((x for x in given if x.get("id") == t["id"]), None)
+        if change:
+            t.update({k: change[k] for k in ("title", "role", "acceptance", "allowed_paths", "assertions", "provides") if k in change}, out_of_scope=change.get("out_of_scope", t.get("out_of_scope")) or [])
+    b["tickets"] += _tickets(b["id"], [{**t, "depends_on": []} for t in given if not t.get("id")], len(b["tickets"]))
+    for t in b["tickets"]:
+        t["depends_on"] = order[t["id"]]
+
+
+def _given_flaws(job, b: dict, given: list, where: str = "") -> list[str]:
+    """给一批的工单：各项齐全，只改没做的，先后成立。"""
+    current = {t["id"]: t for t in b["tickets"]}
+    out = [f for n, t in enumerate(given) for f in ticket_flaws(job, {**current.get(t.get("id"), {}), **t} if isinstance(t, dict) else t, f"{where}第 {n} 张工单", b.get("requirement", ""))]
+    out += [f"{t['id']} 不是{where}没做的工单：已做完的不能改，要改就补一张新的" for t in given
+            if isinstance(t, dict) and t.get("id") and (t["id"] not in current or current[t["id"]]["status"] == "done")]
+    return out or _order_flaws(b["id"], b["tickets"], given)
+
+
+def _others_flaws(job, own: dict, d: dict) -> list[str]:
+    """决定牵动的别的批次、和批次之间等谁：只许改同一条需求里还没开工的；等的批次要存在，不能互相等。"""
+    known = {b["id"]: b for b in store.every(job.project, "batches") if b["state"] != "withdrawn"}
+    others = d.get("others") or []
+    if not isinstance(others, list) or not all(isinstance(x, dict) and isinstance(x.get("tickets") or [], list) for x in others):
+        return ["others 是列表，每项写 batch，和要改的 tickets、depends"]
+    out, waits = [], {i: b.get("depends") or [] for i, b in known.items()}
+    for x in others:
+        b = known.get(x.get("batch"))
+        if x.get("batch") == own["id"] or not _idle(b) or not own.get("requirement") or b.get("requirement") != own["requirement"]:
+            out.append(f"others 只能改同一条需求里还没开工的别的批次：{x.get('batch')}")
+        else:
+            out += _given_flaws(job, b, x.get("tickets") or [], f"{b['id']} ")
+    for bid, x in [(own["id"], d), *((x.get("batch"), x) for x in others)]:
+        if "depends" in x and bid in known:
+            waits[bid] = x["depends"] if isinstance(x["depends"], list) else [None]
+            out += [f"{bid} 的 depends 只能写已有的别的批次号：{w}" for w in waits[bid] if w not in known or w == bid]
+    done: set[str] = set()
+    while not out and (more := {i for i, ds in waits.items() if i not in done and all(w in done or w not in waits for w in ds)}):
+        done |= more
+    return out or ([f"这几批互相等，做不下去：{'、'.join(sorted(left))}"] if (left := set(waits) - done) else [])
+
+
 def apply(job) -> None:
-    """用户答了一个要改东西的问题：没做的工单直接改，已做的补修正工单，契约要改的改设计文档。"""
+    """用户答了一个要改东西的问题：没做的工单直接改，已做的补修正工单，契约要改的改设计文档；决定牵动的别的没开工的批次、批次先后一并改。"""
     project, bid = job.project, job.target
     batch = store.load(project, "batches", bid)
     q = store.load(project, "questions", batch["pending_change"])
@@ -529,17 +578,19 @@ def apply(job) -> None:
         tickets = d.get("tickets") if isinstance(d.get("tickets"), list) else None
         if tickets is None:
             return ["tickets 是列表"]
-        out = [f for n, t in enumerate(tickets) for f in ticket_flaws(job, whole(t), f"第 {n} 张工单", batch.get("requirement", ""))]
-        out += [f"{t['id']} 不是没做的工单：已做完的不能改，要改就补一张新的" for t in tickets
-                if isinstance(t, dict) and t.get("id") and (t["id"] not in current or current[t["id"]]["status"] == "done")]
-        return (out or _order_flaws(bid, batch["tickets"], tickets)) + [f"只许改 factory/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("factory/design/")]
+        return _given_flaws(job, batch, tickets) + _others_flaws(job, batch, d) + [f"只许改 factory/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("factory/design/")]
 
+    idle = [b for b in store.every(project, "batches") if b["id"] != bid and _idle(b) and batch.get("requirement") and b.get("requirement") == batch["requirement"]]
     data, _, why = session.ask(job.wt, "\n\n".join([
         f"落实用户对批次 {bid} 的决定。", f"问题：{q['title']}\n{q['detail']}",
         f"用户选了：{q['options'][q['choice']]['label']}（{q['options'][q['choice']]['effect']}）" + (f"\n补充说明：{q['note']}" if q.get("note") else ""),
         f"契约：{batch.get('contract', '')}", questions.decided(batch),
         "批次现状：\n" + "\n".join(f"- {t['id']} {t['title']}：{'已做完' if t['status'] == 'done' else '没做'}"
-                                 + (f"，要等 {'、'.join(t['depends_on'])}" if t["status"] != "done" and t.get("depends_on") else "") for t in batch["tickets"])]),
+                                 + (f"，要等 {'、'.join(t['depends_on'])}" if t["status"] != "done" and t.get("depends_on") else "") for t in batch["tickets"]),
+        *(["同一条需求里还没开工的批次（决定牵动到它们的，写进 others 一并改；没牵动的不写）：\n" + "\n".join(
+            f"- {b['id']} {b['title']}，要等 {'、'.join(b.get('depends') or []) or '无'}\n" + "\n".join(
+                f"  - {t['id']} {t['title']}；只许改 {'、'.join(t['allowed_paths'])}" + (f"；要等 {'、'.join(t['depends_on'])}" if t.get("depends_on") else "") for t in b["tickets"])
+            for b in idle)] if idle else [])]),
         check=flaws, advise=lambda d: f"{tip}\n\n按同样的格式重新给出完整的结论。" if d["tickets"] and (tip := missed(job, [*batch["tickets"], *map(whole, d["tickets"])])) else "", skill="architect", models=job.cfg["models"], tools=session.READ_ONLY + ["Edit", "Write"], limit=records.limit(project, "apply"),
         env={"FACTORY_PROJECT": str(project), "FACTORY_BATCH": bid}, log=store.state(project) / "logs" / f"{bid}-apply-{job.id}.log",
         beat=lambda doing, **more: job.beat(f"落实决定 {doing}", **more), waited=job.waited,
@@ -550,16 +601,19 @@ def apply(job) -> None:
     if git.changed(job.wt):
         git.commit(job.wt, f"{bid}: 落实决定 {q['id']}", set(git.changed(job.wt)))
 
+    for x in data.get("others") or []:
+        def other(b: dict) -> None:
+            if _idle(b):
+                _merge(b, x.get("tickets") or [])
+                b.update(state="waiting", depends=x.get("depends", b.get("depends") or []), told=[*b.get("told", []), q["id"]])
+        if q["id"] not in store.load(project, "batches", x["batch"]).get("told", []) and q["id"] not in store.change(project, "batches", x["batch"], other).get("told", []):
+            raise questions.Stuck(f"{bid} 的决定要一并改的批次 {x['batch']} 刚刚开工了：重试会重新落实")
+
     def edit(b: dict) -> None:
-        new, order = [t for t in data["tickets"] if not t.get("id")], _order(bid, b["tickets"], data["tickets"])
-        for t in b["tickets"]:
-            change = next((x for x in data["tickets"] if x.get("id") == t["id"]), None)
-            if change:
-                t.update({k: change[k] for k in ("title", "role", "acceptance", "allowed_paths", "assertions", "provides") if k in change}, out_of_scope=change.get("out_of_scope") or [])
-        b["tickets"] += _tickets(bid, [{**t, "depends_on": []} for t in new], len(b["tickets"]))
-        for t in b["tickets"]:
-            t["depends_on"] = order[t["id"]]
+        _merge(b, data["tickets"])
         b.pop("pending_change")
         b.get("review", {}).pop("passed", None)
         b.update(state="ready", note="", ready_at=time.time())
+        if "depends" in data:       # 要多等的批次合入了再开工，到时候由调度放开
+            b.update(state="waiting", depends=data["depends"])
     store.change(project, "batches", bid, edit)

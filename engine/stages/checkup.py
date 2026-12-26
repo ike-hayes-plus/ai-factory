@@ -16,7 +16,7 @@ import watchdog
 
 EVERY = 5 * 60          # 隔多久看一遍，秒。只读记录，不开会话
 QUIET = 45 * 60         # 一张工单这么久没有一步做成（排队不算），派会话去查，秒
-IDLE = 10 * 60          # 后面没有排着的需求、或互相等住了，持续这么久才提醒，秒
+IDLE = 10 * 60          # 后面没有排着的需求、互相等住了、或等着没人动的需求，持续这么久才提醒，秒
 AHEAD = 6               # 剩下的活粗估不到这么多小时、后面又没有需求，就提前提醒
 WASTED = 10 * 60        # 一天里同样的内容重跑，合起来超过这么久才提醒，秒
 MOST = 8                # 一个项目 24 小时里最多派几次会话：防的是体检自己一直花钱
@@ -54,6 +54,15 @@ def _supply(project: Path, jobs: list[dict]) -> dict[str, str]:
     return {"dead": f"没有活能做，也没有问题在等你，剩下的 {len(batches)} 批互相等住了：{'；'.join(stuck[:5])}"}
 
 
+def _held(project: Path) -> dict[str, str]:
+    """已经确认的需求，等的那条自己还没确认、停下了或撤回了：它不会自己开工，要说出来。等的那条在往前走的不算。"""
+    reqs = {r["id"]: r for r in store.every(project, "requirements")}
+    why = {"pending": "还没确认", "held": "停下了", "withdrawn": "撤回了"}
+    return {f"held {r['id']} {d}": f"{r['id']}（{r.get('title', '')}）确认了却开不了工：它在等 {d}（{reqs[d].get('title', '')}），而 {d} {why[reqs[d]['state']]}。"
+                                   f"不是真要用到 {d} 的成果的，去掉这个等待；要用到的，先把 {d} 定下来"
+            for r in reqs.values() if r["state"] == "confirmed" for d in r.get("depends", []) if d in reqs and reqs[d]["state"] in why}
+
+
 def _slow(rows: list[dict]) -> dict[str, str]:
     """同一项检查一次次跑到时限被停掉，之后也没跑成过的。"""
     late: Counter = Counter()
@@ -89,9 +98,9 @@ def look(project: Path) -> None:
         return
     jobs = [j for j in store.every(project, "jobs") if j["state"] in ("queued", "running")]
     lately = [r for r in records.rows(project)[-20000:] if r.get("at") and _ago(r) < 2 * 86400]
-    seen = {**_supply(project, jobs), **_slow(lately), **_repeated(lately), **_roots(project)}
+    seen = {**_supply(project, jobs), **_held(project), **_slow(lately), **_repeated(lately), **_roots(project)}
     since = {k: last.get("since", {}).get(k, time.time()) for k in seen}
-    notes = {k: text for k, text in seen.items() if k not in ("idle", "dead", "empty") or time.time() - since[k] >= IDLE}
+    notes = {k: text for k, text in seen.items() if k.split()[0] not in ("idle", "dead", "empty", "held") or time.time() - since[k] >= IDLE}
     for k in notes.keys() - (last.get("notes") or {}).keys():
         records.add(project, step="checkup", sign=k, said=notes[k], seconds=0)
     store.write_json(f, {"at": time.time(), "since": since, "notes": notes})

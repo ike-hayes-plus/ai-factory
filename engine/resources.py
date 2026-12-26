@@ -1,5 +1,6 @@
 """读内存、限流记录，算同时能跑几条线；构建通道看的处理器空闲也在这里读（规格 5.5，结构 7.3）。全机共用一个数。"""
 import ctypes
+import functools
 import os
 import subprocess
 import sys
@@ -22,6 +23,16 @@ def free_percent() -> int:
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.split()
         return int(out[1]) if out[0] == "1" else 0
     except (OSError, ValueError, IndexError):
+        return 0
+
+
+@functools.cache
+def container_memory() -> float:
+    """测试的容器一共能用多少内存（GB）：Docker 报的总量留一成给它自己。没装、没开的返回 0。"""
+    try:
+        out = subprocess.run(["docker", "info", "--format", "{{.MemTotal}}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=20).stdout
+        return int(out) / 2 ** 30 * 0.9
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return 0
 
 

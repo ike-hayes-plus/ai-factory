@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import traceback
+from datetime import date
 from pathlib import Path
 
 import build
@@ -204,6 +205,18 @@ def _check(job: Job) -> tuple[bool, str]:
     return _on_requirement(job, "checking", "checking", lambda: _in_worktree(job, stage))
 
 
+SWEEP = 7           # 隔几天把合入前验过的模块也一起再验一遍
+
+
+def sweeping(cfg: dict, last: dict) -> bool:
+    """这回每日检查要不要把合入前验过的模块也再验一遍。没有模块标 daily 的项目每天都验；标了的，平时只跑标了的，隔 SWEEP 天、
+    或用户要完整验时才全验。按日子算，不按钟点：一回做得久，下一回也不往后拖一天。"""
+    if last.get("whole") or not any(m["daily"] for m in cfg["modules"].values()):
+        return True
+    done = (last.get("swept_at") or last.get("whole_at") or "")[:10]
+    return not done or (date.today() - date.fromisoformat(done)).days >= SWEEP
+
+
 def _daily(job: Job) -> tuple[bool, str]:
     """每日检查（规格 5.3）：没过的替用户提一条需求去修，进待确认池，用户确认了才做。上一条还没修完的不重复提，
     正在修的模块这回不跑测试，修完当天补验（scheduler._daily_due）。用户要求完整验的，全部都跑。"""
@@ -216,11 +229,14 @@ def _daily(job: Job) -> tuple[bool, str]:
     try:
         # 上次通过以后，用的别的项目装出过新构件的：用它的模块都要验（指纹里有构件版本，没真变的照样跳过）
         changed = {u["name"] for u in config.used(project, job.cfg) if u["stamp"] != (last.get("ok_used") or {}).get(u["name"], u["stamp"])}
+        sweep = sweeping(job.cfg, last)
         asked = last.pop("whole", "")
         whole = bool(asked)       # 用户要完整验一遍：从空的开始比，就是全部文件
-        since = git.sh(job.wt, "hash-object", "-t", "tree", "/dev/null")[1] if whole else last.get("ok_head") or last["head"]
+        ok_head = last.get("ok_head") or last["head"]
+        swept = {"swept_head": last.get("swept_head") or ok_head, "swept_ok_at": last.get("swept_ok_at") or last.get("ok_at", "")}      # 上回全验通过到哪：平时那几天的通过不算
+        since = git.sh(job.wt, "hash-object", "-t", "tree", "/dev/null")[1] if whole else swept["swept_head"] if sweep else ok_head
         ok, text, bad, waiting = gate.everything(project, job.wt, since, whole or last.get("wide"), job.id, changed, again=last.get("bad") or (),
-                                                 fixing=frozenset() if whole else requirement.fixing(project))
+                                                 fixing=frozenset() if whole else requirement.fixing(project), sweep=sweep)
     except Exception as error:      # noqa: BLE001
         stuck = _unexpected(job, error)
         if stuck.draft:     # 要不要验全部模块：答案记进 daily.json，下回检查按它定
@@ -232,7 +248,7 @@ def _daily(job: Job) -> tuple[bool, str]:
     if bad:
         came: dict[str, list[str]] = {}         # 来历一样的模块写成一句
         for n in bad[:10]:
-            came.setdefault(_traced(job, n, last.get("ok_at", "")), []).append(n)
+            came.setdefault(_traced(job, n, swept["swept_ok_at"] if sweep else last.get("ok_at", "")), []).append(n)
         requirement.mend(project, bad, "".join(f"\n\n{'、'.join(names)}：{said}" for said, names in came.items()) + f"\n\n每日检查查出来的。各模块的报错：\n\n{gate.clip(text)}", again=True)
     notes = [n for n in (_drift(job), _idle(job), _long_rules(job), _stale_notes(job), _unseen(job), records.late(project)) if n]
     used = {u["name"]: u["stamp"] for u in config.used(project, job.cfg)}
@@ -241,6 +257,7 @@ def _daily(job: Job) -> tuple[bool, str]:
         if d.get("whole") == asked:         # 检查期间用户又要求完整验一遍的，留着下回做
             d.pop("whole", None)
         d.pop("wide", None)                 # 用户的决定只管这一回
+        d.update({**swept, **({"swept_at": store.now()} if sweep else {}), **({"swept_head": head, "swept_ok_at": store.now()} if sweep and ok else {})})
         d.update({"head": head, "ok": ok, "bad": [*bad, *(n for n in waiting if n not in bad)], "waiting": waiting, "used": used, "notes": notes, **({"whole_at": store.now()} if whole else {}),
                   **({"ok_at": store.now(), "ok_head": head, "ok_used": used} if ok else {})})
     store.update(f, edit)

@@ -370,7 +370,12 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(sum(r["step"] == "checkup" for r in records.rows(self.repo)), 1)
         self.requirement("pending")                                                 # 后面有活了
         self.assertEqual(look(), {})
+        store.save(self.repo, "requirements", "R-002", {"id": "R-002", "state": "confirmed", "title": "加表", "depends": ["R-001"]})
+        look()                                                                      # 确认了的在等没确认的：不会自己开工
+        self.assertIn("R-002（加表）确认了却开不了工：它在等 R-001", look()["held R-002 R-001"])
         store.change(self.repo, "requirements", "R-001", {"state": "running"})
+        self.assertEqual(look(), {})
+        store.change(self.repo, "requirements", "R-002", {"state": "withdrawn"})
         store.change(self.repo, "batches", "B1", {"state": "withdrawn"})
         look()
         self.assertIn("B2 在等 B1", look()["dead"])
@@ -688,6 +693,28 @@ class FactoryTest(unittest.TestCase):
         self.run_kind("apply", "B1")
         b = store.load(self.repo, "batches", "B1")
         self.assertEqual((b["state"], [t["title"] for t in b["tickets"]], "pending_change" in b), ("ready", ["改过的", "写列表"], False))
+
+    def test_apply_changes_other_batches(self):
+        """决定牵动别的批次的一并改：没开工的批次补工单、改先后，自己改成多等一批的先不开工；开了工的、别的需求的、互相等的不收。"""
+        q = {"title": "t", "detail": "d", "options": [{"label": "挪到另一批", "effect": "e", "change": True}], "recommend": 0, "basis": "模型自己的判断",
+             "reason": "r", "cost": "c", "reversible": True, "costs_money": False, "business": False}
+        self.batch(ticket("B1-T1"), requirement="R-001", architect_script=[self.say({"tickets": [], "depends": ["B2"], "others": [
+            {"batch": "B2", "tickets": [{**self.TICKET, "depends_on": []}, {"id": "B2-T1", "depends_on": [0]}]}]})])
+        other = lambda bid, **more: store.save(self.repo, "batches", bid, {"id": bid, "title": bid, "state": "waiting", "requirement": "R-001", "tickets": [ticket(f"{bid}-T1")], **more})
+        other("B2"), other("B3", state="running"), other("B4", requirement="R-002"), other("B5", depends=["B1"])
+        store.change(self.repo, "batches", "B1", {"state": "held"})
+        questions.answer(self.repo, questions.ask(self.repo, q, batch="B1"), 0)
+        self.run_kind("apply", "B1")
+        b1, b2 = (store.load(self.repo, "batches", i) for i in ("B1", "B2"))
+        self.assertEqual((b1["state"], b1["depends"], "pending_change" in b1), ("waiting", ["B2"], False))
+        self.assertEqual([(t["id"], t["depends_on"]) for t in b2["tickets"]], [("B2-T1", ["B2-T2"]), ("B2-T2", [])])
+        here = SimpleNamespace(project=self.repo, wt=self.repo, cfg=config.load(self.repo), target="B1")
+        flaws = lambda d: "".join(design._others_flaws(here, b1, d))
+        self.assertEqual(flaws({"depends": ["B2"]}), "")
+        self.assertIn("B3", flaws({"others": [{"batch": "B3"}]}))
+        self.assertIn("B4", flaws({"others": [{"batch": "B4"}]}))
+        self.assertIn("B9", flaws({"depends": ["B9"]}))
+        self.assertIn("互相等", flaws({"depends": ["B5"]}))
 
     def test_fix_first(self):
         """选了“先另做一个修复”的：自动提成一条需求，批次等它交付再放开；断了重来不重复提；撤回了也放开；写编号的等已有的那条。"""
@@ -1220,6 +1247,10 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(len(lost()), 4)            # 只在工作区里删了、主分支上还有：照样算少
         git(self.repo, "commit", "-qam", "正当地去掉一个")
         self.assertEqual(lost(), ["x.ATest#keeps", "x.ATest#made up"])      # 名字从没在源码里出现过的认不出，照样拦
+        (self.repo / "app/tests/BTest.java").write_text("void leaves() {}\nvoid keeps() {}\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "另一个测试类里有同名的用例")
+        self.assertEqual(lost(), ["x.ATest#keeps", "x.ATest#made up"])      # 只看它自己的测试文件：别处同名的不算它还在
 
     def test_tidy_state(self):
         """一天收拾一次：结束了一周的作业挪进归档，调度只读在用的；报表照样找得到；编号不撞。旧日志删掉。"""
@@ -1336,9 +1367,9 @@ class FactoryTest(unittest.TestCase):
             self.assertEqual(([n for n, k in plan if k == "build"], feeding), (want, {"a", "c", "e"}))
 
     def test_lint_together(self):
-        """静态检查也能几个模块合成一次调用，照样不排构建通道；没过的说得出是哪个，别的逐个再查。"""
+        """静态检查也能几个模块合成一次调用，照样不排构建通道；没过的说得出是哪个，别的去掉它再合着查一次。"""
         lint = 'lint = \'echo "$FACTORY_MODULE" >> "$BOX/lints"\'\n'
-        self.configure('main = "main"\n[together]\nlint = \'echo "$FACTORY_MODULES" >> "$BOX/many"; echo "$FACTORY_FINGERPRINTS" > "$BOX/fps"; ! grep -q 坏 b/f || { echo FACTORY-FAILED b; exit 1; }\'\n'
+        self.configure('main = "main"\n[together]\nlint = \'echo "$FACTORY_MODULES" >> "$BOX/many"; echo "$FACTORY_FINGERPRINTS" > "$BOX/fps"; for m in $FACTORY_MODULES; do ! grep -q 坏 $m/f || { echo "FACTORY-FAILED $m"; exit 1; }; done\'\n'
                        + "".join(f'[modules.{n}]\npath = "{n}"\ntest = "true"\n{lint}' for n in "abc"), **{f"{n}/f": "1\n" for n in "abc"})
         engine_git.hide_state(self.repo)
         files = {f"{n}/f" for n in "abc"}
@@ -1352,7 +1383,28 @@ class FactoryTest(unittest.TestCase):
         ok, text = gate.check(self.repo, self.repo, files)
         self.assertFalse(ok)
         self.assertIn("[b 静态检查] 没过", text)
-        self.assertEqual((self.lines("many"), self.lines("lints")), (["a b c", "a b c"], ["a", "c"]))
+        self.assertEqual((self.lines("many"), self.lines("lints")), (["a b c", "a b c", "a c"], []))
+
+    def test_together_again_without_the_failed(self):
+        """合着跑有没过的：去掉它和等着它的，其余的再合着跑，不逐个跑；每回都有新的没过，最多合着跑 TOGETHER 回，剩下的才逐个跑。"""
+        names, deps = "abcdef", {"c": ["b"]}
+        self.configure('main = "main"\n[together]\ntest = \'echo "$FACTORY_MODULES" >> "$BOX/many"; for m in $FACTORY_MODULES; do grep -q 坏 $m/f && { echo "FACTORY-FAILED $m"; exit 1; }; done; true\'\n'
+                       + "".join(f'[modules.{n}]\npath = "{n}"\ndeps = {json.dumps(deps.get(n, []))}\ntest = \'echo "$FACTORY_MODULE" >> "$BOX/ones"; ! grep -q 坏 f\'\n' for n in names), **{f"{n}/f": "1\n" for n in names})
+        engine_git.hide_state(self.repo)
+        def run(bad):
+            for n in names:
+                (self.repo / n / "f").write_text(f"{bad} 坏\n" if n in bad else f"好 {bad}\n")
+            for f in ("many", "ones"):
+                (self.box / f).unlink(missing_ok=True)
+            return gate.check(self.repo, self.repo, {f"{n}/f" for n in names}, whole=True)
+        ok, text = run("b")
+        self.assertEqual((ok, self.lines("many")), (False, ["a b c d e f", "a d e f"]))
+        self.assertEqual(set(self.lines("ones")), {"b"})        # 没过的那个原样重跑一次，看是不是不稳定
+        self.assertIn("[c 测试] b " + gate.UNTRIED, text)
+        ok, text = run("abde")
+        self.assertEqual((ok, len(self.lines("many"))), (False, gate.TOGETHER))
+        self.assertTrue(all(f"[{n} 测试] 没过" in text for n in "abde"))
+        self.assertIn("f", self.lines("ones"))
 
     def test_together_leaves_own_command(self):
         """没用 [defaults] 的命令、自己另写了一条的模块（后端项目里的前端）不塞进合并调用，单独跑；夹在中间也不隔断别的，依赖它的等它跑完。"""
@@ -1771,6 +1823,34 @@ class FactoryTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("还是错", text)
         self.assertEqual((self.lines("runs"), self.lines("again")), (["run"], ["BTest#a"] * 2))
+
+    def test_rerun_missing_cases_are_reported(self):
+        """只重跑没过的时，有的没跑到（前一组没过，后一组就不跑了）：不算过了，连同上次报的错一起交出去，不能只说跑到的那几个。"""
+        bad = lambda name, said: f'<testcase classname="{name}" name="a"><failure message="{said}"/></testcase>'
+        (self.box / "two.xml").write_text(f'<testsuite>{bad("ATest", "第 3 行写错了")}{bad("BTest", "漏了登记")}</testsuite>')
+        (self.box / "first.xml").write_text(f'<testsuite>{bad("ATest", "第 3 行写错了")}</testsuite>')
+        self.partly("cp $BOX/first.xml out/r.xml; echo 还是错; false", "cp $BOX/two.xml out/r.xml")
+        ok, text = gate.check(self.repo, self.repo, {"app/src/list.txt"}, whole=True)
+        self.assertFalse(ok)
+        self.assertEqual(len(self.lines("runs")), 1)
+        self.assertIn("没跑到、仍算没过的（1 个）", text)
+        self.assertIn("BTest#a：漏了登记", text)
+
+    def test_partial_run_still_failing(self):
+        """没说都跑完了、报告里有几个没过：先只重跑这几个，还报同样的错就交出去修，不整套重跑；和主分支比时不当成只差这几个。
+        输出里带着连不上这类字样的也一样：测试进程自己跑完了，那几行可能只是收尾时打的。"""
+        report = '<testsuite><testcase classname="ATest" name="a"/><testcase classname="BTest" name="a"><failure message="第 3 行写错了"/></testcase></testsuite>'
+        (self.box / "same.xml").write_text(report)
+        self.partly("cp $BOX/same.xml out/r.xml; echo 还是错; false", "cp $BOX/same.xml out/r.xml", last="echo 前面就停了")
+        cfg = config.load(self.repo)
+        ran = lambda **more: build.run(self.repo, self.repo, cfg, "app", "test", "J-1", **more)
+        self.assertFalse(ran()[0])
+        self.assertEqual(build.bad(self.repo, self.repo, "app", build.LABEL["test"], "J-1"), {})
+        ok, text = ran(retry=True)[:2]
+        self.assertFalse(ok)
+        self.assertIn("可能还有没跑到的", text)
+        self.assertEqual((len(self.lines("runs")), len(self.lines("again"))), (1, 1))
+        self.assertEqual(build.bad(self.repo, self.repo, "app", build.LABEL["test"], "J-1"), {})
 
     def test_same_error_twice_is_real(self):
         """连着两次报一模一样的错：是真问题，不等独占再跑，直接交出去修。错变了的、超时、连不上、测试进程被停掉的，照旧独占再跑一次。"""
@@ -2212,6 +2292,144 @@ class FactoryTest(unittest.TestCase):
         for t in threads:
             t.join(10)
         self.assertEqual(entered, ["短的", "长的", "来得太晚的短的"])
+
+    def test_build_queue_backfill(self):
+        """要独自跑的在等别人跑完时：赶得及在那之前跑完的先放进去，哪怕它前面还排着赶不及的；赶不及的、说不准要多久的照旧等。"""
+        free, resources.free_percent = resources.free_percent, lambda: 50
+        self.addCleanup(lambda: setattr(resources, "free_percent", free))
+        idle, resources.idle_percent = resources.idle_percent, lambda: 90
+        self.addCleanup(lambda: setattr(resources, "idle_percent", idle))
+        lanes, channels.BUILD_LANES = channels.BUILD_LANES, 3
+        self.addCleanup(lambda: setattr(channels, "BUILD_LANES", lanes))
+        entered, queue, stop = [], store.HOME / "channels/queue/build", threading.Event()
+
+        def enter(tag: str, hold: threading.Event | None = None, waits: bool = True, **how) -> threading.Thread:
+            def body() -> None:
+                with channels.build(self.repo, **how):
+                    entered.append(tag)
+                    if hold:
+                        hold.wait(20)
+            before = len(list(queue.glob("*.json")))
+            t = threading.Thread(target=body, daemon=True)
+            t.start()
+            until(lambda: len(list(queue.glob("*.json"))) == before + 1 if waits else tag in entered)
+            return t
+
+        threads = [enter("在跑的", stop, waits=False, seconds=600), enter("独自跑的", alone=True)]
+        until(lambda: any(channels.SPARE in f.read_text() for f in queue.glob("*.json")))
+        threads += [enter("太长的", seconds=2000), enter("说不准的", seconds=0)]
+        threads.append(enter("短的", waits=False, seconds=30))
+        self.assertEqual(entered, ["在跑的", "短的"])
+        stop.set()
+        for t in threads:
+            t.join(20)
+        self.assertEqual((sorted(entered[2:]), len(entered)), (sorted(["独自跑的", "太长的", "说不准的"]), 5))
+
+    def test_build_queue_container_memory(self):
+        """容器的内存放不下就等：不起容器的照进，赶得及在腾出来之前跑完、又放得下的先进；没有别的容器在跑时，一个就超的也让它跑。"""
+        for name, value in (("free_percent", lambda: 50), ("idle_percent", lambda: 90), ("container_memory", lambda: 7.0)):
+            self.addCleanup(setattr, resources, name, getattr(resources, name))
+            setattr(resources, name, value)
+        self.addCleanup(setattr, channels, "BUILD_LANES", channels.BUILD_LANES)
+        channels.BUILD_LANES = 4
+        entered, queue = [], store.HOME / "channels/queue/build"
+
+        def enter(tag: str, hold: threading.Event | None = None, waits: bool = False, **how) -> threading.Thread:
+            def body() -> None:
+                with channels.build(self.repo, **how):
+                    entered.append(tag)
+                    if hold:
+                        hold.wait(20)
+            t = threading.Thread(target=body, daemon=True)
+            t.start()
+            until(lambda: any(channels.CROWDED in f.read_text() for f in queue.glob("*.json")) if waits else tag in entered)
+            return t
+
+        first, big = threading.Event(), threading.Event()
+        threads = [enter("占 4G 的", first, seconds=600, memory=4), enter("要 9G 的", big, waits=True, seconds=1, memory=9)]
+        threads += [enter("不起容器的", seconds=900), enter("短的", seconds=30, memory=2)]
+        self.assertEqual(entered, ["占 4G 的", "不起容器的", "短的"])
+        first.set()
+        until(lambda: "要 9G 的" in entered)
+        late = enter("后来的", waits=True, seconds=5, memory=2)
+        self.assertNotIn("后来的", entered)
+        big.set()
+        for t in [*threads, late]:
+            t.join(20)
+        self.assertEqual(entered[3:], ["要 9G 的", "后来的"])
+
+    def test_build_queue_backfills_what_delays_nobody(self):
+        """前面在等容器内存的：等到它放得下时还在跑、但内存照样放得下两个的先进，会占掉它那份的等着；
+        排在它后面也要起容器的，不挡不起容器的。"""
+        for name, value in (("free_percent", lambda: 50), ("idle_percent", lambda: 90), ("container_memory", lambda: 7.0)):
+            self.addCleanup(setattr, resources, name, getattr(resources, name))
+            setattr(resources, name, value)
+        self.addCleanup(setattr, channels, "BUILD_LANES", channels.BUILD_LANES)
+        channels.BUILD_LANES = 4
+        entered, queue, stop, small = [], store.HOME / "channels/queue/build", threading.Event(), threading.Event()
+
+        def enter(tag: str, hold: threading.Event | None = None, waiting: int = 0, **how) -> threading.Thread:
+            def body() -> None:
+                with channels.build(self.repo, **how):
+                    entered.append(tag)
+                    if hold:
+                        hold.wait(20)
+            t = threading.Thread(target=body, daemon=True)
+            t.start()
+            until(lambda: len(list(queue.glob("*.json"))) == waiting if waiting else tag in entered)
+            return t
+
+        threads = [enter("占 4G 的", stop, seconds=300, memory=4), enter("要 5.5G 的", waiting=1, seconds=400, memory=5.5)]
+        until(lambda: any(channels.CROWDED in f.read_text() for f in queue.glob("*.json")))
+        threads.append(enter("会耽误它的", waiting=2, seconds=700, memory=2))
+        threads += [enter("不起容器的", seconds=800), enter("不耽误它的", small, seconds=900, memory=1.5)]
+        time.sleep(channels.POLL * 3)
+        self.assertEqual(entered, ["占 4G 的", "不起容器的", "不耽误它的"])
+        stop.set()
+        until(lambda: "要 5.5G 的" in entered)      # 小的还在跑，它照样按时进去
+        small.set()
+        for t in threads:
+            t.join(20)
+        self.assertEqual(entered[3:], ["要 5.5G 的", "会耽误它的"])
+
+    def test_build_queue_backfills_behind_overdue(self):
+        """在跑的过了预计时间还没完：短的照样先进，不跟着等容器内存的干等；比已经超的时间还长的不进。"""
+        for name, value in (("free_percent", lambda: 50), ("idle_percent", lambda: 90), ("container_memory", lambda: 7.0)):
+            self.addCleanup(setattr, resources, name, getattr(resources, name))
+            setattr(resources, name, value)
+        self.addCleanup(setattr, channels, "BUILD_LANES", channels.BUILD_LANES)
+        channels.BUILD_LANES = 4
+        entered, queue, stop = [], store.HOME / "channels/queue/build", threading.Event()
+
+        def enter(tag: str, hold: threading.Event | None = None, waiting: int = 0, **how) -> threading.Thread:
+            def body() -> None:
+                with channels.build(self.repo, **how):
+                    entered.append(tag)
+                    if hold:
+                        hold.wait(20)
+            t = threading.Thread(target=body, daemon=True)
+            t.start()
+            until(lambda: len(list(queue.glob("*.json"))) == waiting if waiting else tag in entered)
+            return t
+
+        threads = [enter("超时的", stop, seconds=300, memory=4)]
+        lane = next(p for p in (store.HOME / "channels").glob("build-*.until") if store.read_json(p))
+        store.write_json(lane, time.time() - 100)
+        threads.append(enter("等内存的", waiting=1, seconds=1, memory=6))
+        until(lambda: any(channels.CROWDED in f.read_text() for f in queue.glob("*.json")))
+        threads += [enter("长的", waiting=2, seconds=500, memory=2), enter("短的", seconds=50, memory=2)]
+        time.sleep(channels.POLL * 3)
+        self.assertEqual(entered, ["超时的", "短的"])
+        stop.set()
+        for t in threads:
+            t.join(20)
+        self.assertEqual(sorted(entered[2:]), sorted(["等内存的", "长的"]))
+
+    def test_container_memory_from_main(self):
+        """容器内存看主分支上写的，工作间里还是旧数也按新的算；构建和静态检查不起容器；主分支上还没有的模块看工作间的。"""
+        self.configure(TOML + "container_memory = 5\n")
+        old = {"modules": {"app": {"container_memory": 2.0}, "new": {"container_memory": 6.0}}}
+        self.assertEqual([build._containers(self.repo, old, *how) for how in ((["app"], "quick"), (["app"], "build"), (["app"], "lint"), (["app", "new"], "test"))], [5.0, 0, 0, 6.0])
 
     def test_lint_first_and_all_at_once(self):
         """静态检查先跑、不排构建通道，要验的模块一次查完报全；没过就不构建也不测。"""
@@ -2723,6 +2941,12 @@ class FactoryTest(unittest.TestCase):
         design.unreserve(self.repo, "R-002")                # 需求撤回、新设计不再改它：放开
         scheduler.tick(self.repo, 9)
         self.assertIn("B3", started)
+        # 答完了等落实决定的批次，也排在没开工的前面，哪怕有别的批次在等没开工的那个
+        store.change(self.repo, "batches", "B2", {"state": "held", "pending_change": "Q-1"})
+        store.save(self.repo, "batches", "B4", {"id": "B4", "state": "waiting", "tickets": [], "depends": ["B1"]})
+        started.clear()
+        scheduler.tick(self.repo, 1)
+        self.assertEqual(started, ["B2"])
 
     def test_flaky_rerun_once(self):
         """整批门禁的测试第一次没过、原样重跑通过：算过，记成不稳定，报表列出来；原样重跑不算白跑。工单门禁不重跑。"""
@@ -2975,6 +3199,38 @@ class FactoryTest(unittest.TestCase):
         (self.box / "bad-b").unlink()
         self.run_kind("daily", "d3")
         self.assertEqual((store.read_json(daily)["ok"], store.read_json(daily)["bad"]), (True, []))
+
+    def test_daily_sweeps_weekly(self):
+        """标了 daily 的项目：平时只跑标了的和上次没过的，满 7 天才把上回全验以后改到的都验一遍，平时的通过不顶替它；
+        主分支这几天没再变也补。一个都没标的照旧每天全验（别的用例在测）。"""
+        self.configure('main = "main"\n' + "".join(f'\n[modules.{m}]\npath = "{m}"\ndeps = {json.dumps(d)}\ntest = \'echo {m} >> "$BOX/ran"; test ! -e "$BOX/bad-{m}"\'\n{x}'
+                                                     for m, d, x in (("a", [], ""), ("b", [], ""), ("scan", ["a"], "daily = true\n"))), **{f"{m}/x.txt": "1\n" for m in ("a", "b", "scan")})
+        scheduler.tick(self.repo, 0)
+        daily, days = self.repo / ".factory/daily.json", lambda n: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - n * 86400))
+
+        def day(change: str = "", **state) -> list[str]:
+            if change:
+                (self.repo / change / "x.txt").write_text(f"{time.time()}\n")
+                git(self.repo, "commit", "-qam", f"改了 {change}")
+            (self.box / "ran").write_text("")
+            store.update(daily, lambda d: d.update({"date": "2000-01-01", **state}))
+            if scheduler._daily_due(self.repo):
+                self.run_kind("daily", "d")
+            return self.lines("ran")
+        self.assertEqual(day("a"), ["a", "scan"])                                       # 头一回全验
+        self.assertEqual(day("a"), ["scan"])                                            # 平时只跑标了的
+        self.assertEqual(day("b"), [])                                                  # 改动影响不到它的，不跑
+        self.assertEqual(store.read_json(daily)["ok"], True)
+        self.assertEqual(day(swept_at=days(6)), [])
+        self.assertEqual(day(swept_at=days(7)), ["a", "b"])                             # 主分支没再变：也把这几天改到的补验，平时的通过不算
+        (self.box / "bad-a").touch()
+        self.assertEqual(day("a", swept_at=days(7)), ["a", "a", "scan"])
+        self.assertEqual((day(change="b"), store.read_json(daily)["bad"]), (["a", "a"], ["a"]))         # 没过的平时也接着验
+        (self.box / "bad-a").unlink()
+        self.assertEqual((day(change="scan"), store.read_json(daily)["bad"]), (["a", "scan"], []))
+        self.assertEqual(day(swept_at=days(7)), ["b"])                                  # 全验没过那回以后改到的，下回全验还在
+        self.assertEqual(day(whole="现在", swept_at=days(1)), [])                       # 用户要全验：都验过同样的内容，跳过
+        self.assertEqual(store.read_json(daily)["swept_at"][:10], time.strftime("%Y-%m-%d"))
 
     def test_daily_waits_for_hour(self):
         """没到钟点不做每日检查，免得占着用户还在用的机器；到了才做。用户要求完整验的不等。钟点可改。"""
@@ -4200,6 +4456,27 @@ class FactoryTest(unittest.TestCase):
         git(self.repo / "lib", "commit", "-q", "--allow-empty", "-m", "往前走一步")
         build.forget(self.repo)
         self.assertNotEqual(build.fingerprint(self.repo, cfg, "all", "test"), before)
+
+    def test_moved_tests_are_not_deleted(self):
+        """测试只是挪了包或模块，断言一条没少的放行；挪的时候少了断言、加了跳过、几个并成一个的照旧拦。"""
+        body = "class {0} {{\n    @Test void a() {{ assertThat(1).isEqualTo(1); }}\n    @Test void b() {{ assertThat(2).isEqualTo(2); }}\n}}\n"
+        old, new = "app/src/test/java/x/job/MoveTest.java", "app/src/test/java/x/impl/MoveTest.java"
+        twin = "app/src/test/java/x/other/MoveTest.java"
+        for f in (old, twin):
+            store.write_text(self.repo / f, body.format("MoveTest"))
+        subprocess.run(["git", "add", "-A"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-qm", "已有的测试"], cwd=self.repo, check=True)
+        (self.repo / old).unlink()
+        self.assertIn("删掉了", gate.violations(self.repo, {old}, ["app/"])[0])
+        store.write_text(self.repo / new, "package x.impl;\n" + body.format("MoveTest"))
+        self.assertEqual(gate.violations(self.repo, {old, new}, ["app/"]), [])
+        store.write_text(self.repo / new, "@Disabled\n" + body.format("MoveTest"))
+        self.assertIn("跳过标记", gate.violations(self.repo, {old, new}, ["app/"])[0])
+        store.write_text(self.repo / new, body.format("MoveTest").replace("assertThat(2).isEqualTo(2);", ""))
+        self.assertIn("删掉了", gate.violations(self.repo, {old, new}, ["app/"])[0])
+        store.write_text(self.repo / new, body.format("MoveTest"))
+        (self.repo / twin).unlink()
+        self.assertEqual(len(gate.violations(self.repo, {old, new, twin}, ["app/"])), 1)      # 两个并成一个，多出来的算删
 
     def test_weakened_tests_are_caught(self):
         """削弱已有测试、数得出来的都拦得住：删断言、删用例、跳过、只跑一个、改测试命令、在构建配置里排除；正常的改动不拦。"""

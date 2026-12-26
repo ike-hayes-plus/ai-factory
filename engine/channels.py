@@ -27,6 +27,9 @@ TIGHT = 15          # 空闲内存不到这个百分比时，一次只跑一个�
 BUSY = 20           # 处理器空闲不到这个百分比时，不再放构建进来（没有别的在跑的除外）
 POLL = 0.5
 STALLED = "等着"       # 排队记录里的记号：排在前面的这位占得到通道，只是在等机器腾出内存、或等换构件的命令跑完
+CROWDED = "等容器内存"     # 排队记录里的记号：在跑的测试起的容器快把容器能用的内存占满了，它的放不下。不起容器的不用跟着等
+NEEDS = "容器要 "       # 排队记录里的记号：它的测试起的容器要占多少内存（GB），写在后面
+SPARE = "空到 "       # 排队记录里的记号：这位在等别人跑完，后面写着预计什么时候等得到（时间戳）
 
 
 class Cancelled(BaseException):
@@ -90,35 +93,67 @@ def _written(f: Path) -> float:
         return 0
 
 
-def _ahead(queue: Path, me: Path) -> set[str]:
-    """排在我前面的等待者要的通道。"""
-    return {p for f in waiting(queue) if f.name < me.name for p in store.read_json(f) or []}
+def _need(wants: list[str]) -> float:
+    return next((float(w.removeprefix(NEEDS)) for w in wants if w.startswith(NEEDS)), 0)
+
+
+def _ahead(queue: Path, me: Path, seconds: float = 0, memory: float = 0, room=lambda wants: False) -> set[str]:
+    """排在我前面的等待者要的通道。前面有在等别人跑完的，而我不会让它更晚开始，它和排在它后面的就都不算挡着我，机器别空着。
+    两种情况不会让它更晚（照 Slurm 的 backfill）：我预计要 seconds 秒，赶得及在那之前跑完；
+    或者它等的是容器内存，等到它放得下的时候我还在跑也照样放得下（room）。
+    等容器内存的，连同排在它后面也要起容器的，都不挡不起容器的（memory 是 0）：它们有空通道也进不去。"""
+    taken: set[str] = set()
+    crowded = False
+    for f in waiting(queue):
+        if f.name >= me.name:
+            break
+        wants = store.read_json(f) or []
+        if seconds and any(w.startswith(SPARE) and time.time() + seconds <= float(w.removeprefix(SPARE)) for w in wants):
+            break
+        crowded = crowded or CROWDED in wants
+        if memory and CROWDED in wants and room(wants):
+            break
+        if memory or not (crowded and _need(wants)):
+            taken |= set(wants)
+    return taken
+
+
+def _until(lane: Path) -> Path:
+    """占着这条通道的构建预计什么时候跑完，记在哪。"""
+    return lane.with_suffix(".until")
+
+
+def _memory(lane: Path) -> Path:
+    """占着这条通道的构建，它的测试起的容器最多占多少内存（GB），记在哪。"""
+    return lane.with_suffix(".memory")
 
 
 @contextmanager
-def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, queue: str = "", seconds: float = 0):
+def _channel(paths: list[Path], project: Path, job: str, ready=lambda lane: "", queue: str = "", seconds: float = 0, spare=lambda why: 0.0, memory: float = 0, room=lambda wants: False):
     """名次是到的时间加预计要跑多久（seconds）：一样长的先来先跑，短的可以插到长的前面；长的最多被晚到不超过它自己用时的插队，不会一直轮不上。
     排在前面的人要的通道，后来的不抢；前面的人用不了的通道（整批的不用留给工单的那条），后来的照用。
-    只靠抢锁的话，工单一张接一张地来，整批的可能一直轮不上。"""
+    只靠抢锁的话，工单一张接一张地来，整批的可能一直轮不上。
+    ready 在占到通道后问现在能不能开始：能就返回空，不能就返回在等什么的记号；spare 说预计什么时候等得到；room 见 _ahead。"""
     line = store.HOME / "channels" / "queue" / (queue or paths[0].stem)
     line.mkdir(parents=True, exist_ok=True)
     low = bool(job) and (store.load(project, "jobs", job) or {}).get("kind") == "daily"     # 兜底给交付让路
     me = line / f"{2 if low else 1}{time.time() + seconds:017.6f}-{os.getpid()}.json"
-    store.write_json(me, [p.name for p in paths])
+    wants = [p.name for p in paths] + ([f"{NEEDS}{memory}"] if memory else [])
+    store.write_json(me, wants)
     held, since = None, 0.0
     try:
         while held is None:
             if cancelled():
                 raise Cancelled
-            taken = _ahead(line, me)
+            taken = _ahead(line, me, seconds, memory, room)
             held = next(filter(None, map(_grab, (p for p in paths if p.name not in taken))), None)
-            if held and STALLED in taken:       # 排在前面的在等内存或等换构件的：它没进去，后来的也不进
+            if held and {STALLED, CROWDED} & taken:       # 排在前面的在等内存或等换构件的：它没进去，后来的也不进
                 held.close()
                 held = None
-            elif held and not ready():        # 占到了但现在不该开始：放开接着等，排在后面的也不许趁这时进去
+            elif held and (why := ready(Path(held.name))):        # 占到了但现在不该开始：放开接着等，排在后面的也不许趁这时进去
                 held.close()
                 held = None
-                store.write_json(me, [p.name for p in paths] + [STALLED])
+                store.write_json(me, wants + [why] + ([f"{SPARE}{end:.0f}"] if (end := spare(why)) else []))
             if held is None:
                 if not since and job and not (store.load(project, "jobs", job) or {}).get("concurrent"):
                     # 开始排队：让出名额。和评审同时跑的整批门禁不让：评审会话还在用这个名额
@@ -137,10 +172,12 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda: True, que
 
 
 @contextmanager
-def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False, seconds: float = 0):
+def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False, seconds: float = 0, memory: float = 0):
     """heavy 是整批的构建和测试，又长又重：留一条通道不给它用，工单的不用排在它后面。
     alone 是没过以后原样再跑的：等别的构建都跑完，占住全部通道独自跑，机器忙造成的超时和偶发失败不会再撞上一次。
     seconds 是预计要跑多久，排队用。
+    memory 是它的测试起的容器最多占多少内存（GB）：和在跑的加起来超过容器能用的就等。看声明的数，不看此刻剩多少：
+    刚放进去的还没起容器，那时看着是空的（照 Kubernetes 按 requests 调度）。
     跑的期间拿着构件的共享锁：合入后命令换装到本机仓库（~/.m2 这类）的构件时，别的项目不会读到装了一半的。"""
     lanes = [store.HOME / f"channels/build-{i}.lock" for i in range(BUILD_LANES)]
     shared: list = []
@@ -162,17 +199,67 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
             release(others)
         return empty
 
-    def ready() -> bool:
-        if not roomy():
+    def running(mine: Path | None = None) -> list[tuple[float, float, str]]:
+        """在跑的别的构建：（预计什么时候完，容器最多占多少内存，占着哪条通道）。
+        过了预计时间还没完的，超了多久就当还要多久：照旧拿过去的时刻算，谁都赶不及先进，机器就一直空着。"""
+        found, now = [], time.time()
+        for lane in lanes:
+            if lane == mine:
+                continue
+            if f := _grab(lane):
+                f.close()
+            else:
+                until = store.read_json(_until(lane)) or 0
+                found.append((now + (now - until) if 0 < until < now else until, store.read_json(_memory(lane)) or 0, lane.name))
+        return found
+
+    def fits(used: float) -> bool:
+        """容器的内存放得下，或者没有别的容器在跑（一个就超的也得让它跑）。"""
+        total = resources.container_memory() if memory and used else 0
+        return not total or used + memory <= total
+
+    def spare(why: str) -> float:
+        """预计什么时候等得到：要独自跑的等全部跑完，等容器内存的等到腾得出它要的。在跑的有一个说不准的就当没有空。"""
+        busy = sorted(running())
+        if not busy or not busy[0][0] or not (alone or why == CROWDED):
+            return 0
+        if alone:
+            return busy[-1][0]
+        used = sum(m for _, m, _ in busy)
+        for until, m, _ in busy:
+            used -= m
+            if fits(round(used, 3)):
+                return until
+        return 0
+
+    def room(wants: list[str]) -> bool:
+        """前面那位在等容器内存：等到它放得下的时候，我还在跑，内存照样放得下我们两个，它也还有通道可占。"""
+        busy, need = sorted(running()), _need(wants)
+        if alone or not busy or not busy[0][0]:
             return False
+        total, used, left = resources.container_memory(), sum(m for _, m, _ in busy), {name for _, _, name in busy}
+        for _, m, name in busy:
+            used -= m
+            left.discard(name)
+            if not used or round(used + need, 3) <= total:
+                return round(used + need + memory, 3) <= total and len(set(wants) & {p.name for p in lanes} - left) > 1
+        return False
+
+    def ready(lane: Path) -> str:
+        if not roomy():
+            return STALLED
+        if not alone and not fits(sum(m for _, m, _ in running(lane))):
+            return CROWDED
         got = _share(project)
         if got is None:
             release(shared)
-            return False
+            return STALLED
         shared.extend(got)
-        return True
+        store.write_json(_until(lane), time.time() + seconds if seconds else 0)
+        store.write_json(_memory(lane), memory)      # 离开队伍之前记好，后来的才算得到
+        return ""
     try:
-        with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build", seconds) as lane:
+        with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build", seconds, spare, memory, room) as lane:
             yield lane
     finally:
         release(shared)

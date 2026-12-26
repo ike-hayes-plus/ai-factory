@@ -70,10 +70,24 @@ def _assertions(text: str, f: str) -> int:
     return sum(len(ASSERTION.findall(line)) for line in code.splitlines() if not re.match(r"\s*(import|from|use|using|package)\b", line))
 
 
-def _weakened(wt: Path, main: str, f: str) -> str:
+def _moved(wt: Path, files: set[str]) -> dict[str, str]:
+    """没提交的改动里挪了位置的测试文件：原来的路径 -> 新的路径。文件名没变、原处没了、新处是新加的才算；
+    同名的一个对一个，合并掉的多出来那个照删掉算。"""
+    kept = lambda f: git.sh(wt, "cat-file", "-e", f"HEAD:{f}")[0] == 0
+    tests, out = [f for f in sorted(files) if config.TEST_FILE.search(f)], {}
+    new = [f for f in tests if (wt / f).is_file() and not kept(f)]
+    for f in tests:
+        if new and not (wt / f).exists() and (to := next((n for n in new if Path(n).name == Path(f).name), "")):
+            new.remove(to)
+            out[f] = to
+    return out
+
+
+def _weakened(wt: Path, main: str, f: str, moved: str = "") -> str:
     """这张工单（没提交的改动）有没有为了过门禁削弱已有的测试：断言、用例比原来少了，加跳过标记，在构建配置里跳过或排除测试。返回原因，没有是空串。
     只拦数得出来的；改了内容的（期望值、数据、标准结果）由评审逐个举证（stages/review.py 的 _kept）。
-    原来有多少，取分叉点和本批前面的工单提交之后里少的那个：别的批次后来往主分支加的、本批合法删过的，都不算这张工单删的。"""
+    原来有多少，取分叉点和本批前面的工单提交之后里少的那个：别的批次后来往主分支加的、本批合法删过的，都不算这张工单删的。
+    moved 是它挪到了哪里：拿新位置的内容比，只是换包、换模块的不算删。"""
     if not (config.TEST_FILE.search(f) or BUILD_CONFIG.search(f) or f.endswith(".rs")):
         return ""
     code, base = git.sh(wt, "merge-base", main, "HEAD")
@@ -83,14 +97,17 @@ def _weakened(wt: Path, main: str, f: str) -> str:
         return ""
     code, head = git.sh(wt, "show", f"HEAD:{f}")
     head = head if code == 0 else before
-    now = (wt / f).read_text(encoding="utf-8", errors="replace") if (wt / f).is_file() else ""
+    here = wt / (moved or f)
+    now = here.read_text(encoding="utf-8", errors="replace") if here.is_file() else ""
     diff = git.sh(wt, "diff", "--no-renames", "-U0", "HEAD", "--", f)[1].splitlines()
     added = [line[1:] for line in diff if line.startswith("+") and not line.startswith("+++")]
     gone = [line[1:] for line in diff if line.startswith("-") and not line.startswith("---")]
+    if moved:
+        added = [line for line in now.splitlines() if line not in head.splitlines()]
     if config.TEST_FILE.search(f) or INLINE_TESTS.search(before):
         cases = lambda t, f: len(CASE.findall(_split(_tested(t, f), f)[0]))
         for count, what in ((_assertions, "断言"), (cases, "用例")):
-            if count(now, f) < min(count(before, f), count(head, f)):
+            if count(now, moved or f) < min(count(before, f), count(head, f)):
                 return f"删掉了已有的测试{what}"
         return "给已有的测试加了跳过标记" if any(SKIP.search(line) for line in added) else ""
     commands = lambda lines: {line.strip().rstrip(",") for line in lines if re.match(r'\s*"test[\w:.-]*"\s*:\s*"(?![~^]?\d|workspace:)', line)}
@@ -108,7 +125,7 @@ def violations(wt: Path, files: set[str], allowed: list[str], main: str = "main"
     """assertions 是工单写明要改断言的旧测试（行为本来就要变的）；别的已有断言为了过门禁改掉，程序拦下。
     claimed 是开发补登记的文件：只放开那一个文件，不放开同名目录下面的。
     给会话立规矩的文件（cfg 里看得出是哪些），工单逐个写明了的才许改，写了所在的目录不算。"""
-    out = []
+    out, moved = [], _moved(wt, files)
     for f in sorted(files):
         p = wt / f
         if p.is_file() and SECRET.search(p.read_bytes()):
@@ -121,7 +138,7 @@ def violations(wt: Path, files: set[str], allowed: list[str], main: str = "main"
             out.append(f"{f} 是给会话立规矩的，工单没写明要改它")
         elif any(f.startswith(c + "/") for c in claimed):
             out.append(f"{f} 超出范围：补登记只放开写明的那一个文件，不是目录")
-        elif not git.within(f, list(assertions)) and (why := _weakened(wt, main, f)):
+        elif not git.within(f, list(assertions)) and (why := _weakened(wt, main, f, moved.get(f, ""))):
             out.append(f"{f} {why}：工单没写明这条旧行为要变，不许为了过门禁削弱已有的测试，改代码让它通过")
     return out
 
@@ -305,9 +322,15 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
                         break
                     if not blocked(n, kind):
                         group.append(n)
-                done = build.run_many(project, wt, cfg, group, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline,
-                                      upstream=light, original=original)
-                early |= {(n, kind): done.get(n) for n in group}
+                for _ in range(TOGETHER):       # 说得清哪个没过的，去掉它和等着它的，其余的再合着跑：逐个跑要慢几倍
+                    done = build.run_many(project, wt, cfg, group, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline,
+                                          upstream=light, original=original)
+                    early |= {(n, kind): done.get(n) for n in group}
+                    bad = {n for n, r in done.items() if not r[0]}
+                    if not bad:
+                        break
+                    waits = config.downstream(cfg, bad) if kind == "build" or heavy and not baseline else set()
+                    group = [n for n in group if n not in done and n not in waits]
             hit = early.pop((name, kind), None)
             ok, out, skipped, timed_out = hit or build.run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow,
                                                            baseline=baseline, upstream=name in light, original=original.get(name, ""))
@@ -348,10 +371,12 @@ def _run_plan(project: Path, wt: Path, cfg: dict, plan: list[tuple[str, str]], j
     return False, "\n".join(told) + "".join(f"\n\n[{n} {build.LABEL[k]}]\n{_short(out, share)}" for n, k, out in failures), list(dict.fromkeys([f[0] for f in failures] + unrun))
 
 
-def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str = "", used=frozenset(), again=(), fixing=frozenset()) -> tuple[bool, str, list[str], list[str]]:
+def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str = "", used=frozenset(), again=(), fixing=frozenset(), sweep: bool = True) -> tuple[bool, str, list[str], list[str]]:
     """每日检查（全局兜底）：上次通过以后（since）主分支改到的模块和依赖它们的全部模块，静态检查、构建并跑整套测试，
     内容没变、上次通过的跳过。改到不属于模块的文件的，和整批门禁一样按范围命令或用户的决定（wide）定范围，说不清就停下问：
     兜底也不自己跑全量。again 是上次没过、没验成的模块：没改到也再验，修好一个不能当成都好了；它们排在最前面。
+    sweep 为假的那几天只跑合入前跑不全的检查（标了 daily 的模块，改动影响得到的）、上次没过的、用的别的项目装出了新构件的：
+    别的模块合入前已经跑过完整检查，隔几天一起再验（job.sweeping）。
     fixing 是正在修的模块：早知道没过，测试先不跑（格式、构建照做，别的模块要用），等修完再验。
     返回 (通过, 说明, 没过和没验成的模块, 等修完再验的模块)；有在等的不算通过。"""
     build.forget(wt)
@@ -361,12 +386,17 @@ def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str 
         out = "\n".join(f for f in git.sh(wt, "ls-files")[1].splitlines() if config.shared(cfg, f)) or "factory.toml"
     files = set(out.splitlines())
     names = {n for f in files for n in config.users(cfg, f)}
-    names |= {m for u in config.used(project, cfg) if u["name"] in used for m in u["modules"]}       # 用的别的项目装出了新构件
-    names |= set(again) & set(cfg["modules"])
+    renewed = {m for u in config.used(project, cfg) if u["name"] in used for m in u["modules"]}       # 用的别的项目装出了新构件
     common = sorted(f for f in files if config.shared(cfg, f) or code != 0)
-    if common:
-        names |= _scope(project, wt, cfg, common, wide, job, daily=True)
-    names |= config.downstream(cfg, names)
+    if sweep:
+        names |= renewed | set(again) & set(cfg["modules"])
+        if common:
+            names |= _scope(project, wt, cfg, common, wide, job, daily=True)
+        names |= config.downstream(cfg, names)
+    else:       # 改到公共文件的，标了的都跑，不用问范围
+        marked = {n for n, m in cfg["modules"].items() if m["daily"]}
+        names = marked if common else marked & (names | config.downstream(cfg, names))
+        names |= renewed | config.downstream(cfg, renewed) | set(again) & set(cfg["modules"])
     plan, feeding = _plan(cfg, names, set(), lambda n: ("lint", "build", "test"))
     # 上次没过的先验，早点知道修好没有。分步合着跑的（together）轮到测试时都构建好了，只把它们的测试提前；
     # 逐个模块跑的，它们要用的上游也一起提前。两边各自的先后不变，被依赖的还是在前面
@@ -381,6 +411,7 @@ def everything(project: Path, wt: Path, since: str, wide: bool | None, job: str 
 PHASE = {"lint": 0, "build": 1, "quick": 2, "full": 2, "test": 2}
 TESTS = ("test", "quick", "full")
 UNTRIED = "的测试没过，没跑"
+TOGETHER = 3        # 几个模块合着跑，有没过的，其余的最多合着跑几回；还定不下来的逐个跑
 
 
 def _plan(cfg: dict, names: set[str], compiled: set[str], steps, light=frozenset()) -> tuple[list[tuple[str, str]], set[str]]:

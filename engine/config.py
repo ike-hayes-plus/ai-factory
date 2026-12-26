@@ -29,7 +29,7 @@ READERS = {"code", "review", "design"}         # 规则给谁看：写代码的�
 RULES_LONG = 6000       # 一份规则超过这么多字符就提醒精简：又长又全的，写代码的抓不住重点，每张工单都多花额度
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
 MODULE = {"path", "deps", "used_by", "build", "test", "quick", "full", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
-          "heavy_lint", "lint_alone", "business", "one", "again"}
+          "heavy_lint", "lint_alone", "container_memory", "business", "one", "again", "daily"}
 
 
 class Missing(ValueError):
@@ -120,7 +120,7 @@ def parse(text: str) -> dict:
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
                       "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
                       "inputs": [str(p) for p in m.get("inputs", [])], "sync": str(m.get("sync", "")),
-                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False)), "lint_alone": bool(m.get("lint_alone", False)), "business": bool(m.get("business", False)),
+                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False)), "daily": bool(m.get("daily", False)), "container_memory": float(m.get("container_memory", 0)), "lint_alone": bool(m.get("lint_alone", False)), "business": bool(m.get("business", False)),
                       # 没用 [defaults] 里那条、写了自己的命令的步骤：和别的模块不是一种工具，不合进 [together]
                       "alone": [k for k in sorted(STEPS) if raw.get("defaults", {}).get(k) and m.get(k) != raw["defaults"][k]]}
                for name, m in raw.get("modules", {}).items()}

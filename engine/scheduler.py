@@ -132,7 +132,9 @@ def _daily_due(project: Path) -> str:
     if last and last.get("whole"):      # 用户要把主分支完整验一遍（factory verify）
         return today
     # 主分支变过，或用的别的项目装出了新构件（那边改坏了这边，这边自己的门禁查不出来）
-    return today if last and (mended or head != last.get("head") or used != last.get("used", used)) else ""
+    # 平时只跑了标 daily 的，到了该全验的日子：主分支这几天没再变，也要把上回全验以后合入的补验
+    owed = last and job.sweeping(cfg, last) and head != last.get("swept_head", head)
+    return today if last and (mended or owed or head != last.get("head") or used != last.get("used", used)) else ""
 
 
 def _start(project: Path, kind: str, target: str) -> str:
@@ -213,8 +215,8 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     busy = {(j["kind"], j["target"]) for j in jobs}
     wanted = [w for w in _wanted(project) if w not in busy]
     running = {j["target"] for j in jobs if j["kind"] == "batch"}
-    # 和在做的批次路径重叠的往后放；做到一半（占着工作间）的批次先做完，再开新的
-    begun = lambda w: w[0] == "batch" and bool((store.load(project, "batches", w[1]) or {}).get("worktree"))
+    # 和在做的批次路径重叠的往后放；做到一半（占着工作间）的批次、停着等落实决定的批次先做完，再开新的
+    begun = lambda w: w[0] == "apply" or w[0] == "batch" and bool((store.load(project, "batches", w[1]) or {}).get("worktree"))
     # 同样条件下，等着它的批次多的先派（被依赖的先做）
     waiting_on: dict[str, int] = {}
     for b in store.every(project, "batches"):
@@ -225,7 +227,7 @@ def tick(project: Path, capacity: int, daily: bool = True) -> list[str]:
     crowded = len(channels.waiting(low=False)) >= channels.BUILD_LANES
     wanted = [w for w in wanted if not crowded or w[0] != "batch" or begun(w)]
     cfg = config.committed(project) if wanted else {}
-    wanted.sort(key=lambda w: (w[0] == "batch" and _clash(project, cfg, w[1], running)[1], not begun(w), -waiting_on.get(w[1], 0) if w[0] == "batch" else 0))
+    wanted.sort(key=lambda w: (w[0] == "batch" and _clash(project, cfg, w[1], running)[1], not begun(w), -waiting_on.get(w[1], 0) if w[0] in ("batch", "apply") else 0))
     # 等通道的作业不占名额；它一等到就接着做，不用再排，所以这里只管新派的
     started, room = [], capacity - sum(1 for j in jobs if j.get("holds_slot", True))
     if room > 0 and (sick := checkup.due(project)):     # 先查卡住的：一次会话就可能放开一串

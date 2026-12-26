@@ -520,21 +520,32 @@ def _faults(folder: Path, pattern: str, since: float) -> dict[str, str]:
     return out
 
 
+def _brief(fault: str, most: int) -> str:
+    """一个用例的报错太长时留开头和结尾：违反了什么常在开头，一条条的明细常在结尾。"""
+    return fault if len(fault) <= most else f"{fault[:most // 3]}……（中间略）……{fault[most // 3 - most:]}"
+
+
 def _baseline(project: Path, name: str) -> Path:
     return store.state(project) / "build" / "cases" / f"{name}.json"
 
 
 def _retired(project: Path, name: str, case: str) -> bool:
     """主分支自己已经去掉的用例：现在的源码里没有它的名字，历史里有过。清单是上次每日检查的，之后合入的改动可能已经正当地删了、改了名。
+    先在和测试类同名的文件里找（别的测试里可能有同名的用例），再在整个模块里找（用例写在父类里的）。
     名字在源码里从来没出现过的（拼出来的）认不出，不算去掉。"""
-    word = re.split(r"[(\[]", case.partition("#")[2])[0].strip()
+    owner, _, title = case.partition("#")
+    word = re.split(r"[(\[]", title)[0].strip()
     try:
         cfg = config.committed(project)
-        where = [cfg["main"], "--", cfg["modules"][name]["path"] or "."]
+        main, path = cfg["main"], cfg["modules"][name]["path"] or "."
     except (OSError, ValueError, KeyError):
         return False
     look = lambda *args: subprocess.run([*config.GIT, *args], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    return bool(word) and look("grep", "-qF", "-e", word, *where).returncode == 1 and bool(look("log", "-1", "--format=%h", f"-S{word}", *where).stdout.strip())
+    gone = lambda *where: (look("grep", "-qF", "-e", word, main, "--", *where).returncode == 1
+                           and bool(look("log", "-1", "--format=%h", f"-S{word}", main, "--", *where).stdout.strip()))
+    stems = set(re.split(r"[./\\$]", owner))
+    own = [f for f in look("ls-tree", "-r", "-z", "--name-only", main, "--", path).stdout.split("\0") if Path(f).stem in stems and config.TEST_FILE.search(f)]
+    return bool(word) and (bool(own) and gone(*own) or gone(path))
 
 
 def _lost(project: Path, name: str, cases: dict[str, str], allow) -> list[str]:
@@ -593,15 +604,17 @@ def _testable(wt: Path, cfg: dict, name: str) -> bool:
 
 def _settle(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, changed, allow, baseline: bool, upstream: bool,
             ok: bool, text: str, started: float, fp: str, seconds: int, wait: int, timed_out: bool, retry: bool, whole: bool, together: bool = False,
-            original: str = ""):
-    """一个模块跑完以后：比测试用例、记账、记通过。返回 (通过, 输出)。"""
+            original: str = "", cut: bool = False):
+    """一个模块跑完以后：比测试用例、记账、记通过。返回 (通过, 输出)。cut 是没跑完就被停掉了：报告里没过的说明不了什么。"""
     cases = _cases(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started) if kind in ("test", "quick", "full") else {}
     if kind in ("test", "quick", "full"):
         store.write_json(_ran(project, wt, name, kind, job), sorted({c.split("#")[0] for c in cases}))
     few = {}
-    if not ok and cfg["modules"][name]["again"] and 0 < list(cases.values()).count("failed") <= FEW and text.rstrip().rsplit("\n", 1)[-1].strip() == ONLY_TESTS:
+    whole_run = text.rstrip().rsplit("\n", 1)[-1].strip() == ONLY_TESTS
+    if not ok and (whole_run or not cut) and cfg["modules"][name]["again"] and 0 < list(cases.values()).count("failed") <= FEW:
         few = {"cases": cases, "faults": _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], started)}
-        store.write_json(_halfway(project, name, kind, job, fp), few)
+        store.write_json(_halfway(project, name, kind, job, fp), few | {"partial": not whole_run})
+        few = few if whole_run else {}      # 没说都跑完的，后面可能还有没跑到的：不能告诉和主分支比的“只差这几个”
     if kind in ("test", "quick", "full"):
         store.write_json(_bad(project, wt, name, kind, job), {"faults": few["faults"], "alone": False} if few else {})
     # 没跑通的不当对照：分几轮跑的，前一轮没过后面的就不跑了，报告只有一半，拿去和跑完的比会误报少了用例；接着用上次跑通时记的
@@ -663,12 +676,24 @@ def _left(project: Path, wt: Path, name: str, kind: str, job: str) -> dict:
     return {"ran": store.read_json(_ran(project, wt, name, kind, job)) or [], "bad": store.read_json(_bad(project, wt, name, kind, job)) or {}}
 
 
+def _containers(project: Path, cfg: dict, names: list[str], step: str) -> float:
+    """这条命令的测试起的容器最多占多少内存（GB）。几个模块合着跑是一个接一个测的，按最大的算。
+    看主分支上写的：改了数马上对所有工作间都算，不等各批跟上。主分支上还没有的模块看工作间的。"""
+    if step in ("build", "lint", "sync"):
+        return 0
+    try:
+        main = config.committed(project)["modules"]
+    except (OSError, ValueError):
+        main = {}
+    return max(main.get(n, cfg["modules"][n])["container_memory"] for n in names)
+
+
 def _call(project: Path, wt: Path, cfg: dict, name: str, step: str, job: str, more: dict, **lane_how) -> tuple[int, str, dict[str, str], dict]:
     """跑模块配的一条只跑几个测试的命令（one、again）。返回 (退出码，超时的是 None, 输出, 这次报告里的用例, 要记的账)。"""
     m, queued = cfg["modules"][name], time.time()
     log = store.state(project) / "logs" / f"{step}-{name}-{job or 'manual'}.log"
     env = {**os.environ, **more, "FACTORY_MODULE": name, "FACTORY_CPUS": str(max(1, (os.cpu_count() or 1) // channels.BUILD_LANES))}
-    with channels.build(project, job, seconds=records.expected(project, step, name), **lane_how) as lane:
+    with channels.build(project, job, seconds=records.expected(project, step, name), memory=_containers(project, cfg, [name], step), **lane_how) as lane:
         _turn([name], step)
         started = time.time()
         code, seconds, timed_out = execute(project, job, m[step], wt / m["path"], {**env, "FACTORY_LANE": str(lane)}, m["limit"] or records.limit(project, step, name), log,
@@ -720,6 +745,7 @@ def _again(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, f
     """只重跑上次没过的几个用例（模块配的 again 命令，一行一个写在 FACTORY_TESTS 指的文件里），别的上次都跑过、过了。
     先和别人一起跑，还没过再独占着跑一次：机器忙造成的不算代码错，也不为几个用例先停下全机。
     报的错和上次一模一样的（_same）不等独占，直接交出去修。
+    那次没说都跑完了的（partial）：这几个还没过就是没过，不用整套重跑；过了也说明不了整套，返回 None。
     返回 (通过, 输出)；不能只跑这几个、或跑完说明不了问题的返回 None，照旧整套重跑。"""
     at = _halfway(project, name, kind, job, fp)
     last = store.read_json(at) or {}
@@ -737,14 +763,19 @@ def _again(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, f
         ok = code == 0 and _cleared(bad, cases)
         records.add(project, kind=kind, ok=ok, cases=len(bad), **row)
         if ok:
+            if last.get("partial"):
+                return None
             break
         if code in (None, 0, *KILLED) or "failed" not in cases.values():       # 没跑成、名字对不上：说明不了是测试没过
             return None
         faults = _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], since)
-        store.write_json(_bad(project, wt, name, kind, job), {"faults": faults, "alone": True} if set(bad) <= set(cases) else {})
+        store.write_json(_bad(project, wt, name, kind, job), {"faults": faults, "alone": True} if set(bad) <= set(cases) and not last.get("partial") else {})
         if same := _same(cfg, last.get("faults") or {}, faults):
             break
-    told = f"{AGAIN}（{len(bad)} 个）：{'、'.join(bad[:10])}\n" + ("和上次报的错一模一样，是真问题，不是偶发\n" if same else "") + text
+    told = (f"{AGAIN}（{len(bad)} 个）：{'、'.join(bad[:10])}\n" + ("和上次报的错一模一样，是真问题，不是偶发\n" if same else "")
+            + ("那次没说全跑完了，后面可能还有没跑到的用例\n" if last.get("partial") else "") + text)
+    if not ok and (unrun := [k for k in bad if k not in cases]):      # 重跑命令没跑到的不是过了（工具分几组跑，前一组没过后面就不跑了）：把它们上次的报错一起交出去，不然修的人只看见跑到的那几个
+        told += f"\n\n这次没跑到、仍算没过的（{len(unrun)} 个），上次报的错：\n" + "\n".join(f"{k}：{_brief((last.get('faults') or {}).get(k, ''), max(300, 6000 // len(unrun)))}" for k in unrun)
     every = {**{k: v for k, v in before.items() if v != "failed"}, **cases}
     if ok and (lost := _lost(project, name, every, allow)):
         return False, told + "\n\n" + _lost_text(lost)
@@ -756,13 +787,13 @@ def _again(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str, f
 
 
 def recheck(project: Path, wt: Path, cfg: dict, name: str, cases: list[str], job: str) -> dict[str, str] | None:
-    """在这个工作间里只跑这几个用例，返回没过的各报了什么；没跑成、像是机器忙或环境问题的说明不了，返回 None。只记账，不算通过。"""
+    """在这个工作间里只跑这几个用例，返回没过的各报了什么；没跑成、有的没跑到、像是机器忙或环境问题的说明不了，返回 None。只记账，不算通过。"""
     listing, since = store.state(project) / "logs" / f"again-{name}-{job or 'manual'}-{wt.name}.tests", time.time()
     store.write_text(listing, "".join(f"{c}\n" for c in cases))
     code, _, seen, row = _call(project, wt, cfg, name, "again", job, {"FACTORY_TESTS": str(listing)}, heavy=True)
     faults = _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], since)
     records.add(project, ok=code == 0, cases=len(cases), worktree=wt.name, **row)
-    if code in (None, *KILLED) or (code != 0) != ("failed" in seen.values()) or any(BUSY.search(f) or _interrupted(cfg, 1, f) for f in faults.values()):
+    if code in (None, *KILLED) or (code != 0) != ("failed" in seen.values()) or code and set(cases) - set(seen) or any(BUSY.search(f) or _interrupted(cfg, 1, f) for f in faults.values()):
         return None
     return faults
 
@@ -795,7 +826,7 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
     省掉每个模块各起一次工具的开销。命令在工作间根目录跑，模块在 FACTORY_MODULES（按依赖排好）、目录在 FACTORY_PATHS、
     指纹在 FACTORY_FINGERPRINTS（一一对应，同样内容的产物可以按它取回，和逐个跑时的 FACTORY_FINGERPRINT 一样），
     FACTORY_ROLE 和逐个跑时一样（upstream 是这几个模块都只为下游构建，有一个要验的就是 verify），FACTORY_ROLES 是每个模块各自的。
-    original 是改动影响不到的模块在主分支上的指纹（originals）：FACTORY_ORIGINALS 一一对应给出，没有的是 -；没有同样内容的产物时可以取那一份。返回能定下来的模块的结果，没在里面的由调用方逐个跑：
+    original 是改动影响不到的模块在主分支上的指纹（originals）：FACTORY_ORIGINALS 一一对应给出，没有的是 -；没有同样内容的产物时可以取那一份。返回能定下来的模块的结果，没在里面的由调用方再跑（gate._run_plan）：
     全过的都算过；没过的，命令在输出里用 FACTORY-FAILED <模块> 说是哪几个，那几个算没过，别的这回不算数（输出是开发写的代码打的，
     “过了”不能听它说）；说不出是哪个、超时的，全部逐个重跑。"""
     results, todo = {}, []
@@ -823,7 +854,7 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
     if kind == "build":
         store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k not in todo})
     light = kind == "lint" and not any(cfg["modules"][n]["heavy_lint"] for n in todo)      # 和逐个跑时一样：静态检查不排队
-    with channels.reading(project, job) if light else channels.build(project, job, heavy, seconds=sum(records.expected(project, kind, n) for n in todo)) as lane:
+    with channels.reading(project, job) if light else channels.build(project, job, heavy, seconds=sum(records.expected(project, kind, n) for n in todo), memory=_containers(project, cfg, todo, kind)) as lane:
         env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)
         _turn(todo, kind)
         started = time.time()
@@ -890,7 +921,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     if kind == "build":     # 构建到一半没过，产物可能半新半旧：先作废记录，成功了再记
         store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k != name})
     light = kind == "lint" and not cfg["modules"][name]["heavy_lint"]     # 静态检查不构建，不排队；要类型信息、和构建一样重的（tsc 这类）照样排
-    with channels.reading(project, job) if light else channels.build(project, job, heavy, alone=retry, seconds=records.expected(project, kind, name)) as lane:
+    with channels.reading(project, job) if light else channels.build(project, job, heavy, alone=retry, seconds=records.expected(project, kind, name), memory=_containers(project, cfg, [name], kind)) as lane:
         env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)       # 同时跑的构建各自一个号，测试拿它错开端口和库名；不排队的静态检查另一个号
         _turn([name], kind)
         started = time.time()
@@ -899,9 +930,10 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
         forget(wt)
     text = log.read_text(encoding="utf-8", errors="replace")
     broken(cfg["modules"][name][kind], wt, wt / cfg["modules"][name]["path"], code, text, f"模块 {name} 的{LABEL[kind]}命令")     # 环境坏了的不记成没过
-    timed_out = timed_out or code in KILLED or _interrupted(cfg, code, text)
+    cut = timed_out or code in KILLED or code != 0 and any(w in text for w in cfg["interrupted"])
+    timed_out = cut or _interrupted(cfg, code, text)
     ok, text = _settle(project, wt, cfg, name, kind, job, changed, allow, baseline, upstream, code == 0, text, started, fp,
-                       seconds, round(started - queued), timed_out, retry, heavy, original=original)
+                       seconds, round(started - queued), timed_out, retry, heavy, original=original, cut=cut)
     if ok:
         failed.unlink(missing_ok=True)
         said.unlink(missing_ok=True)
