@@ -70,12 +70,16 @@ def _assertions(text: str, f: str) -> int:
     return sum(len(ASSERTION.findall(line)) for line in code.splitlines() if not re.match(r"\s*(import|from|use|using|package)\b", line))
 
 
-def _moved(wt: Path, files: set[str]) -> dict[str, str]:
+def _moved(wt: Path, files: set[str], main: str) -> dict[str, str]:
     """没提交的改动里挪了位置的测试文件：原来的路径 -> 新的路径。文件名没变、原处没了、新处是新加的才算；
-    同名的一个对一个，合并掉的多出来那个照删掉算。"""
+    同名的一个对一个，合并掉的多出来那个照删掉算。新处也可以是本批前面的工单加的（先建新的、后一张再删旧的），那边已经删过同名旧文件的不能再抵一次。"""
     kept = lambda f: git.sh(wt, "cat-file", "-e", f"HEAD:{f}")[0] == 0
     tests, out = [f for f in sorted(files) if config.TEST_FILE.search(f)], {}
     new = [f for f in tests if (wt / f).is_file() and not kept(f)]
+    if any(not (wt / f).exists() for f in tests):
+        before = lambda how: git.sh(wt, "diff", "--name-only", "--no-renames", f"--diff-filter={how}", f"{main}...HEAD")[1].splitlines()
+        spent = {Path(f).name for f in before("D")}
+        new += [f for f in before("A") if config.TEST_FILE.search(f) and f not in new and (wt / f).is_file() and Path(f).name not in spent]
     for f in tests:
         if new and not (wt / f).exists() and (to := next((n for n in new if Path(n).name == Path(f).name), "")):
             new.remove(to)
@@ -125,7 +129,7 @@ def violations(wt: Path, files: set[str], allowed: list[str], main: str = "main"
     """assertions 是工单写明要改断言的旧测试（行为本来就要变的）；别的已有断言为了过门禁改掉，程序拦下。
     claimed 是开发补登记的文件：只放开那一个文件，不放开同名目录下面的。
     给会话立规矩的文件（cfg 里看得出是哪些），工单逐个写明了的才许改，写了所在的目录不算。"""
-    out, moved = [], _moved(wt, files)
+    out, moved = [], _moved(wt, files, main)
     for f in sorted(files):
         p = wt / f
         if p.is_file() and SECRET.search(p.read_bytes()):

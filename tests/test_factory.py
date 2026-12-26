@@ -143,11 +143,11 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(sum(r.get("cost", 0) for r in records.rows(self.repo) if r["step"] == "ticket"), 1.0)
 
     def test_same_error_goes_up(self):
-        """同一个错连续出现，不等修满 3 次就交给架构；架构也解决不了的进待决策池，本批搁置，半截改动存成补丁撤出工作间。"""
+        """同一个错连续出现，不等修满 3 次就交给架构；架构退回去再改一次也解决不了的进待决策池，本批搁置，半截改动存成补丁撤出工作间。"""
         b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 坏"])))
         self.assertEqual(b["state"], "held")
         self.assertIn("同一个错连续出现", b["note"])
-        self.assertEqual(self.lines("calls"), ["T1 new", "T1 resume", "architect new"])
+        self.assertEqual(self.lines("calls"), ["T1 new", "T1 resume", "architect new", "architect resume"])
         q = store.load(self.repo, "questions", b["question"])
         self.assertEqual((q["batch"], q["state"], q["basis"], q["recommend"]), ("B1", "open", "没有依据", 0))    # 架构没起草问题：用工厂自己的，明说没有依据
         self.assertTrue((self.repo / ".factory/patches/T1.patch").is_file())
@@ -1625,6 +1625,20 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual([n for _, n in records._common(records.rows(self.repo))], [3])
         self.assertIn("LineLength", records.report(self.repo))
 
+    def test_architect_fixes_what_the_gate_finds(self):
+        """架构接手解决了卡点，门禁还有别的没过：退回同一个会话再改一次，上次说过的放行还算；再不过才停下问用户。"""
+        (self.repo / "app/tests").mkdir()
+        (self.repo / "app/tests/test_list.py").write_text("assert f() == 3\nassert g() == 1\n")
+        self.configure(TOML)
+        why = {"assertions": [{"file": "app/tests/test_list.py", "why": "契约第 2 节改成四把"}]}
+        change = ["put app/src/a.txt 坏", "put app/tests/test_list.py assert f() == 4", "selftest"]
+        b = self.run_job(self.batch(ticket("T1", change), architect_script=[["say " + json.dumps(why, ensure_ascii=False)], ["put app/src/a.txt 好"]]))
+        self.assertEqual((b["state"], b["tickets"][0]["assertions"]), ("delivered", ["app/tests/test_list.py"]))
+        self.assertEqual(self.lines("calls")[-3:], ["architect new", "architect resume", "review new"])
+        (self.box / "calls").unlink()
+        b = self.run_job(self.batch(ticket("T2", ["put app/src/b.txt 坏"]), architect_script=[["put app/src/b.txt 坏"]] * 2))
+        self.assertEqual((b["state"], self.lines("calls")[-2:]), ("held", ["architect new", "architect resume"]))
+
     def test_architect_adds_missed_path(self):
         """拆工单时漏了路径：开发改不了，架构接手时补进白名单，不用问用户。需求、契约、项目配置补不进去。"""
         b = self.run_job(self.batch(ticket("T1", ["put app/src/a.txt 好", "put registry/list.md 登记"]),
@@ -2143,6 +2157,7 @@ class FactoryTest(unittest.TestCase):
         design_job = job.Job(self.repo, key)
         design_job.cfg = cfg
         self.assertIn("受保护的路径", "".join(design.ticket_flaws(design_job, {**self.TICKET, "allowed_paths": ["docs/api/"]}, "工单", rid)))
+        self.assertIn("只写路径", "".join(design.ticket_flaws(design_job, {**self.TICKET, "assertions": ["app/ATest.java（挪到别处）"]}, "工单", "R-001")))
         qid = questions.ask(self.repo, {
             "title": "要改接口文档", "detail": "新字段要写进去", "options": [{"label": "同意", "effect": "改文档", "change": True, "grant": ["docs/api/a.md"]}],
             "recommend": 0, "basis": "项目已有文档", "reason": "文档要和接口一致", "cost": "无", "reversible": True, "costs_money": False, "business": False}, requirement=rid)
@@ -2424,6 +2439,33 @@ class FactoryTest(unittest.TestCase):
         for t in threads:
             t.join(20)
         self.assertEqual(sorted(entered[2:]), sorted(["等内存的", "长的"]))
+
+    def test_build_queue_freed_memory_goes_to_the_first(self):
+        """在跑的超时很久才完：排第一的还没看见内存腾出来，它写的“空到几点”已经不作数，后来的不许照着插进去。"""
+        self.addCleanup(setattr, resources, "container_memory", resources.container_memory)
+        resources.container_memory = lambda: 7.0
+        queue, lane = store.HOME / "channels/queue/build", store.HOME / "channels/build-0.lock"
+        first, me = queue / f"1{1:017.6f}-{os.getpid()}.json", queue / f"1{2:017.6f}-{os.getpid()}.json"
+        store.write_json(first, [lane.name, f"{channels.NEEDS}5", channels.CROWDED, f"{channels.SPARE}{time.time() + 2400:.0f}"])
+        seen, real = [], channels._channel
+
+        @contextlib.contextmanager
+        def spy(paths, project, job, ready, name, seconds, spare, memory, room, due):
+            seen.append(channels._ahead(queue, me, seconds, memory, room, due))
+            yield 0
+        channels._channel = spy
+        self.addCleanup(setattr, channels, "_channel", real)
+        busy = channels._grab(lane)
+        store.write_json(lane.with_suffix(".memory"), 5)
+        store.write_json(lane.with_suffix(".until"), time.time() - 2400)
+        for memory in (1.5, 0):
+            with channels.build(self.repo, seconds=500, memory=memory):
+                pass
+        busy.close()        # 完了，第一位还没轮到看
+        for memory in (1.5, 0):
+            with channels.build(self.repo, seconds=500, memory=memory):
+                pass
+        self.assertEqual([channels.CROWDED in x for x in seen], [False, False, True, False])
 
     def test_container_memory_from_main(self):
         """容器内存看主分支上写的，工作间里还是旧数也按新的算；构建和静态检查不起容器；主分支上还没有的模块看工作间的。"""
@@ -3720,6 +3762,18 @@ class FactoryTest(unittest.TestCase):
             self.assertIn("磁盘", scheduler.ready(self.repo))
         self.assertFalse(scheduler.ready(self.repo))
 
+    def test_only_tests_rerun_alone(self):
+        """同样的内容没过的再跑一次：测试等独占，编译不等，免得一个编译错误排到全部构建都跑完；超时后原样再跑的照旧独占。"""
+        self.configure(TOML.replace('test = ', 'build = "false"\ntest = ', 1))
+        scheduler.git.hide_state(self.repo)         # 不然工厂自己写的日志也算仓库里变了的文件
+        cfg, asked, real = config.load(self.repo), [], channels.build
+        cfg["modules"]["app"]["test"] = "false"
+        with mock.patch.object(channels, "build", side_effect=lambda *a, **k: asked.append(k["alone"]) or real(*a, **k)):
+            for kind, again in (("build", {}), ("build", {}), ("test", {}), ("test", {})):
+                build.run(self.repo, self.repo, cfg, "app", kind, "J-1", **again)
+            build.run(self.repo, self.repo, cfg, "app", "build", "J-2", retry=True)
+        self.assertEqual(asked, [False, False, False, True, True])
+
     def test_interrupted_runs_again_alone(self):
         """测试进程被停掉、构建工具却报成普通没过的（项目写在 interrupted 里）：占住全部通道再跑一次，不当成代码错。环境坏了的不记成没过。"""
         self.configure(TOML.replace('push = true', 'push = true\ninterrupted = ["VM terminated"]')
@@ -4477,6 +4531,31 @@ class FactoryTest(unittest.TestCase):
         store.write_text(self.repo / new, body.format("MoveTest"))
         (self.repo / twin).unlink()
         self.assertEqual(len(gate.violations(self.repo, {old, new, twin}, ["app/"])), 1)      # 两个并成一个，多出来的算删
+
+    def test_moved_tests_across_tickets(self):
+        """前一张工单建好新的、后一张才删旧的，也算挪；新的断言少了照旧拦，一个新的不能抵两个旧的。"""
+        body = "class MoveTest {\n    @Test void a() { assertThat(1).isEqualTo(1); }\n    @Test void b() { assertThat(2).isEqualTo(2); }\n}\n"
+        old, twin, new = (f"app/src/test/java/x/{d}/MoveTest.java" for d in ("job", "other", "impl"))
+
+        def commit(text: str = "") -> None:
+            git(self.repo, "add", "-A")
+            git(self.repo, "commit", "-qm", text or "前一张工单")
+        for f in (old, twin):
+            store.write_text(self.repo / f, body)
+        commit("已有的测试")
+        git(self.repo, "checkout", "-qb", "work")
+        store.write_text(self.repo / new, body.replace("assertThat(2).isEqualTo(2);", ""))
+        commit()
+        (self.repo / old).unlink()
+        self.assertIn("删掉了", gate.violations(self.repo, {old}, ["app/"])[0])
+        git(self.repo, "checkout", "--", old)
+        store.write_text(self.repo / new, body)
+        commit()
+        (self.repo / old).unlink()
+        self.assertEqual(gate.violations(self.repo, {old}, ["app/"]), [])
+        commit()
+        (self.repo / twin).unlink()
+        self.assertIn("删掉了", gate.violations(self.repo, {twin}, ["app/"])[0])
 
     def test_weakened_tests_are_caught(self):
         """削弱已有测试、数得出来的都拦得住：删断言、删用例、跳过、只跑一个、改测试命令、在构建配置里排除；正常的改动不拦。"""

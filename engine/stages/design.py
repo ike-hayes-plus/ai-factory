@@ -67,44 +67,53 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
         f"写代码的规则，照着写：\n\n{rules}" if rules else "",
         f"本批允许改的路径：{' '.join(paths)}",
         f"要删除或改名文件用 `python3 {session.GATE} delete <路径>…`、`move <原路径> <新路径>`。改完运行 `python3 {session.GATE}` 自测（{session.PATIENCE}）。{session.single(job.cfg)}解决不了的按技能里的格式提一个要用户决定的问题。"]), "rescue", near=paths)
-    reply = session.reply_json(out) or {}
-    allow, refused = _allow(job, batch, reply.get("allow"))
-    more = [a["file"] for a in allow]
-    # 拆工单时没写明会跟着变的旧测试，也由它补：写明是哪个测试文件、旧断言为什么不成立了，评审逐个核对
-    tests = [a for a in reply.get("assertions") or [] if isinstance(a, dict) and str(a.get("why") or "").strip() and any(kind.search(str(a.get("file") or "")) for kind in (config.TEST_FILE, gate.SNAPSHOT, gate.BUILD_CONFIG))
-             and git.within(a["file"], paths + more)] if isinstance(reply.get("assertions"), list) else []
-    asserted = gate.allowed(batch, key="assertions") + [a["file"] for a in tests]
-    draft, paths = reply.get("question"), paths + more + ([batch["contract"]] if batch.get("contract") else [])
-    if isinstance(draft, dict) and questions.flaws(draft, job.project) and use.get("session"):      # 问题不合格：退回补一次
-        _, out, _ = _session(job, f"你提的问题不合格：{'；'.join(questions.flaws(draft, job.project))}。补全后按同样的格式重新给出。", "rescue", use["session"], near=paths)
-        draft = (session.reply_json(out) or {}).get("question")
-    # 白名单外新建、架构也没补进白名单的文件：由引擎撤掉
-    git.discard(job.wt, {f for f, new in git.changed(job.wt).items() if new and not git.within(f, paths)})
-    files = set(git.changed(job.wt))
-    if files and not draft:
-        ok, files, made, text = gate.sync(job.project, job.wt, files, job.id)
-        if ok:
-            from stages import develop      # develop 也要用本文件
-            ok, text = develop.gated(job, files, allowed=paths + made, assertions=asserted)
-        if ok:
-            touched(job, files)
-            done, why = git.commit(job.wt, message, files)
-            if done:
-                if patch:
-                    patch.unlink(missing_ok=True)
-                def edit(b: dict) -> None:
-                    t = next((t for t in b["tickets"] if t["id"] == ticket), b["tickets"][-1])
-                    t["allowed_paths"].extend(more)
-                    t["claimed"] = [*(t.get("claimed") or []), *({**a, "folder": True} for a in allow)]
-                    t["assertions"] = [*(t.get("assertions") or []), *(a["file"] for a in tests)]
-                    if batch.get("contract") in files:
-                        b["contract_changed"] = "；".join(p for p in (b.get("contract_changed"), str(reply.get("contract") or "没说改了什么")) if p)
-                    b["changed_tests"] = [*(b.get("changed_tests") or []), *({"file": a["file"], "why": a["why"]} for a in tests)]
-                if more or tests or batch.get("contract") in files:
-                    store.change(job.project, "batches", job.target, edit)
-                return out.strip()
-            text = f"提交失败：{why[-300:]}"
-        problem = f"{problem}\n\n架构接手后门禁仍没过：\n{gate.clip(chr(10).join([*refused, text]), 4000)}"
+    own, said, words = paths, {}, []
+    for again in (True, False):
+        reply = {**said, **{k: v for k, v in (session.reply_json(out) or {}).items() if v}}      # 退回去改的那次没再提的，照上次说的算
+        allow, refused = _allow(job, batch, reply.get("allow"))
+        more = [a["file"] for a in allow]
+        # 拆工单时没写明会跟着变的旧测试，也由它补：写明是哪个测试文件、旧断言为什么不成立了，评审逐个核对
+        tests = [a for a in reply.get("assertions") or [] if isinstance(a, dict) and str(a.get("why") or "").strip() and any(kind.search(str(a.get("file") or "")) for kind in (config.TEST_FILE, gate.SNAPSHOT, gate.BUILD_CONFIG))
+                 and git.within(a["file"], own + more)] if isinstance(reply.get("assertions"), list) else []
+        asserted = gate.allowed(batch, key="assertions") + [a["file"] for a in tests]
+        draft, paths = reply.get("question"), own + more + ([batch["contract"]] if batch.get("contract") else [])
+        if isinstance(draft, dict) and questions.flaws(draft, job.project) and use.get("session"):      # 问题不合格：退回补一次
+            _, out, _ = _session(job, f"你提的问题不合格：{'；'.join(questions.flaws(draft, job.project))}。补全后按同样的格式重新给出。", "rescue", use["session"], near=paths)
+            draft = (session.reply_json(out) or {}).get("question")
+        # 白名单外新建、架构也没补进白名单的文件：由引擎撤掉
+        git.discard(job.wt, {f for f, new in git.changed(job.wt).items() if new and not git.within(f, paths)})
+        files = set(git.changed(job.wt))
+        if files and not draft:
+            ok, files, made, text = gate.sync(job.project, job.wt, files, job.id)
+            if ok:
+                from stages import develop      # develop 也要用本文件
+                ok, text = develop.gated(job, files, allowed=paths + made, assertions=asserted)
+            if ok:
+                touched(job, files)
+                done, why = git.commit(job.wt, message, files)
+                if done:
+                    if patch:
+                        patch.unlink(missing_ok=True)
+                    def edit(b: dict) -> None:
+                        t = next((t for t in b["tickets"] if t["id"] == ticket), b["tickets"][-1])
+                        t["allowed_paths"].extend(more)
+                        t["claimed"] = [*(t.get("claimed") or []), *({**a, "folder": True} for a in allow)]
+                        t["assertions"] = [*(t.get("assertions") or []), *(a["file"] for a in tests)]
+                        if batch.get("contract") in files:
+                            b["contract_changed"] = "；".join(p for p in (b.get("contract_changed"), str(reply.get("contract") or "没说改了什么")) if p)
+                        b["changed_tests"] = [*(b.get("changed_tests") or []), *({"file": a["file"], "why": a["why"]} for a in tests)]
+                    if more or tests or batch.get("contract") in files:
+                        store.change(job.project, "batches", job.target, edit)
+                    return "\n\n".join([*words, out.strip()])
+                text = f"提交失败：{why[-300:]}"
+            left = gate.clip(chr(10).join([*refused, text]), 4000)
+            if again and use.get("session"):
+                said, words = reply, [out.strip()]
+                _, out, use = _session(job, f"你改完后门禁还没过：\n\n{left}\n\n把这些也改好，还给开发做的那种也一样：过了门禁才交得回去。上面规定的格式照旧，说过的 allow、assertions 不用再写。",
+                                       "rescue", use["session"], near=paths)
+                continue
+            problem = f"{problem}\n\n架构接手后门禁仍没过：\n{left}"
+        break
     git.save_patch(job.wt, patch or store.state(job.project) / "patches" / f"{batch['id']}-rescue.patch")
     # 修不过时提的问题不自动按推荐定：没有新信息，答完多半接着撞同类错
     raise questions.Stuck(problem, {**draft, "repair": True} if isinstance(draft, dict) else None)
@@ -157,6 +166,7 @@ def ticket_flaws(job, t, where: str, rid: str) -> list[str]:
         (strings(t.get("allowed_paths")) and any(p.startswith(gate.FROZEN) for p in t["allowed_paths"]), "的 allowed_paths 不能包含需求、设计文档和项目配置"),
         (not strings(t.get("out_of_scope", [])), "的 out_of_scope 是字符串列表"),
         (not strings(t.get("assertions") or []), "的 assertions 是字符串列表"),
+        (any("（" in str(p) for k in ("allowed_paths", "assertions") if strings(t.get(k) or []) for p in t.get(k) or []), "的 allowed_paths、assertions 只写路径，说明写进 acceptance：门禁拿整串去对文件，带了说明就对不上"),
         (not strings(t.get("provides") or []), "的 provides 是字符串列表"),
     ) if bad]
 

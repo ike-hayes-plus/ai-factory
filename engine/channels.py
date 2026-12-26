@@ -97,17 +97,21 @@ def _need(wants: list[str]) -> float:
     return next((float(w.removeprefix(NEEDS)) for w in wants if w.startswith(NEEDS)), 0)
 
 
-def _ahead(queue: Path, me: Path, seconds: float = 0, memory: float = 0, room=lambda wants: False) -> set[str]:
+def _ahead(queue: Path, me: Path, seconds: float = 0, memory: float = 0, room=lambda wants: False, due=lambda wants: False) -> set[str]:
     """排在我前面的等待者要的通道。前面有在等别人跑完的，而我不会让它更晚开始，它和排在它后面的就都不算挡着我，机器别空着。
     两种情况不会让它更晚（照 Slurm 的 backfill）：我预计要 seconds 秒，赶得及在那之前跑完；
     或者它等的是容器内存，等到它放得下的时候我还在跑也照样放得下（room）。
-    等容器内存的，连同排在它后面也要起容器的，都不挡不起容器的（memory 是 0）：它们有空通道也进不去。"""
+    等容器内存的，连同排在它后面也要起容器的，都不挡不起容器的（memory 是 0）：它们有空通道也进不去。
+    前面那位的内存刚腾出来（due）、自己还没来得及看见的：它写的“预计空到几点”是腾出来之前的，不能拿来插队，让它先进。"""
     taken: set[str] = set()
     crowded = False
     for f in waiting(queue):
         if f.name >= me.name:
             break
         wants = store.read_json(f) or []
+        if memory and CROWDED in wants and due(wants):
+            taken |= set(wants)
+            continue
         if seconds and any(w.startswith(SPARE) and time.time() + seconds <= float(w.removeprefix(SPARE)) for w in wants):
             break
         crowded = crowded or CROWDED in wants
@@ -129,11 +133,11 @@ def _memory(lane: Path) -> Path:
 
 
 @contextmanager
-def _channel(paths: list[Path], project: Path, job: str, ready=lambda lane: "", queue: str = "", seconds: float = 0, spare=lambda why: 0.0, memory: float = 0, room=lambda wants: False):
+def _channel(paths: list[Path], project: Path, job: str, ready=lambda lane: "", queue: str = "", seconds: float = 0, spare=lambda why: 0.0, memory: float = 0, room=lambda wants: False, due=lambda wants: False):
     """名次是到的时间加预计要跑多久（seconds）：一样长的先来先跑，短的可以插到长的前面；长的最多被晚到不超过它自己用时的插队，不会一直轮不上。
     排在前面的人要的通道，后来的不抢；前面的人用不了的通道（整批的不用留给工单的那条），后来的照用。
     只靠抢锁的话，工单一张接一张地来，整批的可能一直轮不上。
-    ready 在占到通道后问现在能不能开始：能就返回空，不能就返回在等什么的记号；spare 说预计什么时候等得到；room 见 _ahead。"""
+    ready 在占到通道后问现在能不能开始：能就返回空，不能就返回在等什么的记号；spare 说预计什么时候等得到；room、due 见 _ahead。"""
     line = store.HOME / "channels" / "queue" / (queue or paths[0].stem)
     line.mkdir(parents=True, exist_ok=True)
     low = bool(job) and (store.load(project, "jobs", job) or {}).get("kind") == "daily"     # 兜底给交付让路
@@ -145,7 +149,7 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda lane: "", 
         while held is None:
             if cancelled():
                 raise Cancelled
-            taken = _ahead(line, me, seconds, memory, room)
+            taken = _ahead(line, me, seconds, memory, room, due)
             held = next(filter(None, map(_grab, (p for p in paths if p.name not in taken))), None)
             if held and {STALLED, CROWDED} & taken:       # 排在前面的在等内存或等换构件的：它没进去，后来的也不进
                 held.close()
@@ -245,6 +249,11 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
                 return round(used + need + memory, 3) <= total and len(set(wants) & {p.name for p in lanes} - left) > 1
         return False
 
+    def due(wants: list[str]) -> bool:
+        """前面那位在等容器内存，而现在已经放得下它了。"""
+        used = sum(m for _, m, _ in running())
+        return not used or round(used + _need(wants), 3) <= resources.container_memory()
+
     def ready(lane: Path) -> str:
         if not roomy():
             return STALLED
@@ -259,7 +268,7 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
         store.write_json(_memory(lane), memory)      # 离开队伍之前记好，后来的才算得到
         return ""
     try:
-        with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build", seconds, spare, memory, room) as lane:
+        with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build", seconds, spare, memory, room, due) as lane:
             yield lane
     finally:
         release(shared)

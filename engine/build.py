@@ -884,7 +884,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     取不到、而改动影响不到它的，可以取 FACTORY_ORIGINAL（主分支上那份的指纹，没有就是 -）。
     heavy 是整批的：只用一部分构建通道、降低优先级，给工单的让路。changed 是这次要验的改动，命令从 FACTORY_CHANGED 指的文件里读得到；
     同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。retry 是有意原样再跑（超时、不稳定），报表不算白跑。命令报告环境坏了的抛出 Stuck：让谁改代码都没用。
-    同一个作业里同样的内容没过的，再来只独占着重跑一次（过了是测试不稳定），还没过就直接给上次的输出，不一遍遍地跑。
+    同一个作业里同样的内容没过的，再来只重跑一次（测试独占着跑，过了是测试不稳定；编译和静态检查的错和机器忙不忙无关，不等独占），还没过就直接给上次的输出，不一遍遍地跑。
     模块配了测试报告（reports）的，测试跑完比用例：原来通过的用例少了或被跳过，算没过（allow 是工单写明要改的旧测试）；
     baseline 是每日检查在主分支上跑的，整套测试的用例记成以后比的依据。"""
     changed = _seen(cfg, name, kind, changed)
@@ -921,7 +921,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     if kind == "build":     # 构建到一半没过，产物可能半新半旧：先作废记录，成功了再记
         store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k != name})
     light = kind == "lint" and not cfg["modules"][name]["heavy_lint"]     # 静态检查不构建，不排队；要类型信息、和构建一样重的（tsc 这类）照样排
-    with channels.reading(project, job) if light else channels.build(project, job, heavy, alone=retry, seconds=records.expected(project, kind, name), memory=_containers(project, cfg, [name], kind)) as lane:
+    with channels.reading(project, job) if light else channels.build(project, job, heavy, alone=asked or retry and kind not in ("build", "lint"), seconds=records.expected(project, kind, name), memory=_containers(project, cfg, [name], kind)) as lane:
         env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)       # 同时跑的构建各自一个号，测试拿它错开端口和库名；不排队的静态检查另一个号
         _turn([name], kind)
         started = time.time()
