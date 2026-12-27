@@ -44,6 +44,7 @@ from xml.sax.saxutils import escape
 import build
 import config
 import git
+import gate
 import job
 import records
 import resources
@@ -298,7 +299,7 @@ def modules() -> str:
     cfg = config.committed(project) if project else {}
     if not cfg.get("discover"):
         return "先登记项目，并在 factory.toml 里写好 discover（怎么从构建工具读出模块和依赖）、提交"
-    found, text = job.discover(project, cfg, git.pinned(project, "discover", cfg["main"]))
+    found, text = gate.discover(project, cfg, git.pinned(project, "discover", cfg["main"]))
     if found is None:
         return f"discover 命令没跑成：{text[-500:]}"
     known = {m["path"] for m in cfg["modules"].values()}

@@ -4,6 +4,7 @@
 开发会话自测时在工作间里直接运行本文件；引擎在工单做完、整批做完、变基之后调用 check()。
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -235,9 +236,33 @@ def _batch(project: Path, job: str) -> dict:
     return store.load(project, "batches", target) or {}
 
 
+def discover(project: Path, cfg: dict, wt: Path, key: str = "") -> tuple[dict | None, str]:
+    """跑项目的 discover 命令，返回 (构建工具知道的模块和依赖, 输出)；没跑成的是 None。"""
+    log = store.state(project) / "logs" / f"discover-{key or 'manual'}.log"
+    code, _, timed_out = build.execute(project, key, cfg["discover"], wt, {**os.environ}, cfg["limits"].get("scope", SCOPE_SECONDS), log, own=wt)
+    text = log.read_text(encoding="utf-8", errors="replace")
+    try:
+        found = json.loads(text[text.index("{"):]) if code == 0 and not timed_out else None
+    except ValueError:
+        found = None
+    return found, text
+
+
+def missed(project: Path, wt: Path, cfg: dict, job: str) -> dict[str, list[str]]:
+    """这一批改了构建清单（pom.xml、package.json 这类）、又给已有模块加了依赖，factory.toml 还没登记的：模块 → 漏了哪些。
+    漏了的话上游不先构建，拿到的是旧产物。项目配了 discover 才查得出；没跑成的当作没有，照旧由每日对照报出来。"""
+    changed = [*git.changed(wt), *git.sh(wt, "diff", "--name-only", f"{cfg['main']}...HEAD")[1].splitlines()] if cfg["discover"] else []
+    if not any(Path(f).name in config.UNITS for f in changed):
+        return {}
+    return config.missed(cfg, discover(project, cfg, wt, job)[0])
+
+
 def _config(project: Path, wt: Path, job: str) -> dict:
-    """工作间里的配置，加上这个需求确认时同意新加、目录已经建出来的模块。"""
-    return config.load(wt, (store.load(project, "requirements", _batch(project, job).get("requirement", "")) or {}).get("new_modules") or "")
+    """工作间里的配置，加上这个需求确认时同意新加、目录已经建出来的模块，和这一批新加、还没登记的依赖。"""
+    cfg = config.load(wt, (store.load(project, "requirements", _batch(project, job).get("requirement", "")) or {}).get("new_modules") or "")
+    for name, more in missed(project, wt, cfg, job).items():
+        cfg["modules"][name]["deps"] += more
+    return cfg
 
 
 SECTION = re.compile(rf"^\[(\S+ (?:{'|'.join(build.LABEL.values())}))\]\n", re.M)      # 门禁报错里每个没过的模块、步骤一段
@@ -810,7 +835,7 @@ def recheck(project: Path, at: str, name: str, cases: list[str], files: set[str]
 
 def _one(project: Path, wt: Path, args: list[str], job: str) -> int:
     """替开发单跑一个测试：先把这个模块依赖的模块构建出来，再跑模块配的 one 命令。"""
-    cfg = config.load(wt)
+    cfg = _config(project, wt, job)
     able = [n for n, m in cfg["modules"].items() if m["one"]]
     if len(args) != 2 or args[0] not in able or not re.fullmatch(r"[^\s\-][^\n\r\0]{0,300}", args[1]):
         print(f"用法：test <模块> <测试名>。能单跑的模块：{'、'.join(able) or '没有，用自测'}")

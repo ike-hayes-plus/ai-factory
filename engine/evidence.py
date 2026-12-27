@@ -47,7 +47,7 @@ def wrong_place(wt: Path, main: str, file, missing: bool = False) -> str:
     return f"{rel} 没有第 {line} 行" if line > len(_text(wt / rel).splitlines()) else ""
 
 
-NOTHING = re.compile(r"\s*((import|from|package|using|use)\s+[\w.*{'\"@:]+|#include\b|require\s*\(|export\s*[*{])[^=]*$")       # 引入和包名：哪个文件都有，说明不了做到了什么
+NOTHING = re.compile(r"\s*((import|from|package|using|use)\s+[\w.*{'\"@:]+|#include\b|require\s*\(?\s*['\"]|export\s*[*{])[^=]*$")       # 引入和包名：哪个文件都有，说明不了做到了什么
 
 
 def passages(quote, text: str) -> list[int]:
@@ -76,23 +76,28 @@ def cited(wt: Path, file, quote) -> bool:
     return bool(rel) and within(quote, _text(wt / rel))
 
 
-def _gone(wt: Path, gone: str, base: str) -> str:
-    """说删掉了的：要是 base 以来真删掉的，现在也搜不到了。删的是代码，文档里还提到它不算没删。"""
+def _gone(wt: Path, gone: str, base: str, file="", why="") -> str:
+    """说删掉了的：要是 base 以来真删掉的，现在也搜不到了。删的是代码，文档里还提到它不算没删。
+    整个文件删掉的写它的路径；从 file 里搬走、别处还有的，要真从 file 里删干净了，并写 why。"""
+    if gone in git.sh(wt, "diff", "--no-renames", "--diff-filter=D", "--name-only", f"{base}...HEAD")[1].splitlines():
+        return ""
     if len(flat(gone)) < LEAST or "\n" in gone:
-        return "gone 写删掉的那一行里有代表性的一段"
-    removed, file, body = set(), "", False       # body：在改动的内容里，不是文件头（SQL 的注释也是 -- 开头）
+        return "gone 只写一行：删掉的那行里有代表性的一段；整个文件删掉或搬走的，写它原来的路径"
+    removed, now, body = set(), "", False       # body：在改动的内容里，不是文件头（SQL 的注释也是 -- 开头）
     for line in git.sh(wt, "diff", "--no-renames", "-U0", f"{base}...HEAD")[1].splitlines():
         body = not line.startswith("diff --git ") and (body or line.startswith("@@"))
         if not body and line.startswith("--- a/"):
-            file = line[6:]
+            now = line[6:]
         elif body and line.startswith("-") and gone in line:
-            removed.add(file)
+            removed.add(now)
     if not removed:
         return f"改动里没有删掉过 {gone}"
     code = any(not f.lower().endswith(config.DOCS) for f in removed)
     left = [f for f in git.sh(wt, "grep", "-l", "--untracked", "-F", "-e", gone)[1].splitlines()
             if not f.startswith(OURS) and not (code and f.lower().endswith(config.DOCS))]
-    return f"说删掉了的 {gone} 在 {left[0]} 里还有" if left else ""
+    if not left or (rel := place(wt, file)[0]) in removed and rel not in left and len(flat(why)) >= LEAST:
+        return ""
+    return f"说删掉了的 {gone} 在 {left[0]} 里还有。要求的是从某个文件里拿掉、别处本来就该有的，加上 file（从哪个文件拿掉的）和 why（别处还有为什么不要紧）"
 
 
 def unproved(wt: Path, proof, base: str, output: str = "") -> str:
@@ -101,7 +106,7 @@ def unproved(wt: Path, proof, base: str, output: str = "") -> str:
     if not isinstance(proof, dict) or not any(proof.get(k) for k in ("file", "gone", "ran")):
         return "没有给证据"
     if proof.get("gone"):
-        return _gone(wt, str(proof["gone"]).strip(), base)
+        return _gone(wt, str(proof["gone"]).strip(), base, proof.get("file"), str(proof.get("why") or ""))
     if proof.get("ran"):
         return "" if within(proof["ran"], output) else "运行项目成功的那次输出里没有这段话"
     rel, line = place(wt, proof.get("file"))

@@ -233,17 +233,20 @@ def run(job) -> None:
         f"用户提的需求：\n{r['text']}",
         "需求职责的理解：\n无歧义：\n" + "\n".join(f"- {c}" for c in found["clear"]) + "\n有歧义、已经要问用户的：\n"
         + "\n".join(f"- {u['point']}：{u['question']}" for u in unclear),
-        "验收场景（查它有没有覆盖需求的每一条；没覆盖到的写成新的场景补上）：\n" + "\n".join(f"- {x}" for x in found["scenarios"]),
+        "验收场景（逐条查写得对不对，写错的列进 wrong；再查有没有覆盖需求的每一条，没覆盖到的写成新的场景补上）：\n" + "\n".join(f"- {x}" for x in found["scenarios"]),
         "已列出的授权：\n" + ("\n".join(f"- {g['what']}" + (f"：{'、'.join(g['paths'])}" if g.get("paths") else "") for g in found["grants"]) or "没有"),
         "受保护的路径（没列进授权的，确认以后不许改）：" + "、".join(job.cfg["protected"]) if job.cfg["protected"] else "", decisions.told(job.project)]),
         lambda d: [why for bad, why in ((not _points(d.get("missed")), "missed 每项要有 point、question、recommend、reason，没有就给空列表"),
                                         (not isinstance(d.get("scenarios", []), list) or not all(isinstance(s, str) and s.strip() for s in d.get("scenarios", [])),
                                          "scenarios 是要补的验收场景，字符串列表，没有就给空列表"),
+                                        (not _wrong(d.get("wrong", []), found["scenarios"]), "wrong 每项要有 scenario（照抄已有的那一条，一字不差）、should（改成什么，整条不该有就给空字符串）和 why（和哪一条需求、文档或代码矛盾），没有就给空列表"),
                                         (not _grants(d.get("grants", [])), "grants 是漏列的授权，每项要有 what 和 why，paths 是路径的列表，没有就给空列表"),
                                         (not _tools(d.get("tools", [])), TOOLS)) if bad])
     unclear += [{**m, "by": "critic"} for m in missed["missed"]]
-    found["scenarios"] += missed.get("scenarios", [])
+    fixed = {w["scenario"]: w["should"].strip() for w in missed.get("wrong", [])}
+    found["scenarios"] = [t for t in (fixed.get(x, x) for x in found["scenarios"]) if t] + missed.get("scenarios", [])
     found["grants"] += missed.get("grants", []) + _install(job, [*found.get("tools", []), *missed.get("tools", [])])
+    found["grants"] += _indexed(job, found["grants"])
     store.write_text(store.state(job.project) / "scenarios" / f"{r['id']}.md", "\n".join(f"- {s}" for s in found["scenarios"]) + "\n")
     added = found.get("new_modules") or ""
     names = sorted(tomllib.loads(added).get("modules", {})) if added else []
@@ -252,6 +255,22 @@ def run(job) -> None:
         "state": "pending", "title": found["title"], "clear": clear, "unclear": unclear, "grants": found["grants"],
         "modules": found["modules"] + names, "ticket": found["ticket"] if small(found) else None, "depends": found.get("depends", []), "new_modules": added,
         "repair": bool(r.get("repair") or found.get("repair")), "mends": r.get("mends") or (found["modules"] if found.get("repair") else [])})
+
+
+def _wrong(rows, scenarios: list[str]) -> bool:
+    """挑漏指出的写错的验收场景：说得出是哪一条、改成什么、为什么。"""
+    return isinstance(rows, list) and all(isinstance(w, dict) and w.get("scenario") in scenarios and isinstance(w.get("should"), str)
+                                          and isinstance(w.get("why"), str) and w["why"].strip() for w in rows)
+
+
+def _indexed(job, grants: list[dict]) -> list[dict]:
+    """要新增受保护的文档，索引也得加一行：没列就补上，和需求一起给用户确认，不等做到一半再停下来要。"""
+    index, paths = job.cfg.get("docs_index"), [p for g in grants for p in g.get("paths") or []]
+    under = lambda f, p: f == p or p.endswith("/") and f.startswith(p)
+    if not index or not any(under(index, p) for p in job.cfg["protected"]) or any(under(index, p) for p in paths):
+        return []
+    new = [p for p in paths if p.endswith(".md") and p.startswith(index.rpartition("/")[0] + "/") and not (job.project / p).exists()]
+    return [{"what": f"文档索引 {index} 给新增的 {'、'.join(new)} 加上对应的行", "why": "新增文档要登记进索引", "paths": [index]}] if new else []
 
 
 def _new_modules(job, text: str) -> str:

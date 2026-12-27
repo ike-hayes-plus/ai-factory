@@ -44,6 +44,8 @@ def flaws(q: dict, project: Path | None = None) -> list[str]:
         out.append("选项的 grant 是路径的列表")
     elif not all(isinstance(o.get("first", ""), str) for o in options):
         out.append("选项的 first 是一段话：先另做的修复要改什么")
+    elif not all(isinstance(o.get("also", ""), str) and not (o.get("also", "").strip() and o.get("first", "").strip()) for o in options):
+        out.append("选项的 also 是一段话：另开的需求要做什么；要等它合入的写 first，两个只写一个")
     elif project and (gone := [o["first"] for o in options if NUMBER.fullmatch(o.get("first", "").strip()) and not store.load(project, "requirements", o["first"].strip())]):
         out.append(f"选项的 first 写的需求不存在：{'、'.join(gone)}")
     if q.get("basis") not in BASES:
@@ -104,15 +106,16 @@ def answer(project: Path, qid: str, choice: int, note: str = "", by: str = "user
     return _apply(project, store.change(project, "questions", qid, {"state": "answered", "choice": choice, "note": note, "by": by, "answered": store.now()}))
 
 
-def _first(project: Path, q: dict, text: str, note: str) -> str:
-    """选了“先另做一个修复”的：替用户提这条需求，返回编号；写的是已有需求的编号就等那一条。提过了的（断在半路又来一遍）不重复提。"""
+def _first(project: Path, q: dict, text: str, note: str, wait: bool = True) -> str:
+    """选了“先另做一个修复”（wait）或“另开一条、不等它”的：替用户提这条需求，返回编号；写的是已有需求的编号就等那一条。提过了的（断在半路又来一遍）不重复提。"""
     from stages import requirement      # 它也要用本文件
     if NUMBER.fullmatch(text.strip()):
         return text.strip()
     owner = q["batch"] or q["requirement"]
     made = next((r["id"] for r in store.every(project, "requirements") if r.get("asked_in") == q["id"]), "")
     said = requirement.masked(text.strip() + (f"\n用户的补充说明：{note.strip()}" if note.strip() else ""))
-    return made or requirement.submit(project, f"{said}\n\n{owner} 停下来等它合入才能接着做：只做上面说的，不依赖 {owner}，也不改 {owner} 正在做的内容。", asked_in=q["id"])
+    return made or requirement.submit(project, f"{said}\n\n" + (f"{owner} 停下来等它合入才能接着做：只做上面说的，不依赖 {owner}，也不改 {owner} 正在做的内容。" if wait
+                                                                    else f"这是 {owner} 留下、说好另开一条需求做的，{owner} 不等它：只做上面说的。"), asked_in=q["id"])
 
 
 def freed(project: Path, kind: str, x: dict) -> bool:
@@ -138,6 +141,8 @@ def _apply(project: Path, q: dict) -> dict:
         store.change(project, "requirements", rid, lambda r: granted in r.setdefault("grants", []) or r["grants"].append(granted))
     fix = _first(project, q, option["first"], q["note"]) if option.get("first", "").strip() and (q["batch"] or q["requirement"]) else ""
     wait = f"先做 {fix}，合入后自动接着做" if fix else ""
+    if option.get("also", "").strip() and (q["batch"] or q["requirement"]):        # 说了另开一条的，当场提上，不靠谁记着
+        _first(project, q, option["also"], q["note"], wait=False)
     if q.get("daily") and "wide" in option:      # 每日检查要不要验全部模块：下回检查按它定
         store.update(store.state(project) / "daily.json", lambda d: d.update(wide=option["wide"], date=""))
     if q["batch"]:

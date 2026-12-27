@@ -229,16 +229,36 @@ def _settled(project: Path, items: dict[str, str]) -> list[dict]:
     return [{**d, "items": sorted(k for k, x in last.items() if x["id"] == d["id"])} for d in {x["id"]: x for x in last.values()}.values()]
 
 
+def _overruled(project: Path, items: dict[str, str]) -> dict[str, set[str]]:
+    """用户确认时没照推荐答的：场景是照推荐写的，被这条回答推翻了的归给它，不用再停下来问一遍。回答本身也是要核对的一条。"""
+    out = {}
+    for rid in dict.fromkeys(k.rpartition(".")[0] for k in items):
+        for u in (store.load(project, "requirements", rid) or {}).get("unclear") or []:
+            if (said := (u.get("answer") or "").strip()) and said != u["recommend"].strip():
+                out |= {k: {s for s in items if s.startswith(f"{rid}.S")} for k, v in items.items() if k.startswith(f"{rid}.A") and v.startswith(f"{u['point']}：{u['question']}")}
+    return out
+
+
 def _told(owner: dict, settled: list[dict]) -> str:
     """owner 自己的决定，加上别处答过、也管着这次要核对的场景的。"""
     own = owner.get("decisions") or []
     return questions.decided({"decisions": own + [d for d in settled if d["id"] not in {x["id"] for x in own}]})
 
 
-def _waived(proof: dict, k: str, later: dict[str, set[str]]) -> bool:
-    """说这一条不归这一批的，归谁要真有：later 是能归给谁（批次、需求、答过的问题）→ 能归给它的是哪几条。"""
+def _waived(proof: dict, k: str, later: dict[str, set[str]], items: dict[str, str]) -> bool:
+    """说这一条不归这一批的，归谁要真有：later 是能归给谁（批次、需求、答过的问题）→ 能归给它的是哪几条。
+    归给用户确认时的回答的，要引出回答的哪一句（quote）推翻了场景的哪一句（against）：不然什么都能往它身上推。"""
     who = str(proof.get("later") or "").strip()
-    return who in later and bool(str(proof.get("why") or "").strip()) and k in later[who]
+    if who not in later or not str(proof.get("why") or "").strip() or k not in later[who]:
+        return False
+    return not re.search(r"\.A\d+$", who) or evidence.within(proof.get("quote"), items[who].rpartition(" → ")[2]) and evidence.within(proof.get("against"), items[k])
+
+
+def _untested(cfg: dict, k: str, proofs: list[dict]) -> bool:
+    """验收场景只引了模块里的实现代码、没引测试：整体检查会要测试，到那时再补就要另出一批，这里就分清是漏写了还是测不了。"""
+    files = [str(p.get("file") or "").rsplit(":", 1)[0] for p in proofs if p.get("quote") and not p.get("later")]
+    return bool(re.search(r"\.S\d+$", k) and files) and all(config.owner(cfg, f) and not config.TEST_FILE.search(f) and not config.DATA.search(f) and not f.endswith(config.DOCS) for f in files) \
+        and not any(p.get("ran") or p.get("record") or str(p.get("untested") or "").strip() for p in proofs)
 
 
 def _same(proofs: dict[str, list[dict]], items: dict[str, str]) -> list[str]:
@@ -284,18 +304,22 @@ def _flaws(job, d: dict, items: dict[str, str], needed: set[str], given: str, ba
             if told and str(p.get("wrong") or "").strip() and k not in answered:      # 场景本身写错了：由 _verdict 停下问用户
                 continue
             if told and p.get("later"):
-                why = "" if _waived(p, k, later) else f"later 只能写这一条真归的那个（{'、'.join(later) or '现在没有'}），并在 why 里写为什么"
+                why = "" if _waived(p, k, later, items) else f"later 只能写这一条真归的那个（{'、'.join(w for w in later if k in later[w]) or '现在没有'}），并在 why 里写为什么；归给用户回答（编号带 .A）的还要在 quote 照抄回答里的那一句、against 照抄场景里被它推翻的那一句"
             elif p.get("record"):
                 why = "" if _recorded(job, p["record"], given) else f"检查记录里没有“{str(p['record'])[:80]}”这一行，照抄提示里的整行"
             elif p.get("wrong"):
                 why = "用户已经答过这一条以哪个为准，照用户的决定核对" if k in answered else "wrong 只用在验收场景上"
             else:
-                why = evidence.unproved(job.wt, p, base, ran[1] if ran and not ran[0] else "")
+                # 需求的场景说要删掉的，可能前面的批次就删了、已经合入：从需求开工时算起
+                since = told and p.get("gone") and (store.load(job.project, "requirements", k.rsplit(".", 1)[0]) or {}).get("base") or base
+                why = evidence.unproved(job.wt, p, since, ran[1] if ran and not ran[0] else "")
                 f = items[k].split(MILD)[0] if k.startswith(OLD) else ""
                 if not why and f and (job.wt / f).is_file() and str(p.get("file") or "").rsplit(":", 1)[0] != f:      # 搬走了、删了的，引搬到的地方或写 gone
                     why = f"要引 {f} 自己现在的原文"
             if why:
                 out.append(f"{k} 没核对清楚：{why}")
+        if _untested(job.cfg, k, proofs.get(k) or []):
+            out.append(f"{k} 只引了实现代码，没有测试：有测试的引测试里的断言；该有而没写的列成阻断项；确实测不了的加上 untested，写为什么")
     return out + _same({k: ps for k, ps in proofs.items() if k in needed}, items)
 
 
@@ -354,7 +378,7 @@ def _verdict(job, prompt: str, resume: str, step: str, name: str, runs: bool, it
     return data, sid, why
 
 
-def _held(job, rv: dict, items: dict[str, str], later: dict[str, set[str]]) -> dict:
+def _held(job, rv: dict, items: dict[str, str], later: dict[str, set[str]], base: str) -> dict:
     """上一轮的证据里现在还站得住的：条目没变，那段原文还在、文件没动过。引的是测试的，它现在过不过由门禁跑；引的是实现代码的，
     它所在的模块和上游也都没动过才算。其余的复审时重新核对。"""
     touched = set(git.sh(job.wt, "diff", "--name-only", "--no-renames", f"{rv.get('head') or 'HEAD'}..HEAD")[1].splitlines())
@@ -364,11 +388,11 @@ def _held(job, rv: dict, items: dict[str, str], later: dict[str, set[str]]) -> d
         if k.startswith(OLD) and items[k].partition(" 没有变松")[0] in touched:
             return False
         if p.get("later"):
-            return _waived(p, k, later)
+            return _waived(p, k, later, items)
         file = evidence.place(job.wt, p.get("file"))[0]
         n = config.owner(job.cfg, file)
         still = config.TEST_FILE.search(file) or not touched or n and not moved & ({n} | config.upstream(job.cfg, {n}))
-        return bool(p.get("file") and file not in touched and still) and not evidence.unproved(job.wt, p, job.cfg["main"])
+        return bool(p.get("file") and file not in touched and still) and not evidence.unproved(job.wt, p, base)
     return {k: ps for k, ps in (rv.get("checked") or {}).items() if k in items and all(stands(k, p) for p in ps)}
 
 
@@ -418,10 +442,14 @@ def _review(job, batch: dict, rv: dict) -> dict:
         items |= theirs
         for x in undone(r):
             later[x] = later.get(x, set()) | set(theirs)
+    # 评过了、自己也把这一条推给别处的批次，不能再推给它：不然两批互相推，谁都没核对
+    for x in later:
+        proofs = ((store.load(job.project, "batches", x) or {}).get("review") or {}).get("checked") or {}
+        later[x] -= {k for k, ps in proofs.items() if any(p.get("later") for p in ps)} if isinstance(proofs, dict) else set()
     items |= mine | _kept(job)
     settled = _settled(job.project, items)
-    later |= {d["id"]: set(d["items"]) for d in settled}
-    how, held = {"items": items, "later": later, "base": job.cfg["main"]}, _held(job, rv, items, later)
+    later |= {d["id"]: set(d["items"]) for d in settled} | _overruled(job.project, items)
+    how, held = {"items": items, "later": later, "base": job.cfg["main"]}, _held(job, rv, items, later, job.cfg["main"])
     if rv.get("session"):
         data, sid, why = _verdict(job, (fixed or f"开发改完了，改动是 `git diff {rv.get('head')}..HEAD`。只核对上一轮的问题改好没有、修改有没有带来新的阻断项，"
                                   "不重新通读。") + "".join(f"\n\n{t['id']} 开发说不用改：{t['already']}。按现有代码和检查记录核对，说得不对的照旧是阻断项。" for t in batch["tickets"] if t.get("already"))
@@ -502,8 +530,16 @@ def run(job, before_change=lambda: "") -> None:
 CHECKS = 2      # 一个需求最多整体检查几次；还有问题就问用户
 
 
+def _written(job, base: str, batches: list[dict]) -> list[str]:
+    """base 以来这些批次自己提交的、现在还在的文件：工厂的提交说明都以批次或工单编号开头。"""
+    mine = "|".join(re.escape(b["id"]) for b in batches)
+    code, out = git.sh(job.wt, "log", "--format=", "--name-only", "--no-renames", "-E", f"--grep=^({mine})(-T[0-9]+)?:", f"{base}..HEAD") if mine else (1, "")
+    return [] if code else sorted(f for f in set(out.splitlines()) if (job.wt / f).is_file())
+
+
 def check(job) -> None:
-    """需求整体检查：全部批次合入后，按验收场景核对一次。有问题的交回设计出修正批次。"""
+    """需求整体检查：全部批次合入后，按验收场景核对一次。有问题的交回设计出修正批次。
+    修完再查时和整批评审的复审一样：上次核对过、引的文件没再动过的场景不重新核对；重复的代码只在上次以后改的文件里查。"""
     project, rid = job.project, job.target
     r = store.load(project, "requirements", rid)
     items = _scenarios(project, rid)
@@ -511,15 +547,25 @@ def check(job) -> None:
     changed_by = sorted({b["stop"] for b in mine if b.get("stop")}
                         | {x["id"] for x in store.every(project, "requirements") if x["id"] != rid and {b["id"] for b in mine} & set(x.get("follows", []))})
     contracts, settled = sorted({b["contract"] for b in mine if b.get("contract")}), _settled(project, items)
+    later = {**{x: set(items) for x in changed_by}, **{d["id"]: set(d["items"]) for d in settled}, **_overruled(project, items)}
+    last = r.get("checked") or {}
+    if not last or git.sh(job.wt, "merge-base", "--is-ancestor", last["head"], "HEAD")[0]:
+        last = {}
+    held = _held(job, {"head": last["head"], "checked": {k: ps for k, ps in last["proofs"].items() if last["items"].get(k) == items.get(k)}}, items, later, r["base"]) if last else {}
+    files = _written(job, last.get("head") or r["base"], mine)
     data, _, why = _verdict(job, "\n\n".join(p for p in [
         f"需求 {rid} 的批次都合入了，做整体检查。它的全部改动：`git diff {r['base']}..HEAD`（里面可能混有同期别的需求的改动，不用管）。",
+        f"这个需求上次查到提交 {last['head']}，当时查出这些问题，已经出了修正批次，先逐条核对改好没有：\n" + "\n".join(f"- {b.get('file', '')} {b['problem']}" for b in last["blocking"])
+        + "\n上次核对过、文件没再动过的场景不重看，要核对的列在最后。" if last else "",
         f"需求文档：factory/requirements/{rid}.md", f"设计和契约：{'、'.join(contracts)}",
-        "各批已经分别评审过，不重新逐行评审。只做两件事：按下面的验收场景逐条核对整个需求做对了没有；查各批之间有没有重复的代码。",
+        "各批已经分别评审过，不重新逐行评审。只做两件事：按验收场景核对整个需求做对了没有；查各批之间、和仓库里已有的有没有重复的代码。两件事都查完再给结论，有几处列几处，不要找到一处就停。",
+        f"查重复：这个需求{'上次检查以后' if last else ''}改过的文件都在下面。逐个文件过一遍它新写的类、方法、常量和测试辅助，每个按它做的事（不只按名字）在仓库里搜有没有已经做这件事的，全部过完再下结论：\n" + "\n".join(f"- {f}" for f in files) if files else "",
         f"验收场景：\n{_listed(items)}",
         f"这个需求有批次被后来的需求 {'、'.join(changed_by)} 叫停或改过，验收场景里被它取代的部分不算问题。" if changed_by else "", _told(r, settled),
-        _running(job) + "照它的输出和验收场景核对。" if job.cfg["run"] else ""] if p), "", "check", rid, bool(job.cfg["run"]), items, {}, r["base"], {**{x: set(items) for x in changed_by}, **{d["id"]: set(d["items"]) for d in settled}})
+        _running(job) + "照它的输出和验收场景核对。" if job.cfg["run"] else ""] if p), "", "check", rid, bool(job.cfg["run"]), items, held, r["base"], later)
     if data is None:
         raise questions.Stuck(f"{rid} 的整体检查没有给出能读的结论：{why}")
+    store.change(project, "requirements", rid, {"checked": {"head": git.sh(job.wt, "rev-parse", "HEAD")[1], "proofs": data["checked"], "items": items, "blocking": data["blocking"]}})
     if not data["blocking"]:
         store.change(project, "requirements", rid, {"state": "delivered", "delivered": store.now(), "note": ""})
     elif r.get("checks", 0) + 1 >= CHECKS:      # 问用户；用户说接着修，就带着这些问题回去出修正批次，次数重新算

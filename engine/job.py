@@ -120,6 +120,7 @@ def _batch(job: Job) -> tuple[bool, str]:
                 break
             written = time.time()
             deliver.add_modules(job)
+            deliver.add_deps(job)
             laps += 1
             if laps > LAPS:
                 raise questions.Stuck(f"评审、整批门禁、合入来回了 {LAPS} 遍还没交付：看一下 .factory/logs/{job.id}.log 里每一遍为什么退回，处理好再重试")
@@ -277,23 +278,11 @@ def _checkup(job: Job) -> tuple[bool, str]:
         return False, _unexpected(job, error).why
 
 
-def discover(project: Path, cfg: dict, wt: Path, key: str = "") -> tuple[dict | None, str]:
-    """跑项目的 discover 命令，返回 (构建工具知道的模块和依赖, 输出)；没跑成的是 None。"""
-    log = store.state(project) / "logs" / f"discover-{key or 'manual'}.log"
-    code, _, timed_out = build.execute(project, key, cfg["discover"], wt, {**os.environ}, cfg["limits"].get("scope", gate.SCOPE_SECONDS), log, own=wt)
-    text = log.read_text(encoding="utf-8", errors="replace")
-    try:
-        found = json.loads(text[text.index("{"):]) if code == 0 and not timed_out else None
-    except ValueError:
-        found = None
-    return found, text
-
-
 def _drift(job: Job) -> str:
     """项目配了 discover 的：构建工具说的模块和依赖跟 factory.toml 对不上的，记在每日检查的结果里提醒用户，不停下、不自动改。"""
     if not job.cfg["discover"]:
         return ""
-    found, text = discover(job.project, job.cfg, job.wt, job.id)
+    found, text = gate.discover(job.project, job.cfg, job.wt, job.id)
     problems = config.compare(job.cfg, found) if found is not None else [f"discover 命令没跑成：{text[-300:]}"]
     return ("factory.toml 和构建工具对不上：" + "；".join(problems[:10])) if problems else ""
 

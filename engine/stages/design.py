@@ -120,9 +120,13 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
 
 
 def touched(job, files) -> None:
-    """记下改过、合过冲突的文件：评审通过以后还记着的，都要复审。光比改动的内容看不出只挪了位置的。"""
+    """记下改过、合过冲突的文件：评审通过以后还记着的，都要复审。光比改动的内容看不出只挪了位置的。
+    通过的结论当场作废：留着的话，要等整批门禁、再验都跑完，快合入时才发现要复审，前面的全白跑。"""
+    def note(b: dict) -> None:
+        b["touched"] = sorted({*(b.get("touched") or []), *files})
+        (b.get("review") or {}).pop("passed", None)
     if store.load(job.project, "batches", job.target):
-        store.change(job.project, "batches", job.target, lambda b: b.update(touched=sorted({*(b.get("touched") or []), *files})))
+        store.change(job.project, "batches", job.target, note)
 
 
 def resolve(job, files: list[str]) -> str:
@@ -391,7 +395,7 @@ def plan(job, document: str) -> bool:
     news = "\n\n".join(p for p in [
         "这些需求用户不做了，设计文档里专为它们写的内容删掉（整份都是的写进 obsolete）：\n" + "\n".join(f"- {x['id']} {x.get('title', '')}：{x['design_doc']}" for x in undone) if undone else "",
         decisions.told(project), questions.decided(r),
-        "这个需求的批次都交付了，整体检查发现下面的问题，出修正批次：\n" + "\n".join(f"- {f.get('file', '')} {f['problem']}（违反：{f['violates']}）" for f in r["findings"])
+        "这个需求的批次都交付了，整体检查发现下面的问题，出修正批次。同类的问题在这个需求的全部改动里先查一遍，还有的一起修，不留到下一轮：\n" + "\n".join(f"- {f.get('file', '')} {f['problem']}（违反：{f['violates']}）" for f in r["findings"])
         if r.get("findings") else "",
         "未完成的批次：\n" + "\n".join(f"- {b['id']} {b.get('title', '')}（{b['state']}）：" + "；".join(f"{t['title']}[{t['status']}]" for t in b["tickets"]) + busy(b)
                                     for b in unfinished) if unfinished else ""] if p)
@@ -499,9 +503,35 @@ def _tickets(bid: str, drafts: list[dict], start: int) -> list[dict]:
 
 
 # ---------- 落实用户的决定 ----------
+def _last(tickets: list[dict]) -> int:
+    """最后一张工单的序号。删过工单的，按张数往下排会和已有的撞号。"""
+    return max([len(tickets), *(int(t["id"].rsplit("-T", 1)[1]) for t in tickets if "-T" in t["id"])])
+
+
+def _changed(old: dict, change: dict) -> dict:
+    """改过以后的工单。验收标准只收要加的和要去掉第几条（drop），没提到的照旧：整份重写会不声不响丢掉几条。"""
+    new = old | {k: change[k] for k in ("title", "role", "allowed_paths", "assertions", "provides", "out_of_scope") if k in change}
+    gone = {d["n"] for d in change.get("drop") or []}
+    kept = [a for n, a in enumerate(old["acceptance"], 1) if n not in gone]
+    return new | {"acceptance": kept + [a for a in change.get("acceptance") or [] if a not in kept]}
+
+
+def _left(b: dict, remove: list | None) -> dict:
+    """去掉整张不做的工单，等它的不再等。"""
+    gone = set(remove or [])
+    return b | {"tickets": [t | {"depends_on": [d for d in t.get("depends_on") or [] if d not in gone]} for t in b["tickets"] if t["id"] not in gone]}
+
+
+def _shown(tickets: list[dict]) -> str:
+    """给架构看的工单现状：没做完的连验收标准原文一起给，改的时候按编号说。"""
+    return "\n".join(f"- {t['id']} {t['title']}：{'已做完' if t['status'] == 'done' else '没做完'}" + ("" if t["status"] == "done" else (
+        (f"，要等 {'、'.join(t['depends_on'])}" if t.get("depends_on") else "") + f"；只许改 {'、'.join(t['allowed_paths'])}"
+        + "".join(f"\n  {n}. {a}" for n, a in enumerate(t["acceptance"], 1)))) for t in tickets)
+
+
 def _order(bid: str, old: list[dict], given: list[dict]) -> dict[str, list]:
     """落实决定以后每张工单要等哪几张。given 是架构给的改后的和新增的：depends_on 里写工单号，或 given 里第几张（从 0 数）；没给的照旧。"""
-    n, ids = len(old), []
+    n, ids = _last(old), []
     for t in given:
         n += not t.get("id")
         ids.append(t.get("id") or f"{bid}-T{n}")
@@ -532,22 +562,41 @@ def _idle(b: dict | None) -> bool:
     return bool(b) and b["state"] in ("waiting", "ready") and all(t["status"] == "todo" for t in b["tickets"]) and not b.get("revising") and not b.get("pending_change")
 
 
-def _merge(b: dict, given: list[dict]) -> None:
-    """把架构给的改后的和新增的工单并进这一批。"""
+def _merge(b: dict, given: list[dict], remove: list | None = None) -> None:
+    """把架构给的改后的和新增的工单并进这一批，不做的去掉。"""
+    start = _last(b["tickets"])
     order = _order(b["id"], b["tickets"], given)
-    for t in b["tickets"]:
-        change = next((x for x in given if x.get("id") == t["id"]), None)
-        if change:
-            t.update({k: change[k] for k in ("title", "role", "acceptance", "allowed_paths", "assertions", "provides") if k in change}, out_of_scope=change.get("out_of_scope", t.get("out_of_scope")) or [])
-    b["tickets"] += _tickets(b["id"], [{**t, "depends_on": []} for t in given if not t.get("id")], len(b["tickets"]))
+    change = {t["id"]: t for t in given if t.get("id")}
+    b["tickets"] = [_changed(t, change[t["id"]]) if t["id"] in change else t for t in b["tickets"]]
+    b["tickets"] += _tickets(b["id"], [{**t, "depends_on": []} for t in given if not t.get("id")], start)
     for t in b["tickets"]:
         t["depends_on"] = order[t["id"]]
+    b["tickets"] = _left(b, remove)["tickets"]
 
 
-def _given_flaws(job, b: dict, given: list, where: str = "") -> list[str]:
+def _drop_flaws(t: dict, old: dict, where: str) -> list[str]:
+    """要去掉的验收标准：写明是现有的第几条、为什么。"""
+    drop = t.get("drop") or []
+    if not isinstance(drop, list) or not all(isinstance(d, dict) and type(d.get("n")) is int and 1 <= d["n"] <= len(old["acceptance"]) and str(d.get("why") or "").strip() for d in drop):
+        return [f"{where} 的 drop 每项写 n（现有验收标准的第几条，1 到 {len(old['acceptance'])}）和 why"]
+    return []
+
+
+def _given_flaws(job, b: dict, given: list, where: str = "", remove: list | None = None) -> list[str]:
     """给一批的工单：各项齐全，只改没做的，先后成立。"""
     current = {t["id"]: t for t in b["tickets"]}
-    out = [f for n, t in enumerate(given) for f in ticket_flaws(job, {**current.get(t.get("id"), {}), **t} if isinstance(t, dict) else t, f"{where}第 {n} 张工单", b.get("requirement", ""))]
+    todo = {i for i, t in current.items() if t["status"] != "done"}
+    if remove is not None and (not isinstance(remove, list) or not all(isinstance(i, str) and i in todo for i in remove)):
+        return [f"remove 只写{where}没做完的工单号"]
+    if both := sorted({t["id"] for t in given if isinstance(t, dict) and t.get("id")} & set(remove or [])):
+        return [f"{'、'.join(both)} 又改又删，只留一样"]
+    if remove and len(remove) == len(current) and not any(isinstance(t, dict) and not t.get("id") for t in given):
+        return [f"{where}工单全删了：这一批整个不做的，问用户"]
+    olds = [current.get(t.get("id")) if isinstance(t, dict) else None for t in given]
+    if wrong := [f for n, (t, old) in enumerate(zip(given, olds)) if old for f in _drop_flaws(t, old, f"{where}第 {n} 张工单")
+                 + ([] if isinstance(t.get("acceptance") or [], list) else [f"{where}第 {n} 张工单 的 acceptance 是列表"])]:
+        return wrong
+    out = [f for n, (t, old) in enumerate(zip(given, olds)) for f in ticket_flaws(job, _changed(old, t) if old else t, f"{where}第 {n} 张工单", b.get("requirement", ""))]
     out += [f"{t['id']} 不是{where}没做的工单：已做完的不能改，要改就补一张新的" for t in given
             if isinstance(t, dict) and t.get("id") and (t["id"] not in current or current[t["id"]]["status"] == "done")]
     return out or _order_flaws(b["id"], b["tickets"], given)
@@ -565,7 +614,7 @@ def _others_flaws(job, own: dict, d: dict) -> list[str]:
         if x.get("batch") == own["id"] or not _idle(b) or not own.get("requirement") or b.get("requirement") != own["requirement"]:
             out.append(f"others 只能改同一条需求里还没开工的别的批次：{x.get('batch')}")
         else:
-            out += _given_flaws(job, b, x.get("tickets") or [], f"{b['id']} ")
+            out += _given_flaws(job, b, x.get("tickets") or [], f"{b['id']} ", x.get("remove"))
     for bid, x in [(own["id"], d), *((x.get("batch"), x) for x in others)]:
         if "depends" in x and bid in known:
             waits[bid] = x["depends"] if isinstance(x["depends"], list) else [None]
@@ -582,24 +631,22 @@ def apply(job) -> None:
     batch = store.load(project, "batches", bid)
     q = store.load(project, "questions", batch["pending_change"])
     current = {t["id"]: t for t in batch["tickets"]}
-    whole = lambda t: {**current.get(t.get("id"), {}), **t} if isinstance(t, dict) else t      # 改已有的可以只给要改的几项
+    whole = lambda t: _changed(current[t["id"]], t) if t.get("id") else t      # 改已有的只给要改的几项
 
     def flaws(d: dict) -> list[str]:
         tickets = d.get("tickets") if isinstance(d.get("tickets"), list) else None
         if tickets is None:
             return ["tickets 是列表"]
-        return _given_flaws(job, batch, tickets) + _others_flaws(job, batch, d) + [f"只许改 factory/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("factory/design/")]
+        return _given_flaws(job, batch, tickets, remove=d.get("remove")) + _others_flaws(job, batch, d) + [f"只许改 factory/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("factory/design/")]
 
     idle = [b for b in store.every(project, "batches") if b["id"] != bid and _idle(b) and batch.get("requirement") and b.get("requirement") == batch["requirement"]]
     data, _, why = session.ask(job.wt, "\n\n".join([
         f"落实用户对批次 {bid} 的决定。", f"问题：{q['title']}\n{q['detail']}",
         f"用户选了：{q['options'][q['choice']]['label']}（{q['options'][q['choice']]['effect']}）" + (f"\n补充说明：{q['note']}" if q.get("note") else ""),
         f"契约：{batch.get('contract', '')}", questions.decided(batch),
-        "批次现状：\n" + "\n".join(f"- {t['id']} {t['title']}：{'已做完' if t['status'] == 'done' else '没做'}"
-                                 + (f"，要等 {'、'.join(t['depends_on'])}" if t["status"] != "done" and t.get("depends_on") else "") for t in batch["tickets"]),
+        "批次现状：\n" + _shown(batch["tickets"]),
         *(["同一条需求里还没开工的批次（决定牵动到它们的，写进 others 一并改；没牵动的不写）：\n" + "\n".join(
-            f"- {b['id']} {b['title']}，要等 {'、'.join(b.get('depends') or []) or '无'}\n" + "\n".join(
-                f"  - {t['id']} {t['title']}；只许改 {'、'.join(t['allowed_paths'])}" + (f"；要等 {'、'.join(t['depends_on'])}" if t.get("depends_on") else "") for t in b["tickets"])
+            f"{b['id']} {b['title']}，要等 {'、'.join(b.get('depends') or []) or '无'}\n" + _shown(b["tickets"])
             for b in idle)] if idle else [])]),
         check=flaws, advise=lambda d: f"{tip}\n\n按同样的格式重新给出完整的结论。" if d["tickets"] and (tip := missed(job, [*batch["tickets"], *map(whole, d["tickets"])])) else "", skill="architect", models=job.cfg["models"], tools=session.READ_ONLY + ["Edit", "Write"], limit=records.limit(project, "apply"),
         env={"FACTORY_PROJECT": str(project), "FACTORY_BATCH": bid}, log=store.state(project) / "logs" / f"{bid}-apply-{job.id}.log",
@@ -614,13 +661,13 @@ def apply(job) -> None:
     for x in data.get("others") or []:
         def other(b: dict) -> None:
             if _idle(b):
-                _merge(b, x.get("tickets") or [])
+                _merge(b, x.get("tickets") or [], x.get("remove"))
                 b.update(state="waiting", depends=x.get("depends", b.get("depends") or []), told=[*b.get("told", []), q["id"]])
         if q["id"] not in store.load(project, "batches", x["batch"]).get("told", []) and q["id"] not in store.change(project, "batches", x["batch"], other).get("told", []):
             raise questions.Stuck(f"{bid} 的决定要一并改的批次 {x['batch']} 刚刚开工了：重试会重新落实")
 
     def edit(b: dict) -> None:
-        _merge(b, data["tickets"])
+        _merge(b, data["tickets"], data.get("remove"))
         b.pop("pending_change")
         b.get("review", {}).pop("passed", None)
         b.update(state="ready", note="", ready_at=time.time())

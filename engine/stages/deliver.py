@@ -121,26 +121,38 @@ def verified(job, doing: str, early: Early | None = None) -> bool:
     return False
 
 
-def _rebased(job, base: str, built: set[str]) -> bool:
-    """变基后再验。整批门禁变基前已经过了，这时没过多半是合冲突留下的，或主分支新进来的改动和本批对不上：
-    占着合入通道当场修，最多 develop.FIXES 次，修不过才找用户。改动只许在本批白名单里。
-    本批的改动和评审过的那份一样（只是换了位置），直接合；合冲突或当场修动过的，让出通道、只复审动过的那几个文件再来：
-    没评审过的代码不进主分支。本批改动没变的，头一回只验主分支新进来的改动也影响得到的模块。这里只跑快测；动过的回去以后整批门禁会按内容再验。"""
+def _rebased(job, base: str, built: set[str], broken: list) -> bool:
+    """变基后再验。本批的改动和评审过的那份一样（只是换了位置），直接合；合冲突动过的，让出通道、只复审动过的那几个文件再来：
+    没评审过的代码不进主分支。本批改动没变的，只验主分支新进来的改动也影响得到的模块。这里只跑快测；动过的回去以后整批门禁会按内容再验。
+    没过的记进 broken，也让出通道：修一次要几分钟到半小时，不让后面能合的干等（_mend）。"""
+    job.beat("变基后再验")
+    git.clean(job.wt)       # 架构合冲突时新建又没提交的文件不算：合进去的只有提交了的
+    ok, text = _gate(job, **({"since": base, "built": built} if review.unchanged(job) else {}))
+    if ok and review.unchanged(job):
+        return True
+    if ok:
+        store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
+    else:
+        broken.append((base, text))
+    return False
+
+
+def _mend(job, base: str, text: str) -> None:
+    """变基后没过的，在合入通道外面修，最多 develop.FIXES 次，修不过才找用户。整批门禁变基前已经过了，这时没过多半是合冲突留下的，
+    或主分支新进来的改动和本批对不上。改动只许在本批白名单里。"""
     main = job.cfg["main"]
-    for turn in range(develop.FIXES + 1):
-        job.beat("变基后再验")
-        git.clean(job.wt)       # 架构合冲突时新建又没提交的文件不算：合进去的只有提交了的
-        ok, text = _gate(job, **({"since": base, "built": built} if not turn and review.unchanged(job) else {}))
-        if ok:
-            if review.unchanged(job):
-                return True
-            store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
-            return False
+    onto = git.sh(job.wt, "merge-base", main, "HEAD")[1].strip()
+    while True:
         n = _again(job, "rebase_fixes", text, f"变基到 {main} 后整批门禁")
-        design.rescue(job, f"本批整批门禁已经通过，变基到新的 {main} 后没过（第 {n} 次当场修）。多半是合冲突留下的，"
-                           f"或主分支新进来的改动和本批对不上：新进来的看 `git log -p {base}..{main}`，本批的看 `git diff {main}...HEAD`。"
+        design.rescue(job, f"本批整批门禁已经通过，变基到新的 {main} 后没过（第 {n} 次修）。多半是合冲突留下的，"
+                           f"或主分支新进来的改动和本批对不上：新进来的看 `git log -p {base}..{onto}`，本批的看 `git diff {onto}...HEAD`。"
                            "两边的功能都保留，同类问题在本批改过的文件里一并查一遍。\n" + text, f"{job.target}: 变基后修整批门禁")
-    raise AssertionError("走不到：上面要么返回、要么抛出")
+        job.beat("变基后修完再验")
+        git.clean(job.wt)
+        ok, text = _gate(job)
+        if ok:
+            store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
+            return
 
 
 def add_modules(job) -> None:
@@ -168,6 +180,19 @@ def add_modules(job) -> None:
     done, why = git.commit(job.wt, f"项目配置：按需求 {r['id']} 新加模块 {'、'.join(names)}", {"factory.toml"})
     if not done:
         raise questions.Stuck(f"新加模块写进 factory.toml 后提交失败：{why[-300:]}")
+    job.cfg = config.load(job.wt)
+
+
+def add_deps(job) -> None:
+    """这一批给已有模块新加了依赖、factory.toml 没登记的（gate.missed）：引擎写进去、单独提交。只加登记，多构建几个上游，不放松任何检查。"""
+    more = gate.missed(job.project, job.wt, job.cfg, job.id)
+    if not more:
+        return
+    f = job.wt / "factory.toml"
+    f.write_text(config.with_deps(f.read_text(encoding="utf-8"), more), encoding="utf-8")
+    done, why = git.commit(job.wt, "项目配置：登记新加的模块依赖 " + "；".join(f"{n} → {'、'.join(d)}" for n, d in more.items()), {"factory.toml"})
+    if not done:
+        raise questions.Stuck(f"新加的依赖写进 factory.toml 后提交失败：{why[-300:]}")
     job.cfg = config.load(job.wt)
 
 
@@ -205,7 +230,10 @@ def run(job, early: Early | None = None) -> tuple[bool, str, str]:
     early 是和评审同时跑的整批门禁，代码没再动过就用它的结果。"""
     if not verified(job, "整批门禁", early):
         return False, "", ""
-    done, pushing, notice = land(job, lambda base, built: _rebased(job, base, built))
+    broken: list = []
+    done, pushing, notice = land(job, lambda base, built: _rebased(job, base, built, broken))
+    if broken:
+        _mend(job, *broken[-1])
     if old := store.load(job.project, "batches", job.target).get("inherited"):
         fixing = "、".join(sorted({r for m, r in requirement.mending(job.project).items() if m in old}))
         notice = "；".join(n for n in (notice, f"模块 {'、'.join(old)} 有主分支上本来就没过的检查，没算在这一批头上" + (f"，由 {fixing} 修" if fixing else "")) if n)

@@ -1,6 +1,7 @@
 """读项目的 factory.toml：有哪些模块、模块间的依赖、各自的命令（规格 5.3）。"""
 import fnmatch
 import os
+import json
 import re
 import subprocess
 import tomllib
@@ -29,7 +30,7 @@ READERS = {"code", "review", "design"}         # 规则给谁看：写代码的�
 RULES_LONG = 6000       # 一份规则超过这么多字符就提醒精简：又长又全的，写代码的抓不住重点，每张工单都多花额度
 LIMITS = {"run", "scope", "after_merge"}       # 评审运行项目、范围和下游和整理命令、合入后命令最长跑几秒
 MODULE = {"path", "deps", "used_by", "build", "test", "quick", "full", "lint", "role", "limit", "checks", "reports", "desc", "inputs", "sync", "sync_files",
-          "heavy_lint", "lint_alone", "container_memory", "business", "one", "again", "daily"}
+          "heavy_lint", "lint_alone", "container_memory", "container_if", "business", "one", "again", "daily"}
 
 
 class Missing(ValueError):
@@ -120,7 +121,7 @@ def parse(text: str) -> dict:
                       "role": m.get("role", "backend"), "limit": int(m.get("limit", 0)), "checks": bool(m.get("checks", False)),
                       "reports": str(m.get("reports", "")), "desc": str(m.get("desc", "")),
                       "inputs": [str(p) for p in m.get("inputs", [])], "sync": str(m.get("sync", "")),
-                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False)), "daily": bool(m.get("daily", False)), "container_memory": float(m.get("container_memory", 0)), "lint_alone": bool(m.get("lint_alone", False)), "business": bool(m.get("business", False)),
+                      "sync_files": [str(p) for p in m.get("sync_files", [])], "heavy_lint": bool(m.get("heavy_lint", False)), "daily": bool(m.get("daily", False)), "container_memory": float(m.get("container_memory", 0)), "container_if": str(m.get("container_if", "")), "lint_alone": bool(m.get("lint_alone", False)), "business": bool(m.get("business", False)),
                       # 没用 [defaults] 里那条、写了自己的命令的步骤：和别的模块不是一种工具，不合进 [together]
                       "alone": [k for k in sorted(STEPS) if raw.get("defaults", {}).get(k) and m.get(k) != raw["defaults"][k]]}
                for name, m in raw.get("modules", {}).items()}
@@ -307,6 +308,40 @@ def _index(cfg: dict) -> dict[str, str]:
     if cached is None or len(cached) != len(cfg["modules"]):
         cached = cfg["_paths"] = {m["path"]: n for n, m in cfg["modules"].items()}
     return cached
+
+
+def missed(cfg: dict, found) -> dict[str, list[str]]:
+    """构建工具说有、factory.toml 漏登记的依赖：模块 → 漏了哪些。只管两边都登记了的模块；加上会成环的不加（只供测试用的互相引用），照旧由每日对照报出来。"""
+    if not isinstance(found, dict) or not all(isinstance(v, dict) for v in found.values()):
+        return {}
+    mine, out = {m["path"]: n for n, m in cfg["modules"].items()}, {}
+    deps = {n: {"deps": list(m["deps"])} for n, m in cfg["modules"].items()}
+    for v in found.values():
+        name = mine.get(folder(v.get("path", "")))
+        for d in sorted({mine.get(folder(found[d].get("path", ""))) for d in v.get("deps", []) if d in found} - {None, name}) if name else ():
+            if d not in deps[name]["deps"]:
+                deps[name]["deps"].append(d)
+                if _cycle(deps):
+                    deps[name]["deps"].remove(d)
+                else:
+                    out.setdefault(name, []).append(d)
+    return out
+
+
+def with_deps(text: str, more: dict[str, list[str]]) -> str:
+    """把漏登记的依赖写进 factory.toml 的文字里，别的一个字不动。"""
+    for name, extra in more.items():
+        head = re.search(rf'^\[modules\.(?:"{re.escape(name)}"|{re.escape(name)})\][^\n]*\n', text, re.M)
+        if not head:
+            raise ValueError(f"factory.toml 里找不到 [modules.{name}] 这一段")
+        end = m.start() if (m := re.compile(r"^\[", re.M).search(text, head.end())) else len(text)
+        body = text[head.end():end]
+        old = re.search(r"^deps\s*=\s*\[[^\]]*\]", body, re.M)
+        had = tomllib.loads(old[0])["deps"] if old else []
+        line = f"deps = {json.dumps(had + [d for d in extra if d not in had], ensure_ascii=False)}"
+        text = text[:head.end()] + (body[:old.start()] + line + body[old.end():] if old else f"{line}\n{body}") + text[end:]
+    parse(text)
+    return text
 
 
 def compare(cfg: dict, found) -> list[str]:

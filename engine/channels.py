@@ -24,6 +24,7 @@ def _default_lanes() -> int:
 
 BUILD_LANES = int((store.read_json(store.HOME / "service.json") or {}).get("lanes") or _default_lanes())
 TIGHT = 15          # 空闲内存不到这个百分比时，一次只跑一个构建
+ALONE_SECONDS = 600      # 要独自跑的最多等多久
 BUSY = 20           # 处理器空闲不到这个百分比时，不再放构建进来（没有别的在跑的除外）
 POLL = 0.5
 STALLED = "等着"       # 排队记录里的记号：排在前面的这位占得到通道，只是在等机器腾出内存、或等换构件的命令跑完
@@ -132,6 +133,11 @@ def _memory(lane: Path) -> Path:
     return lane.with_suffix(".memory")
 
 
+def _backstop(project: Path, job: str) -> bool:
+    """每日检查是兜底：排队排在交付后面，也不占住全部通道。"""
+    return bool(job) and (store.load(project, "jobs", job) or {}).get("kind") == "daily"
+
+
 @contextmanager
 def _channel(paths: list[Path], project: Path, job: str, ready=lambda lane: "", queue: str = "", seconds: float = 0, spare=lambda why: 0.0, memory: float = 0, room=lambda wants: False, due=lambda wants: False):
     """名次是到的时间加预计要跑多久（seconds）：一样长的先来先跑，短的可以插到长的前面；长的最多被晚到不超过它自己用时的插队，不会一直轮不上。
@@ -140,7 +146,7 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda lane: "", 
     ready 在占到通道后问现在能不能开始：能就返回空，不能就返回在等什么的记号；spare 说预计什么时候等得到；room、due 见 _ahead。"""
     line = store.HOME / "channels" / "queue" / (queue or paths[0].stem)
     line.mkdir(parents=True, exist_ok=True)
-    low = bool(job) and (store.load(project, "jobs", job) or {}).get("kind") == "daily"     # 兜底给交付让路
+    low = _backstop(project, job)
     me = line / f"{2 if low else 1}{time.time() + seconds:017.6f}-{os.getpid()}.json"
     wants = [p.name for p in paths] + ([f"{NEEDS}{memory}"] if memory else [])
     store.write_json(me, wants)
@@ -178,13 +184,17 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda lane: "", 
 @contextmanager
 def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False, seconds: float = 0, memory: float = 0):
     """heavy 是整批的构建和测试，又长又重：留一条通道不给它用，工单的不用排在它后面。
-    alone 是没过以后原样再跑的：等别的构建都跑完，占住全部通道独自跑，机器忙造成的超时和偶发失败不会再撞上一次。
+    alone 是没过以后原样再跑的：等别的构建都跑完，占住全部通道独自跑，机器忙造成的超时和偶发失败不会再撞上一次。最多等 ALONE_SECONDS。
+    每日检查不独自跑：它一跑几十分钟，占住全部通道别的批次就都停下了。
     seconds 是预计要跑多久，排队用。
     memory 是它的测试起的容器最多占多少内存（GB）：和在跑的加起来超过容器能用的就等。看声明的数，不看此刻剩多少：
     刚放进去的还没起容器，那时看着是空的（照 Kubernetes 按 requests 调度）。
     跑的期间拿着构件的共享锁：合入后命令换装到本机仓库（~/.m2 这类）的构件时，别的项目不会读到装了一半的。"""
     lanes = [store.HOME / f"channels/build-{i}.lock" for i in range(BUILD_LANES)]
     shared: list = []
+    since, alone = time.time(), alone and not _backstop(project, job)
+    # 独自跑的等太久就不再等全部跑完（别人可能正跑几十分钟的全量检查，而它可能占着合入通道）：电脑有空、内存放得下就跑
+    single = lambda: alone and time.time() - since < ALONE_SECONDS
 
     def release(files: list) -> None:
         for f in files:
@@ -193,11 +203,11 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
 
     def roomy() -> bool:
         """内存够、处理器还有空，或者没有别的构建在跑。吃紧时再挤一个进去，两个都会慢，还会把测试拖到超时。"""
-        if not alone and resources.free_percent() > TIGHT and resources.idle_percent() > BUSY:
+        if not single() and resources.free_percent() > TIGHT and resources.idle_percent() > BUSY:
             return True
         others = [f for f in map(_grab, lanes) if f]        # 自己占着的那条再占不上；别的都占得上就是没人在跑
         empty = len(others) == len(lanes) - 1
-        if alone and empty:
+        if single() and empty:
             shared.extend(others)       # 占到跑完，后来的进不来
         else:
             release(others)
@@ -225,10 +235,10 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
     def spare(why: str) -> float:
         """预计什么时候等得到：要独自跑的等全部跑完，等容器内存的等到腾得出它要的。在跑的有一个说不准的就当没有空。"""
         busy = sorted(running())
-        if not busy or not busy[0][0] or not (alone or why == CROWDED):
+        if not busy or not busy[0][0] or not (single() or why == CROWDED):
             return 0
-        if alone:
-            return busy[-1][0]
+        if single():
+            return min(busy[-1][0], since + ALONE_SECONDS)
         used = sum(m for _, m, _ in busy)
         for until, m, _ in busy:
             used -= m
@@ -257,7 +267,7 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
     def ready(lane: Path) -> str:
         if not roomy():
             return STALLED
-        if not alone and not fits(sum(m for _, m, _ in running(lane))):
+        if not single() and not fits(sum(m for _, m, _ in running(lane))):
             return CROWDED
         got = _share(project)
         if got is None:

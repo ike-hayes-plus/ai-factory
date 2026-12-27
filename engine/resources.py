@@ -17,11 +17,12 @@ OBSERVE = 3 * 60        # 每次只变 1，变完观察这么多秒
 
 
 def free_percent() -> int:
-    """空闲内存的百分比；已经吃紧或读不到时按 0 算。"""
+    """空闲内存的百分比；系统报告急（级别 4）或读不到时按 0 算。
+    级别 2 只是提醒：系统在压缩内存，可用的常常还有四成多，照百分比判断，不当成没内存。"""
     try:
         out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level", "kern.memorystatus_level"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.split()
-        return int(out[1]) if out[0] == "1" else 0
+        return int(out[1]) if out[0] in ("1", "2") else 0
     except (OSError, ValueError, IndexError):
         return 0
 

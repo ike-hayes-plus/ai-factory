@@ -21,6 +21,7 @@ import watchdog
 
 LABEL = {"build": "构建", "test": "测试", "quick": "快测", "full": "合入前完整检查", "lint": "静态检查"}
 PICKED = ("quick", "full")      # 拿得到改动清单、按改动挑着跑的两步：通过记录算上清单
+ASK_SECONDS = 60      # container_if 命令最长跑多久
 TIMED_OUT = "超过时限"
 KILLED = (-9, -15, 137, 143)      # 命令是被系统结束的（内存不够、被别的程序停掉），不是它自己报没过
 UNTRIED = "没挑到相关的测试，一个用例都没跑：只说明编译得过，不算测过"      # 快测过了、可报告里没有用例的，结果里带着这句
@@ -676,16 +677,28 @@ def _left(project: Path, wt: Path, name: str, kind: str, job: str) -> dict:
     return {"ran": store.read_json(_ran(project, wt, name, kind, job)) or [], "bad": store.read_json(_bad(project, wt, name, kind, job)) or {}}
 
 
-def _containers(project: Path, cfg: dict, names: list[str], step: str) -> float:
+def _containers(project: Path, cfg: dict, names: list[str], step: str, wt: Path | None = None, job: str = "", listing: Path | None = None) -> float:
     """这条命令的测试起的容器最多占多少内存（GB）。几个模块合着跑是一个接一个测的，按最大的算。
-    看主分支上写的：改了数马上对所有工作间都算，不等各批跟上。主分支上还没有的模块看工作间的。"""
+    看主分支上写的：改了数马上对所有工作间都算，不等各批跟上。主分支上还没有的模块看工作间的。
+    快测是按改动挑着跑的，常常一个起容器的用例都没挑到：配了 container_if 的先问它（listing 是改动清单），用不到的不占。"""
     if step in ("build", "lint", "sync"):
         return 0
     try:
         main = config.committed(project)["modules"]
     except (OSError, ValueError):
         main = {}
-    return max(main.get(n, cfg["modules"][n])["container_memory"] for n in names)
+    found = {n: main.get(n, cfg["modules"][n]) for n in names}
+    return max((m["container_memory"] for n, m in found.items()
+                if step != "quick" or not listing or not m["container_memory"] or not m.get("container_if") or _starts(project, wt, cfg, n, m, job, listing)), default=0)
+
+
+def _starts(project: Path, wt: Path, cfg: dict, name: str, m: dict, job: str, listing: Path) -> bool:
+    """模块的 container_if 命令说这次的快测起不起容器：和 grep 一样，退出码 0 是要起，1 是用不到。别的退出码、超时都当要起：少占了会挤掉别人的容器。"""
+    log = store.state(project) / "logs" / f"containers-{name}-{job or 'manual'}.log"
+    with channels.reading(project, job):
+        code, _, timed_out = execute(project, job, m["container_if"], wt / cfg["modules"][name]["path"], {**os.environ, "FACTORY_CHANGED": str(listing), "FACTORY_MODULE": name},
+                                     ASK_SECONDS, log, own=wt)
+    return timed_out or code != 1
 
 
 def _call(project: Path, wt: Path, cfg: dict, name: str, step: str, job: str, more: dict, **lane_how) -> tuple[int, str, dict[str, str], dict]:
@@ -724,12 +737,24 @@ def _halfway(project: Path, name: str, kind: str, job: str, fp: str) -> Path:
     return _before(project, name, kind, job, fp)[0].with_suffix(".cases.json")
 
 
+BRISK = 60      # 不到这么多秒就没过的，原样再跑一次不值得等独占
 BUSY = re.compile(r"time[ds]?[ -]?out|超时|deadline", re.I)       # 机器忙也会这么报
+FRAME = re.compile(r"^\s*(?:\[?\w*\]?\s*)?at \S.*(?::\d+\)?|\((?:Native Method|Unknown Source)\))\s*$|^\s*File \".+\", line \d+", re.M)      # 调用栈的一行（Java、JS、Python）
+
+
+def _busy(text: str) -> bool:
+    """报错像是机器忙造成的超时。不看调用栈：测试框架自己就有叫 Timeout 的类，几乎每条报错都带着。"""
+    return bool(BUSY.search(FRAME.sub("", text)))
 
 
 def _same(cfg: dict, before: dict[str, str], now: dict[str, str]) -> bool:
     """有用例连着两次报一模一样的错，又不是超时、连不上、测试进程被停掉这类：是真问题，再跑多少次都过不了。"""
-    return any(said and before.get(case) == said and not BUSY.search(said) and not _interrupted(cfg, 1, said) for case, said in now.items())
+    return any(said and before.get(case) == said and not _busy(said) and not _interrupted(cfg, 1, said) for case, said in now.items())
+
+
+def _alike(before: str, now: str) -> bool:
+    """两次的输出除了数字（用时、时刻）一模一样。"""
+    return re.sub(r"[\d.]+", "", before) == re.sub(r"[\d.]+", "", now)
 
 
 def _cleared(bad: list[str], cases: dict[str, str]) -> bool:
@@ -793,7 +818,7 @@ def recheck(project: Path, wt: Path, cfg: dict, name: str, cases: list[str], job
     code, _, seen, row = _call(project, wt, cfg, name, "again", job, {"FACTORY_TESTS": str(listing)}, heavy=True)
     faults = _faults(wt / cfg["modules"][name]["path"], cfg["modules"][name]["reports"], since)
     records.add(project, ok=code == 0, cases=len(cases), worktree=wt.name, **row)
-    if code in (None, *KILLED) or (code != 0) != ("failed" in seen.values()) or code and set(cases) - set(seen) or any(BUSY.search(f) or _interrupted(cfg, 1, f) for f in faults.values()):
+    if code in (None, *KILLED) or (code != 0) != ("failed" in seen.values()) or code and set(cases) - set(seen) or any(_busy(f) or _interrupted(cfg, 1, f) for f in faults.values()):
         return None
     return faults
 
@@ -854,7 +879,7 @@ def run_many(project: Path, wt: Path, cfg: dict, names: list[str], kind: str, jo
     if kind == "build":
         store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k not in todo})
     light = kind == "lint" and not any(cfg["modules"][n]["heavy_lint"] for n in todo)      # 和逐个跑时一样：静态检查不排队
-    with channels.reading(project, job) if light else channels.build(project, job, heavy, seconds=sum(records.expected(project, kind, n) for n in todo), memory=_containers(project, cfg, todo, kind)) as lane:
+    with channels.reading(project, job) if light else channels.build(project, job, heavy, seconds=sum(records.expected(project, kind, n) for n in todo), memory=_containers(project, cfg, todo, kind, wt, job, listing)) as lane:
         env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)
         _turn(todo, kind)
         started = time.time()
@@ -884,7 +909,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     取不到、而改动影响不到它的，可以取 FACTORY_ORIGINAL（主分支上那份的指纹，没有就是 -）。
     heavy 是整批的：只用一部分构建通道、降低优先级，给工单的让路。changed 是这次要验的改动，命令从 FACTORY_CHANGED 指的文件里读得到；
     同一个作业上次没过的输出在 FACTORY_LAST_FAILURE 指的文件里。retry 是有意原样再跑（超时、不稳定），报表不算白跑。命令报告环境坏了的抛出 Stuck：让谁改代码都没用。
-    同一个作业里同样的内容没过的，再来只重跑一次（测试独占着跑，过了是测试不稳定；编译和静态检查的错和机器忙不忙无关，不等独占），还没过就直接给上次的输出，不一遍遍地跑。
+    同一个作业里同样的内容没过的，再来只重跑一次（测试独占着跑，过了是测试不稳定；编译和静态检查的错和机器忙不忙无关，不等独占；几十秒就没过的先不等独占，见 _alike），还没过就直接给上次的输出，不一遍遍地跑。
     模块配了测试报告（reports）的，测试跑完比用例：原来通过的用例少了或被跳过，算没过（allow 是工单写明要改的旧测试）；
     baseline 是每日检查在主分支上跑的，整套测试的用例记成以后比的依据。"""
     changed = _seen(cfg, name, kind, changed)
@@ -908,6 +933,9 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
         else:
             store.write_json(said, {"final": True, "text": done[1], "near": _near(wt, cfg, done[1]), **_left(project, wt, name, kind, job)})
         return *done, False, False
+    # 很快就没过、又看不出和机器忙有关的：先和别人一起再跑一次，输出一模一样就是真问题；不一样才等独占
+    said_so = before.get("text", "")
+    brisk = bool(before) and kind not in ("build", "lint") and before.get("seconds", BRISK) < BRISK and not _busy(said_so) and not _interrupted(cfg, 1, said_so)
     queued, limit = time.time(), cfg["modules"][name]["limit"] or records.limit(project, kind, name)
     log = store.state(project) / "logs" / f"{kind}-{name}-{job or 'manual'}.log"
     listing, failed = log.with_suffix(".changed"), log.with_suffix(".failed")
@@ -921,7 +949,7 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
     if kind == "build":     # 构建到一半没过，产物可能半新半旧：先作废记录，成功了再记
         store.write_json(_products(wt), {k: v for k, v in (store.read_json(_products(wt)) or {}).items() if k != name})
     light = kind == "lint" and not cfg["modules"][name]["heavy_lint"]     # 静态检查不构建，不排队；要类型信息、和构建一样重的（tsc 这类）照样排
-    with channels.reading(project, job) if light else channels.build(project, job, heavy, alone=asked or retry and kind not in ("build", "lint"), seconds=records.expected(project, kind, name), memory=_containers(project, cfg, [name], kind)) as lane:
+    with channels.reading(project, job) if light else channels.build(project, job, heavy, alone=not brisk and (asked or retry and kind not in ("build", "lint")), seconds=records.expected(project, kind, name), memory=_containers(project, cfg, [name], kind, wt, job, listing)) as lane:
         env["FACTORY_LANE"] = str(channels.BUILD_LANES if lane is None else lane)       # 同时跑的构建各自一个号，测试拿它错开端口和库名；不排队的静态检查另一个号
         _turn([name], kind)
         started = time.time()
@@ -943,6 +971,9 @@ def run(project: Path, wt: Path, cfg: dict, name: str, kind: str, job: str = "",
             records.add(project, step="unseen", module=name, kind=kind, job=job, files=moved[:FEW])
     else:
         shutil.copy(log, failed)
+        if brisk and (timed_out or not _alike(said_so, text)):
+            said.unlink(missing_ok=True)
+            return run(project, wt, cfg, name, kind, job, heavy=heavy, changed=changed, allow=allow, baseline=baseline, retry=True, upstream=upstream, original=original)
         if not timed_out and code != 0:     # 命令过了、只是用例比原来少的不记：工单补写了要改的旧测试，再验就过
-            store.write_json(said, {"final": retry or light, "text": text, "near": _near(wt, cfg, text), **_left(project, wt, name, kind, job)})
+            store.write_json(said, {"final": retry or light, "text": text, "seconds": seconds, "near": _near(wt, cfg, text), **_left(project, wt, name, kind, job)})
     return ok, text, False, timed_out
