@@ -122,18 +122,19 @@ def verified(job, doing: str, early: Early | None = None) -> bool:
 
 
 def _rebased(job, base: str, built: set[str], broken: list) -> bool:
-    """变基后再验。本批的改动和评审过的那份一样（只是换了位置），直接合；合冲突动过的，让出通道、只复审动过的那几个文件再来：
-    没评审过的代码不进主分支。本批改动没变的，只验主分支新进来的改动也影响得到的模块。这里只跑快测；动过的回去以后整批门禁会按内容再验。
+    """变基后再验。本批的改动和评审过的那份一样（只是换了位置），验过就合；合冲突动过的，马上让出通道、只复审动过的那几个文件再来：
+    没评审过的代码不进主分支，回去以后整批门禁会按内容验，占着通道先验一遍是白验。只验主分支新进来的改动也影响得到的模块，只跑快测。
     没过的记进 broken，也让出通道：修一次要几分钟到半小时，不让后面能合的干等（_mend）。"""
     job.beat("变基后再验")
     git.clean(job.wt)       # 架构合冲突时新建又没提交的文件不算：合进去的只有提交了的
-    ok, text = _gate(job, **({"since": base, "built": built} if review.unchanged(job) else {}))
-    if ok and review.unchanged(job):
-        return True
-    if ok:
-        store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
-    else:
-        broken.append((base, text))
+    if review.unchanged(job):
+        ok, text = _gate(job, since=base, built=built)
+        if not ok:
+            broken.append((base, text))
+            return False
+        if review.unchanged(job):       # 验的时候跟上过主分支的，可能又动过
+            return True
+    store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
     return False
 
 

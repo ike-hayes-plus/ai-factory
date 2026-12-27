@@ -970,6 +970,17 @@ class FactoryTest(unittest.TestCase):
                 git(where, "commit", "-qm", f"第 {n} 笔")
         return wt
 
+    def test_conflict_leaves_lane_at_once(self):
+        """合过冲突的反正要先复审：不占着合入通道先验一遍，评审结论当场作废。"""
+        engine_git.hide_state(self.repo)
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "running", "tickets": [], "touched": ["app/src/list.txt"], "review": {"passed": True, "passed_head": "x"}})
+        j = job.Job(self.repo, job.new(self.repo, "batch", "B1"))
+        j.wt, j.cfg, broken = self.repo, config.load(self.repo), []
+        ran, deliver._gate = deliver._gate, lambda *a, **k: self.fail("不该先验")
+        self.addCleanup(lambda: setattr(deliver, "_gate", ran))
+        self.assertFalse(deliver._rebased(j, "main", set(), broken))
+        self.assertEqual((broken, store.load(self.repo, "batches", "B1")["review"]), ([], {"passed_head": "x"}))
+
     def test_same_conflict_resolved_once(self):
         """几笔提交反复改同一处的，只合一遍，看到的是最后的样子；前后不相干的提交照旧分开。"""
         listed, seen = "app/src/list.txt", []
