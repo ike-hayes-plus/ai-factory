@@ -171,6 +171,46 @@ DECLARED = re.compile(r"^(?:(?:export|default|public|internal|open|abstract|fina
 CONSTANT = re.compile(r"^(\w{4,})\s*(?::[^=\n]+)?=(?!=)", re.M)     # Python、Ruby 顶格写的常量
 
 
+# 不管写在哪一层的声明：类型、函数、方法（参数后面接着写函数体的）、大写的常量
+WRITTEN = (re.compile(r"\b(?:class|interface|struct|enum|trait|record|object|func|fun|fn|def|function|const)\s+(\w{4,30})\b"),
+           re.compile(r"^\s+(?:(?:public|private|protected|internal|static|final|async|override)\s+)*[\w<>\[\],.?]+\s+(\w{4,30})\s*\([^;]*[{,(]\s*$"),
+           re.compile(r"\b([A-Z][A-Z0-9_]{3,29})\s*(?::[^=]+)?=(?!=)"))
+PATTERN = re.compile(r"\"((?:[^\"\\\n]|\\.){8,})\"|'((?:[^'\\\n]|\\.){8,})'|/((?:[^/\\\s]|\\.){8,})/")
+SCRIPTS = (".js", ".jsx", ".ts", ".tsx", ".vue", ".mjs")
+TWINS = 20      # 最多列几处
+
+
+def _written(text: str) -> set[str]:
+    """这段代码里声明的名字，和写在里面的正则（去掉首尾的 ^、$）。"""
+    out = set()
+    for line in text.splitlines():
+        if not line.lstrip().startswith(("return", "import", "throw", "new ", "else", "*", "//", "#")):
+            out |= {n for r in WRITTEN for n in r.findall(line) if n.lower() not in COMMON}
+        out |= {p.strip("^$") for p in map("".join, PATTERN.findall(line)) if re.search(r"\[[^\]]+\][*+{]|\\d|\\w", p)}
+    return out
+
+
+def twins(wt: Path, base: str, files: set[str]) -> list[str]:
+    """这次新写的声明和正则，仓库里同一种语言的别的文件已经有同名、一样的：多半是同一件事又写了一份。只是提示，是不是一回事由看的人定。
+    base 是改动从哪个提交算起。已经有三个文件以上这么叫的是通用叫法，不列。"""
+    out: list[str] = []
+    for f in sorted(files):
+        if config.DATA.search(f) or f.lower().endswith(config.DOCS) or not (wt / f).is_file():
+            continue
+        old = git.sh(wt, "show", f"{base}:{f}")
+        new = _written((wt / f).read_text(encoding="utf-8", errors="replace")) - (_written(old[1]) if old[0] == 0 else set())
+        kind = SCRIPTS if f.endswith(SCRIPTS) else (Path(f).suffix,)
+        if not new or not kind[0]:
+            continue
+        found = git.sh(wt, "grep", "--untracked", "-nIF", *(x for n in sorted(new) for x in ("-e", n)), "--", *(f"*{k}" for k in kind))[1]
+        there: dict[str, dict[str, str]] = {}
+        for path, at, line in (row.split(":", 2) for row in found.splitlines() if row.count(":") > 1):
+            for n in _written(line) & new if path != f else ():
+                there.setdefault(n, {}).setdefault(path, at)
+        out += [f"{f} 的 `{n}`：{'、'.join(f'{p}:{at}' for p, at in sorted(where.items()))}" for n, where in sorted(there.items()) if len(where) < 3]
+    return out[:TWINS] + ([f"另有 {len(out) - TWINS} 处没列出"] if len(out) > TWINS else [])
+
+
 def _reached(wt: Path, cfg: dict, below: set[str], files: set[str], base: str = "") -> set[str]:
     """这些下游里，哪些用到了改动（files）：提到了改过的文件的名字或里面声明的名字（整词），或提到了改动所在模块里直接用它的文件。
     再往外不找：隔了几层的，接口改坏了中间那层先编不过，行为变了由每日检查兜底；一层层找下去，几乎改什么都会把下游全拉进来。
@@ -958,6 +998,8 @@ def main() -> int:
                 had = next(t for t in b["tickets"] if t["id"] == ticket)["allowed_paths"]
                 rules = session.rules(Path(project), cfg, "code", sorted(files), wt, had=had)
                 notes = f"\n\n改到的文件还要守下面的规则，开工时没给过，对照改一遍：\n\n{rules}" if rules else ""
+                if same := twins(wt, "HEAD", files):
+                    notes += "\n\n这些新写的，别处已有同名或一样的，逐个打开看：是同一件事就用那个或抽成一处，评审会按它查；只是碰巧同名的不用管：\n" + "\n".join(f"- {s}" for s in same)
             elif over := violations(wt, files, mine, cfg["main"], tests, cfg=cfg):
                 notes = "\n\n下面这些要在回复的 allow、assertions 里补上才算数，补不了的改回去：\n" + "\n".join(f"- {v}" for v in over)
             ok, text = check(Path(project), wt, files, allowed=mine if ticket else None, assertions=tests, job=job,

@@ -189,6 +189,8 @@ def _tests(job, batch: dict) -> str:
             + "\n".join(f"- {r['file']}：{r['why']}" for r in rows)) if rows else "",
              "本批动过这些已有的测试和构建配置，逐个看改动、各举一段现在的原文（整个删掉的写 gone）。没有依据地变松是阻断项：改期望值迁就代码、提前返回、吞掉断言的异常、换掉用例、少跑测试：\n"
              + _listed(kept) if (kept := _kept(job)) else "",
+             "这些新写的，仓库里别处已有同名或一样的，逐个打开对照：能复用而另写一份的是阻断项，只是碰巧同名的不用提：\n" + "\n".join(f"- {s}" for s in same)
+             if (same := gate.twins(job.wt, git.sh(job.wt, "merge-base", job.cfg["main"], "HEAD")[1], git.batch_files(job.wt, job.cfg["main"]))) else "",
              "下面这些也要看：没有正当理由关掉检查、放宽规则的，和来路不明的素材、依赖，是阻断项：\n" + "\n".join(f"- {w}" for w in watched) if (watched := _watched(job)) else "",
              f"架构接手时改过契约，核对只是纠正笔误和自相矛盾，没有改变业务规则、对外接口和数据含义；改变了的是阻断项：{batch['contract_changed']}" if batch.get("contract_changed") else "",
              "开发或架构补登记了这些工单漏列的文件，逐个核对是不是完成工单必须改的；顺手改的是阻断项：\n"

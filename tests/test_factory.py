@@ -1853,7 +1853,7 @@ class FactoryTest(unittest.TestCase):
         first = self.start(self.batch(ticket("T1", ["put app/src/a.txt 一", "selftest", "remote app/src/theirs.txt 别人的"]),
                                       architect_script=[["put app/src/other.txt 没用"]]))
         until(lambda: "a.txt list.txt theirs.txt" in self.lines("runs"), 60)
-        store.save(self.repo, "batches", "B2", {"id": "B2", "state": "ready", "tickets": [ticket("T2", ["put app/src/b.txt 二", "selftest"])]})
+        store.save(self.repo, "batches", "B2", {"id": "B2", "state": "ready", "tickets": [ticket("T2", ["put app/src/b.txt 二"])]})      # 不自测：自测是另一个进程，看的是机器真实的忙闲
         second = self.start(job.new(self.repo, "batch", "B2"))
         until(lambda: "a.txt b.txt list.txt theirs.txt" in self.lines("runs"), 60)       # B1 还没验完，B2 已经叠着在验
         (self.box / "go").touch()
@@ -2408,6 +2408,25 @@ class FactoryTest(unittest.TestCase):
             first.join(20), second.join(20)
         self.assertEqual(entered, ["在合入的", "普通的"])
         self.assertFalse(store.load(self.repo, "jobs", "J-2")["merging"])
+
+    def test_twins_found(self):
+        """新写的方法、常量、正则，同一种语言的别处已有一样的：自测和评审都提示；本来就有的、别的语言的、很多地方都这么叫的不提。"""
+        java = lambda name, body: f"class {name} {{\n{body}}}\n"
+        method = lambda n: f"    private static String {n}(String text) {{\n        return text;\n    }}\n"
+        self.configure(TOML, **{
+            "app/src/Old.java": java("Old", method("parseIntent") + method("toView") + '    static final Pattern ID = Pattern.compile("^[1-9][0-9]{0,18}$");\n'),
+            "app/src/Mine.java": java("Mine", method("already")), "app/src/Other.java": java("Other", method("already") + method("toView")),
+            "app/src/Third.java": java("Third", method("toView")), "app/src/page.ts": "export function onlyScript() {\n}\n"})
+        added = java("Mine", method("already") + method("parseIntent") + method("toView") + method("onlyScript") + method("brandNew")
+                     + '    static final Pattern NUMBER = Pattern.compile("[1-9][0-9]{0,18}");\n')
+        (self.repo / "app/src/Mine.java").write_text(added)
+        self.assertEqual(gate.twins(self.repo, "HEAD", {"app/src/Mine.java"}),
+                         ["app/src/Mine.java 的 `[1-9][0-9]{0,18}`：app/src/Old.java:8", "app/src/Mine.java 的 `parseIntent`：app/src/Old.java:2"])
+        git(self.repo, "checkout", "-q", ".")
+        self.configure(TOML, **{"app/src/one.py": "def same_thing():\n    pass\n"})
+        key = self.batch(ticket("T1", ["put app/src/two.py def same_thing():", "selftest"]))
+        self.assertEqual(self.run_job(key)["state"], "delivered")
+        self.assertIn("app/src/two.py 的 `same_thing`：app/src/one.py:1", (self.box / "last_prompt").read_text())
 
     def test_build_queue_first_come(self):
         """构建通道先来先跑：整批的先排上，通道一空就归它，后来的工单不抢；整批用不了的那条通道工单照用。"""

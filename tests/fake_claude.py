@@ -11,6 +11,7 @@ from pathlib import Path
 
 box = Path(os.environ["BOX"])
 prompt = sys.stdin.read()      # 工厂从标准输入给提示
+(box / "last_prompt").write_text(prompt)
 resumed, handed = "--resume" in sys.argv, "--fork-session" in sys.argv
 if handed and (box / "gone").exists():       # 要接的会话已经没了
     sys.exit("No conversation found with session ID")
