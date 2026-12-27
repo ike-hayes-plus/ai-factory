@@ -967,6 +967,21 @@ class FactoryTest(unittest.TestCase):
         self.assertIn("能放开 2 个", view["why"])
         self.assertEqual(self.state("batches", "B3"), "waiting")
 
+    def test_waiting_for_the_copy_of_main_is_not_silence(self):
+        """对照主分支的工作间别人正用着：算在排队，过了期限也不当失联停掉；轮到了接着做，期限重新算。"""
+        key = store.create(self.repo, "jobs", "J", {"kind": "batch", "target": "B-1", "state": "running", "holds_slot": True, "pid": os.getpid(), "deadline": time.time() - 1})
+        now, seen = lambda: store.load(self.repo, "jobs", key), []
+
+        def use() -> None:
+            gate._on_main(self.repo, "main", lambda old, cfg: seen.append(1), key)
+        user = threading.Thread(target=use)
+        with store.locked(self.repo / ".factory/worktrees/.baseline"):
+            user.start()
+            until(lambda: now().get("waiting_since"))
+            self.assertEqual((watchdog.sweep(self.repo), now()["state"], now()["holds_slot"], seen), ([], "running", False, []))
+        user.join(30)
+        self.assertEqual((seen, now()["waiting_since"], now()["holds_slot"], now()["deadline"] > time.time()), ([1], 0, True, True))
+
     def test_build_queue_gives_up_slot(self):
         """构建在排队：这条线让出名额，调度器拿它先做不用构建的活；排到了接着做，排队时间记下来。"""
         (store.HOME / "channels").mkdir(parents=True)
@@ -2947,14 +2962,17 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual([build._containers(self.repo, old, *how) for how in ((["app"], "quick"), (["app"], "build"), (["app"], "lint"), (["app", "new"], "test"))], [5.0, 0, 0, 6.0])
 
     def test_quick_without_containers_takes_no_memory(self):
-        """快测先问模块这次起不起容器：用不到的不占容器内存；说要、说不清、没配的照占；完整检查不问。"""
+        """快测、整批的完整检查先问模块这次起不起容器：用不到的不占容器内存；说要、说不清、没配的照占；每日检查全跑，不问。"""
         listing = self.box / "changed"
         listing.write_text("app/a.sql\n")
         def need(command: str, step: str = "quick") -> float:
-            self.configure(TOML + "container_memory = 5\n" + (f"container_if = '{command}'\n" if command else ""))
+            text = TOML + "container_memory = 5\n" + (f"container_if = '{command}'\n" if command else "")
+            if (self.repo / "factory.toml").read_text() != text:
+                self.configure(text)
             return build._containers(self.repo, config.committed(self.repo), ["app"], step, self.repo, "", listing)
         used = 'grep -q "java$" "$FACTORY_CHANGED"'
-        self.assertEqual([need(used), need(used, "full"), need('grep -q "sql$" "$FACTORY_CHANGED"'), need("exit 3"), need("")], [0, 5.0, 5.0, 5.0, 5.0])
+        self.assertEqual([need(used), need(used, "full"), need(used, "test"), need('grep -q "sql$" "$FACTORY_CHANGED"'), need("exit 3"), need("")], [0, 0, 5.0, 5.0, 5.0, 5.0])
+        self.assertEqual([need('[ "$FACTORY_STEP" = full ]'), need('[ "$FACTORY_STEP" = full ] ', "full")], [0, 5.0])
 
     def test_lint_first_and_all_at_once(self):
         """静态检查先跑、不排构建通道，要验的模块一次查完报全；没过就不构建也不测。"""

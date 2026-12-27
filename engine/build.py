@@ -680,7 +680,7 @@ def _left(project: Path, wt: Path, name: str, kind: str, job: str) -> dict:
 def _containers(project: Path, cfg: dict, names: list[str], step: str, wt: Path | None = None, job: str = "", listing: Path | None = None) -> float:
     """这条命令的测试起的容器最多占多少内存（GB）。几个模块合着跑是一个接一个测的，按最大的算。
     看主分支上写的：改了数马上对所有工作间都算，不等各批跟上。主分支上还没有的模块看工作间的。
-    快测是按改动挑着跑的，常常一个起容器的用例都没挑到：配了 container_if 的先问它（listing 是改动清单），用不到的不占。"""
+    快测和整批的完整检查可能按改动挑着跑，常常一个起容器的用例都没挑到：配了 container_if 的先问它（listing 是改动清单），用不到的不占。"""
     if step in ("build", "lint", "sync"):
         return 0
     try:
@@ -689,14 +689,14 @@ def _containers(project: Path, cfg: dict, names: list[str], step: str, wt: Path 
         main = {}
     found = {n: main.get(n, cfg["modules"][n]) for n in names}
     return max((m["container_memory"] for n, m in found.items()
-                if step != "quick" or not listing or not m["container_memory"] or not m.get("container_if") or _starts(project, wt, cfg, n, m, job, listing)), default=0)
+                if step not in PICKED or not listing or not m["container_memory"] or not m.get("container_if") or _starts(project, wt, cfg, n, m, step, job, listing)), default=0)
 
 
-def _starts(project: Path, wt: Path, cfg: dict, name: str, m: dict, job: str, listing: Path) -> bool:
-    """模块的 container_if 命令说这次的快测起不起容器：和 grep 一样，退出码 0 是要起，1 是用不到。别的退出码、超时都当要起：少占了会挤掉别人的容器。"""
+def _starts(project: Path, wt: Path, cfg: dict, name: str, m: dict, step: str, job: str, listing: Path) -> bool:
+    """模块的 container_if 命令说这次（FACTORY_STEP：quick 或 full）起不起容器：和 grep 一样，退出码 0 是要起，1 是用不到。别的退出码、超时都当要起：少占了会挤掉别人的容器。"""
     log = store.state(project) / "logs" / f"containers-{name}-{job or 'manual'}.log"
     with channels.reading(project, job):
-        code, _, timed_out = execute(project, job, m["container_if"], wt / cfg["modules"][name]["path"], {**os.environ, "FACTORY_CHANGED": str(listing), "FACTORY_MODULE": name},
+        code, _, timed_out = execute(project, job, m["container_if"], wt / cfg["modules"][name]["path"], {**os.environ, "FACTORY_CHANGED": str(listing), "FACTORY_MODULE": name, "FACTORY_STEP": step},
                                      ASK_SECONDS, log, own=wt)
     return timed_out or code != 1
 

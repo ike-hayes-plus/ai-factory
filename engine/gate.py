@@ -844,11 +844,11 @@ def _repeated(wt: Path, cfg: dict) -> list[str]:
     return out
 
 
-def _on_main(project: Path, at: str, work):
+def _on_main(project: Path, at: str, work, job: str = ""):
     """在对照用的工作间里、停在 at（主分支的名字或一个提交）上做 work(工作间, 配置)，返回 (实际停在哪个提交, 做出来的)。
     等工作间、等通道都可能很久：拿到工作间才看 at 现在是哪个提交；排到通道、还没开始测时主分支又动了、动得到要测的模块的，换成最新的重来，
     最多换两次，免得主分支一直动就一直重来。"""
-    with store.locked(store.state(project) / "worktrees/.baseline"):
+    with channels.compared(project, job):
         for left in (2, 1, 0):
             old = git.pinned(project, "baseline", at)
             commit, cfg = git.sh(old, "rev-parse", "HEAD")[1], config.load(old)
@@ -880,7 +880,7 @@ def original(project: Path, at: str, files: set[str], failed: dict[str, set[str]
         plan, feeding = _plan(was, names, set(), lambda n: [k for k in PHASE if k == "build" or k in {kinds[label] for label in failed[n]}])
         ok, said, _ = _verify(project, old, was, plan, job, True, files, upstream=feeding, known={n for n, _ in plan})      # 要逐个知道那边过没过，不因为上游没过就跳过
         return "" if ok else said, {f"{n} {label}": build.ran(project, old, n, label, job) for n, label in steps}, passed
-    commit, found = _on_main(project, at, work)
+    commit, found = _on_main(project, at, work, job)
     return commit, *found
 
 
@@ -892,7 +892,7 @@ def recheck(project: Path, at: str, name: str, cases: list[str], files: set[str]
         names = {name} | (config.upstream(was, {name}) if was["prebuild"] else set())
         ok, _, _ = _verify(project, old, was, [(n, "build") for n in config.ordered(was, names)], job, True, files, upstream=names, used=names)
         return build.recheck(project, old, was, name, cases, job) if ok else None
-    return _on_main(project, at, work)
+    return _on_main(project, at, work, job)
 
 
 def _one(project: Path, wt: Path, args: list[str], job: str) -> int:

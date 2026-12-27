@@ -462,5 +462,10 @@ def landing(project: Path, job: str = ""):
     return _channel([store.HOME / f"channels/landing-{_key(project)}.lock"], project, job)
 
 
+def compared(project: Path, job: str = ""):
+    """和主分支对照用的工作间，一次只给一批用，前面那批可能在里面测十几分钟：和等通道一样让出名额、算排队，不被看门狗当成失联停掉。"""
+    return _channel([store.state(project) / "worktrees/.baseline/.lock"], project, job, queue=f"baseline-{_key(project)}")
+
+
 def _key(project: Path) -> str:
     return hashlib.sha256(str(Path(project).resolve()).encode()).hexdigest()[:12]
