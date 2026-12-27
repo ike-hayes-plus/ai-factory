@@ -1,7 +1,9 @@
 """交付一批（规格 5.3、5.6，结构 7.5）：整批门禁，占合入通道，跟上主分支，变基，再验，推送，合入。"""
 import os
 import threading
-from contextlib import nullcontext
+import time
+from contextlib import ExitStack, nullcontext
+from types import SimpleNamespace
 
 import build
 import channels
@@ -244,7 +246,7 @@ def run(job, early: Early | None = None) -> tuple[bool, str, str]:
 
 
 def unstack(job) -> None:
-    """叠在前一批上先验的，退回叠之前的样子：前一批的提交不能跟着本批进主分支。没叠着的不动。"""
+    """叠在前一批上先验的、带着别的批次一起验的，退回叠之前的样子：别人的提交不能跟着本批进主分支。没叠着的不动。"""
     if on := (store.load(job.project, "batches", job.target) or {}).get("stacked"):
         git.sh(job.wt, "reset", "-q", "--hard", on["head"])
         build.forget(job.wt)
@@ -272,29 +274,133 @@ def _ahead(job, tip: str, publish) -> None:
             unstack(job)
 
 
+GROUP = 4       # 一次最多几批一起验、一起合：一组里有一批坏的就白验一次，越多越容易碰上
+
+
+def _alone(job, files: set[str]) -> bool:
+    """不和别的批次一起验的：改到公共文件、项目配置的，影响到哪些模块要单独判断、可能还要问用户；没改代码的。"""
+    return not files or any(config.shared(job.cfg, f) or f in config.OWN for f in files)
+
+
+def _in(job, batch: dict) -> bool:
+    """这一批已经被别的批次带着合进主分支了（grouped 是带它的时候记的），还没来得及收尾。"""
+    return bool(g := batch.get("grouped")) and git.sh(job.project, "merge-base", "--is-ancestor", g["tip"], job.cfg["main"])[0] == 0
+
+
+def _gather(job, base: str, onto: str) -> list[dict]:
+    """自己变完基了，把正等着合入、叠上来没冲突的几批依次叠在后面。不等人：这会儿没有就自己合。
+    叠上来以后还得和评审过的那份一样（review.unchanged）。返回每批的情形，第一个是自己；没人可带的是空的，工作间不动。"""
+    head, main = git.sh(job.wt, "rev-parse", "HEAD")[1], job.cfg["main"]
+    line = channels.enlisted(job.project)
+    mine = next((e["head"] for _, e in line if e["batch"] == job.target), head)
+    solo = lambda key, at: (store.load(job.project, "batches", key) or {}).get("solo") == at      # 这个样子和别人一起验没过过
+    group = [{"batch": job.target, "files": git.batch_files(job.wt, main), "base": base, "head": mine, "from": onto, "tip": head}]
+    if _alone(job, group[0]["files"]) or solo(job.target, mine):
+        return []
+    # 先记下退回哪里再动：叠到一半断了，接着做之前退回去（unstack）
+    store.change(job.project, "batches", job.target, {"stacked": {"head": head, "onto": ""}})
+    for f, e in line:
+        batch = store.load(job.project, "batches", e["batch"]) or {}
+        if len(group) == GROUP or e["batch"] == job.target or solo(e["batch"], e["head"]) or batch.get("state") != "running" or _in(job, batch):
+            continue
+        tip, theirs = git.sh(job.wt, "rev-parse", "HEAD")[1], git.sh(job.project, "merge-base", main, e["head"])[1]
+        files = {x for x in git.sh(job.project, "diff", "--name-only", "--no-renames", theirs, e["head"])[1].splitlines() if x}
+        if _alone(job, files):
+            continue
+        mate = SimpleNamespace(project=job.project, target=e["batch"], wt=job.wt, cfg=job.cfg)
+        if git.sh(job.wt, "cherry-pick", f"{theirs}..{e['head']}")[0] != 0 or not review.unchanged(mate, tip):
+            git.sh(job.wt, "cherry-pick", "--abort")
+            git.sh(job.wt, "reset", "-q", "--hard", tip)
+            continue
+        group.append({**e, "files": files, "base": theirs, "from": tip, "tip": git.sh(job.wt, "rev-parse", "HEAD")[1], "entry": f})
+    if len(group) == 1:
+        unstack(job)
+        return []
+    return group
+
+
+def _together(job, group: list[dict], built: set[str]) -> bool:
+    """这几批叠在一起验一次，验的就是要合进主分支的那份代码。没过的不在这里分是谁的错：都退回逐批的老办法，好的照常合，坏的轮到自己时修。"""
+    names, since = "、".join(g["batch"] for g in group), time.time()
+    job.beat(f"{names} 一起验")
+    batches = [store.load(job.project, "batches", g["batch"]) for g in group]
+    ok = gate.check(job.project, job.wt, set().union(*(g["files"] for g in group)), whole=True, job=job.id, built=built,
+                    assertions=sorted({a for b in batches for a in gate.allowed(b, key="assertions")}), group=[(g["files"], g["base"]) for g in group])[0]
+    ok = ok and git.sh(job.wt, "rev-parse", "HEAD")[1] == group[-1]["tip"]
+    records.add(job.project, step="group", batch=job.target, batches=[g["batch"] for g in group], ok=ok, seconds=round(time.time() - since))
+    if not ok:
+        for g in group:
+            store.change(job.project, "batches", g["batch"], {"solo": g["head"]})
+    return ok
+
+
+def _waiting_still(job, group: list[dict]) -> bool:
+    """验的这几分钟里，带上的几批都还在等、没动过、没撤回。"""
+    now = {str(f): e for f, e in channels.enlisted(job.project)}
+    return all(now.get(str(g["entry"]), {}).get("head") == g["head"] and (store.load(job.project, "batches", g["batch"]) or {}).get("state") == "running"
+               for g in group[1:])
+
+
+def _span(job, start: str, end: str) -> list[str]:
+    """从 start 到 end 改了哪些文件。"""
+    return sorted(f for f in git.sh(job.wt, "diff", "--name-only", "--no-renames", start, end)[1].splitlines() if f)
+
+
+def _carried(job) -> None:
+    """别的批次带着我一起合进主分支了（记在 grouped）：工作间挪到主分支上我的那几笔，后面照“已经合入”收尾。
+    它带走以后我又叠着别人验过的（提交换过位置），按内容认。"""
+    batch, head = store.load(job.project, "batches", job.target) or {}, git.sh(job.wt, "rev-parse", "HEAD")[1]
+    if not _in(job, batch) or head != batch["grouped"]["head"] and not git.landed(job.project, job.cfg["main"], head):
+        return
+    g = batch["grouped"]
+    store.change(job.project, "jobs", job.id, {"merged_files": _span(job, g["from"], g["tip"])})
+    git.sh(job.wt, "reset", "-q", "--hard", g["tip"])
+    build.forget(job.wt)
+    store.change(job.project, "batches", job.target, lambda b: b.pop("grouped", None))
+
+
 def land(job, verified=None) -> tuple[bool, str, str]:
     """把作业的分支推送并合进主分支。verified(变基前主分支的位置, 变基前现成的产物) 在变基之后调用，返回 False 就先不合。
     返回 (合入了没有, 推送的问题, 合入后命令的问题)：推送没成算全局问题（结构 7.5），合入后命令没成只提醒。
     只改工厂文档的不用排在别的批次的再验后面，随时能合；正在再验的那批验完发现主分支动了，再变基一次，只补验新进来的影响得到的。
-    要再验的批次排第二时，先叠在前一批上验（_ahead）。"""
+    评审过没再动过的，等的时候登记着，正在合入的那批可以带上它一起验、一起合（_gather）；没被带上、排第二的，先叠在前面的上验（_ahead）。"""
     main = job.cfg["main"]
     job.beat("等合入")
     files = git.batch_files(job.wt, main)
-    ahead = (lambda tip, publish: _ahead(job, tip, publish)) if verified and review.unchanged(job) else None
-    with nullcontext(lambda tip: None) if files and all(map(config.paper, files)) else channels.merge(
-            job.project, job.id, ahead, lambda tip: git.landed(job.project, main, tip)) as publish:
-        on = store.load(job.project, "batches", job.target).get("stacked") if ahead else None
-        if on and git.landed(job.project, main, on["onto"]):
-            store.change(job.project, "batches", job.target, lambda b: b.pop("stacked", None))
-        elif on:
-            unstack(job)
-        return _land(job, main, f"factory/{job.target}", verified or (lambda base, built: True), publish)
+    ready = verified and review.unchanged(job)
+    since = time.time()
+    entry = {"batch": job.target, "job": job.id, "head": git.sh(job.wt, "rev-parse", "HEAD")[1]}
+    with ExitStack() as listed:
+        if ready:
+            listed.enter_context(channels.enlist(job.project, entry))
+
+        def ahead(tip: str, publish) -> None:
+            listed.close()      # 要动自己的工作间了，别人不能再带上我
+            _ahead(job, tip, publish)
+        with nullcontext(lambda tip, mates=(): None) if files and all(map(config.paper, files)) else channels.merge(
+                job.project, job.id, ahead if ready else None, lambda tip: git.landed(job.project, main, tip)) as publish:
+            if job.kind == "batch":
+                records.add(job.project, step="landing", batch=job.target, wait_seconds=round(time.time() - since))
+            on = store.load(job.project, "batches", job.target).get("stacked") if ready else None
+            done = bool(on and git.landed(job.project, main, on["onto"]))       # 叠着验过了、前面的也合进去了：马上合，不再带人
+            if done:
+                store.change(job.project, "batches", job.target, lambda b: b.pop("stacked", None))
+            elif on:
+                unstack(job)
+            try:
+                return _land(job, main, f"factory/{job.target}", verified or (lambda base, built: True), publish, ready and not done)
+            finally:
+                if ready:
+                    unstack(job)        # 带着别人验、没合成就出来的
 
 
-def _land(job, main: str, branch: str, verified, publish) -> tuple[bool, str, str]:
+def _land(job, main: str, branch: str, verified, publish, leads: bool = False) -> tuple[bool, str, str]:
+    """leads 是可以带上别的批次一起验、一起合。"""
     problem, tries = f"推送被拒了 {PUSHES} 次：远程一直有新提交", 0
     while tries < PUSHES:
         tries += 1
+        if leads:
+            unstack(job)        # 上一轮带着别人的，先退回自己的
         with channels.landing(job.project, job.id):
             why = git.sync_main(job.project, main)
         if why and not why.startswith("拉取远程失败") and git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", f"{job.cfg['remote']}/{main}")[0] == 0:
@@ -303,6 +409,7 @@ def _land(job, main: str, branch: str, verified, publish) -> tuple[bool, str, st
                                   f"把本地 {main} 上新提交的内容变基到 {job.cfg['remote']}/{main} 上，然后重试")
         if why:
             raise questions.Stuck(why, scope="global")
+        _carried(job)
         if git.sh(job.wt, "merge-base", "--is-ancestor", "HEAD", main)[0] == 0:
             return True, "", _after_merge(job)      # 上次合入后、记账前断的：主分支上已经有了，合入后命令补跑一次
         job.beat("变基")
@@ -313,8 +420,13 @@ def _land(job, main: str, branch: str, verified, publish) -> tuple[bool, str, st
         if why:
             raise questions.Stuck(f"变基到 {main} 没成：{why}")
         job.cfg = config.load(job.wt)       # 主分支上可能改过配置：照旧的去登记依赖，会把已经登记的再登记一遍
-        publish(git.sh(job.wt, "rev-parse", "HEAD")[1])
-        if not verified(base, built):
+        group = _gather(job, base, onto) if leads and review.unchanged(job) else []
+        publish(git.sh(job.wt, "rev-parse", "HEAD")[1], [g["job"] for g in group[1:]])
+        if group and not _together(job, group, built):
+            unstack(job)
+            leads, group = False, []
+            publish(git.sh(job.wt, "rev-parse", "HEAD")[1])
+        if not group and not verified(base, built):
             return False, "", ""
         with channels.landing(job.project, job.id):
             if git.sh(job.project, "rev-parse", main)[1] != onto:       # 再验的这几分钟里主分支动过：推上去本地会合不进来，重来
@@ -322,11 +434,20 @@ def _land(job, main: str, branch: str, verified, publish) -> tuple[bool, str, st
                 if all(map(config.paper, git.sh(job.project, "diff", "--name-only", "--no-renames", onto, main)[1].splitlines())):
                     tries -= 1      # 只进了工厂文档：重来只要几秒，不算次数
                 continue
+            if group and not _waiting_still(job, group):        # 有一批中途撤回了、断了：不带它，重来
+                tries -= 1
+                continue
             mine = git.batch_files(job.wt, main)
+            if group and git.blocking(job.project, main, mine):      # 不知道碰的是谁的文件：各合各的，轮到谁谁说
+                unstack(job)
+                leads, tries = False, tries - 1
+                continue
             if clash := git.blocking(job.project, main, mine):
                 raise questions.Stuck(f"项目主目录停在 {main} 上，有没提交的改动碰到本批要改的文件：{' '.join(clash[:20])}。"
                                       "提交或挪开这些改动后重试；不先处理，推送后本地合不进来，远程和本地会分叉")
-            store.change(job.project, "jobs", job.id, {"merged_files": sorted(mine)})       # 合入后命令要知道改了什么
+            store.change(job.project, "jobs", job.id, {"merged_files": _span(job, onto, group[0]["tip"]) if group else sorted(mine)})       # 合入后命令要知道改了什么
+            for g in group[1:]:     # 先记账再合：合完我就断了，它们也认得出自己已经合进去
+                store.change(job.project, "batches", g["batch"], {"grouped": {k: g[k] for k in ("head", "from", "tip")}})
             job.beat("推送")
             state, out = git.push(job.project, main, branch)
             if state == "rejected":

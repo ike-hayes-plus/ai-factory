@@ -536,15 +536,30 @@ def _adds(wt: Path, files: set[str]) -> bool:
     return not failed and "\nBinary files" not in diff and not any(not COMMENT.match(l[1:]) for l in diff.splitlines() if l.startswith("-") and not l.startswith("--- "))
 
 
-def _arrived(project: Path, wt: Path, cfg: dict, since: str, job: str) -> set[str] | None:
-    """变基带进来的改动（主分支 since 以后的）影响到哪些模块，和整批门禁一样判断；说不清的（改到公共文件、项目配置）是 None。"""
+def _arrived(project: Path, wt: Path, cfg: dict, since: str, job: str, more=frozenset()) -> set[str] | None:
+    """变基带进来的改动（主分支 since 以后的，加上 more 这些文件的）影响到哪些模块，和整批门禁一样判断；说不清的（改到公共文件、项目配置）是 None。"""
     code, out = git.sh(wt, "diff", "--name-only", "--no-renames", since, cfg["main"])
-    files = set(out.splitlines()) - {config.DECISIONS}
+    files = (set(out.splitlines()) | set(more)) - {config.DECISIONS}
     if code or any(config.shared(cfg, f) or f in config.OWN for f in files):
         return None
     names = {n for f in files for n in config.users(cfg, f)}
     names |= _checkers(cfg, names)
     return names | _using(project, wt, cfg, names, files, True, job, since)
+
+
+def _met(project: Path, wt: Path, cfg: dict, group, job: str) -> tuple[set[str], set[str]] | None:
+    """几批叠在一起验：哪些模块要再验，哪些模块第一批（组长）没见过现在的样子。group 是每批的（改动的文件, 变基前主分支的位置）。
+    每批在自己那个位置上都单独验过：它影响得到的模块，只有别的批次、或主分支新进来的改动也影响得到，才是没验过的样子。说不清的是 None。"""
+    again, fresh = set(), set()
+    for i, (files, base) in enumerate(group):
+        others = {f for n, (more, _) in enumerate(group) if n != i for f in more}
+        if (new := _arrived(project, wt, cfg, base, job, others)) is None:
+            return None
+        names = {n for f in files for n in config.users(cfg, f)}
+        names |= _checkers(cfg, names)
+        again |= (names | _using(project, wt, cfg, names, files, True, job, base)) & new
+        fresh = fresh or new
+    return again, fresh
 
 
 def _only_tests(wt: Path, cfg: dict, name: str, files: set[str]) -> bool:
@@ -557,7 +572,7 @@ def _only_tests(wt: Path, cfg: dict, name: str, files: set[str]) -> bool:
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, assertions: list[str] = (),
           whole: bool = False, full: bool = False, wide: bool | None = None, job: str = "", excused=frozenset(),
-          since: str = "", built=frozenset(), soon: bool = False, known=frozenset(), main: str = "") -> tuple[bool, str]:
+          since: str = "", built=frozenset(), soon: bool = False, known=frozenset(), main: str = "", group=()) -> tuple[bool, str]:
     """files 是要验的改动。allowed 给了就查白名单和已有断言（工单）；whole 是整批：依赖它们的模块也一起验。
     依赖它们的模块只管用到了改动的（_reached）：工单门禁只编译直接依赖的那些（接口、签名改坏了当场拦住），整批的完整构建、跑检查和测试。
     excused 是静态检查在主分支上本来就没过的模块（develop.gated）：不为它们停在静态检查这一步，整批的不再查它们的静态检查。
@@ -571,7 +586,8 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     full 是合入前那一次（整批门禁）：本批改到的模块配了完整检查（full：整套测试、覆盖率、变异测试这类，漏了代价大的）的，用它代替快测；
     只改了测试的照旧用快测。
     known 是测试在主分支上本来就没过的模块：依赖它们的照验（develop.gated）。
-    main 是叠在还没合入的前一批上先验时，拿哪个提交当主分支。"""
+    main 是叠在还没合入的前一批上先验时，拿哪个提交当主分支。
+    group 是几批叠在一起验一次时每批的情形（见 _met），files 是全组的改动，built 是第一批变基前的产物。"""
     build.forget(wt)        # 会话、合冲突都可能改过文件
     cfg = _config(project, wt, job)
     if main:
@@ -598,6 +614,9 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     if since and (arrived := _arrived(project, wt, cfg, since, job)) is not None:
         names &= arrived
         build.carry(wt, cfg, set(built) - arrived)
+    if group and (met := _met(project, wt, cfg, group, job)) is not None:
+        names &= met[0]
+        build.carry(wt, cfg, set(built) - met[1])
     # 静态检查不用构建、不排队，几分钟就能报出格式和规范问题：先把要验的模块都查完、一次报全，工单没过就不进构建排队。
     # 整批不停在这一步，和构建、测试的错一轮报全：修一轮要重评审、重排队，分两轮露出来比多跑一次构建贵得多
     # 只看自己文件的（lint_alone），没改到它就不用查：上游变了结果也不会变

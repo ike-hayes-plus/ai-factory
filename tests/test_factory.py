@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import copy
+import random
 import shutil
 import signal
 import subprocess
@@ -15,6 +16,7 @@ import threading
 import time
 import tomllib
 import unittest
+from graphlib import TopologicalSorter
 from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
@@ -400,6 +402,31 @@ class FactoryTest(unittest.TestCase):
             store.create(self.repo, "checkups", "H", {"target": "Q", "began": 0, "cause": "先后排反了", "root": "写清先后", "same_as": same})
         self.assertIn("出现 2 次了：先后排反了", look()["root H-001"])
 
+    def test_checkup_says_where_time_goes(self):
+        """每批从派出到合入变慢了、或多半在排队，体检自己说出来，写明花在哪；批数太少不下结论，正常的不说。"""
+        now = time.time()
+        stamp = lambda t: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+        def rows(n: int, ago: float, waits: int, ran: int) -> list[dict]:
+            out = []
+            for i in range(n):
+                b, end = f"B-{ago}-{i}", now - ago - i
+                out += [{"at": stamp(end - waits - ran), "step": "dispatch", "batch": b, "wait_seconds": 9000},
+                        {"at": stamp(end), "step": "test", "batch": b, "module": "app", "ok": True, "seconds": ran, "wait_seconds": 0},
+                        {"at": stamp(end), "step": "landing", "batch": b, "wait_seconds": waits}, {"at": stamp(end), "step": "finish", "batch": b, "ok": True, "seconds": 1}]
+            return out
+        old = rows(6, 8 * 3600, 60, 1140)
+        self.assertEqual(checkup._pace(self.repo, old + rows(6, 60, 60, 1140)), {})
+        self.assertEqual(checkup._pace(self.repo, old + rows(4, 60, 3000, 1140)), {})
+        self.assertEqual(checkup._pace(self.repo, rows(6, 60, 60, 1140)), {})
+        slow = checkup._pace(self.repo, old + rows(6, 60, 60, 2940))
+        self.assertEqual(list(slow), ["pace slower"])
+        self.assertIn("从 20 分钟变成 50 分钟", slow["pace slower"])
+        queue = checkup._pace(self.repo, rows(6, 60, 1200, 1200))
+        self.assertEqual(list(queue), ["pace queue"])
+        self.assertIn("排队占了 50%", queue["pace queue"])
+        self.assertIn("平均 40 分钟，其中 等合入 20 分", queue["pace queue"])
+
     def test_number_never_repeats(self):
         """几个工作间同时往一张登记表里加，取到的编号不一样；补零的照补；主分支上新进来的、文件名里的都算。"""
         (self.repo / "docs").mkdir()
@@ -566,9 +593,9 @@ class FactoryTest(unittest.TestCase):
 
     def test_design_to_delivery(self):
         """设计：超过大小上限的批次被退回重拆；合格的进批次池，文档合入主分支。开发看不到验收场景，评审看得到。"""
-        big = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "全部", "tickets": [self.TICKET] * 10}]}
-        good = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "split": "权限那块单独验", "batches": [{"title": "后端", "tickets": [self.TICKET, {**self.TICKET, "depends_on": [0]}]},
-                                                                  {"title": "收尾", "depends": [0], "tickets": [self.TICKET]}]}
+        big = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "全部", "tickets": [{**self.TICKET, "acceptance": ["能列出来" * 300]}] * 5}]}
+        good = {"design_doc": "factory/design/R-001.md", "relies": [], "assumptions": [], "batches": [{"title": "后端", "tickets": [self.TICKET, {**self.TICKET, "depends_on": [0]}]},
+                                                                  {"title": "收尾", "depends": [0], "tickets": [{**self.TICKET, "allowed_paths": ["other/"]}]}]}
         rid = self.requirement("confirmed", **self.CONFIRMED, architect_script=[[f"put factory/design/R-001.md {self.CONTRACT}", *self.say(big)], self.say(good)])
         store.write_text(self.repo / ".factory/scenarios/R-001.md", "- 打开能看到列表\n")
         self.run_kind("design", rid)
@@ -616,6 +643,69 @@ class FactoryTest(unittest.TestCase):
         """整体检查交回来的问题里有验收场景的话：修正的工单不接那个设计会话。"""
         self.one(findings=[{"file": "app/a", "problem": "列表没出来", "violates": "打开能看到列表"}])
         self.assertEqual(store.load(self.repo, "batches", "B-001")["tickets"][0]["design_session"], "")
+
+    def test_same_place_same_batch(self):
+        """会改到同一处代码的几批要合成一批，拆成几张都行；只是同一个目录、文档和配置的不算；和中间的批次会互相等的不合。"""
+        self.configure(TOML + '[numbers]\n"app/db" = "V"\n')
+        j = SimpleNamespace(cfg=config.load(self.repo))
+        batch = lambda *paths, n=1, depends=(), chars=100: {"title": "做", "depends": list(depends), "tickets": [{"allowed_paths": list(paths), "acceptance": ["字" * chars]}] * n}
+        flaws = lambda *batches: design._apart(j, list(batches), 1000)
+        a, b = batch("app/src/A.java", "app/src/B.java"), batch("app/src/B.java")
+        self.assertEqual(flaws(a, batch("app/src/C.java")), [])
+        self.assertEqual(flaws(batch("app/x.md", "app/x.yml", "app/db/V1.java"), batch("app/x.md", "app/x.yml", "app/db/V1.java")), [])
+        said = flaws(a, batch("other/D.java"), b, batch("app/src/"))
+        self.assertEqual(len(said), 1)
+        self.assertIn("第 0、2、3 批会改到同一处代码（app/src/B.java、app/src），合起来也不大：合成一批", said[0])
+        self.assertIn("第 0、1、2、3、4 批", flaws(*[b] * 5)[0])
+        self.assertEqual(flaws(batch("app/src/B.java", n=5)), [])                    # 同一处的 5 张小工单放一批：不因为张数多退回
+        self.assertEqual(flaws(a, batch("other/D.java", depends=[0]), {**b, "depends": [1]}), [])        # 中间那批等前一批、后一批又等它：合不了，已经有先后
+
+    def test_too_big_batch_is_split(self):
+        """一批的活太多要拆开、写先后，拆完不再要求合回去：怎么拆，照着退回的话改一两次就过，不会来回。一张工单的不逼着拆。"""
+        j = SimpleNamespace(cfg=config.load(self.repo))
+        batch = lambda *chars, depends=(): {"title": "做", "depends": list(depends), "tickets": [{"allowed_paths": ["app/src/B.java"], "acceptance": ["字" * c]} for c in chars]}
+        flaws = lambda *batches: design._apart(j, list(batches), 1000)
+        said = flaws(batch(400, 400, 400))
+        self.assertEqual((len(said), "验收标准合计 1200 字，最多 1000 字" in said[0]), (1, True))
+        self.assertEqual(flaws(batch(1200)), [])
+        self.assertIn("第 1 批的 depends 写上 0，不同时做", flaws(batch(400, 400), batch(400))[0])
+        self.assertEqual(flaws(batch(400, 400), batch(400, depends=[0])), [])
+        self.assertIn("第 0、1 批会改到同一处代码", flaws(batch(400), batch(400, depends=[0]), batch(400, depends=[1]))[0])     # 拆得太碎的，合到不超为止
+        rng = random.Random(1)
+        for _ in range(200):        # 随便怎么分，照退回的话做：该合的合、该写先后的写上，总会过
+            now = [batch(*[rng.randint(50, 600)], depends=[d for d in range(i) if rng.random() < .3]) for i in range(rng.randint(2, 7))]
+            for b in now:
+                b["tickets"][0]["allowed_paths"] = [f"app/src/{rng.randint(1, 3)}.java"]
+            for turn in range(9):
+                groups, loose, _ = design._together(j.cfg, now, 1000)
+                if not groups and not loose:
+                    break
+                if groups:
+                    at = {i: next((g[0] for g in groups if i in g), i) for i in range(len(now))}
+                    waits = {n: {at[d] for i in at if at[i] == n for d in now[i]["depends"]} - {n} for n in set(at.values())}
+                    order = list(TopologicalSorter(waits).static_order())
+                    now = [{"title": "做", "tickets": [t for i in at if at[i] == n for t in now[i]["tickets"]], "depends": sorted(order.index(d) for d in waits[n])} for n in order]
+                else:
+                    for i, d in loose:
+                        now[i]["depends"].append(d)
+            self.assertEqual(design._apart(j, now, 1000), [])
+
+    def test_batch_limit_from_own_records(self):
+        """一批多大算太大，照项目自己的记录：大到多半超过 4 小时的那一档；没有这样的记录用默认值；写代码慢的项目再按 3 小时收紧。"""
+        self.assertEqual(design._room(self.repo), design.USUAL)
+        done = [(n * 100, 3600, 60) for n in range(1, 31)]
+        with mock.patch.object(records, "sizes", lambda p: done):
+            self.assertEqual(design._room(self.repo), design.USUAL)
+            done += [(n * 100, 5 * 3600, 60) for n in range(31, 41)]
+            self.assertTrue(2500 <= design._room(self.repo) <= 3100)
+            done[:] = [(1000, 3600, 5400)] * 10
+            self.assertEqual(design._room(self.repo), 2000)
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "delivered", "tickets": [{"id": "T1", "acceptance": ["能列出来", "好"]}]})
+        records.add(self.repo, step="dispatch", batch="B1")
+        records.add(self.repo, step="ticket", batch="B1", ticket="T1", ok=False, seconds=600)
+        records.add(self.repo, step="rescue", batch="B1", ticket="T1", ok=True, seconds=60)
+        records.add(self.repo, step="finish", batch="B1", ok=True, seconds=1)
+        self.assertEqual([(w, c) for w, _, c in records.sizes(self.repo)], [(5, 660)])
 
     def test_design_asks_first(self):
         """设计里要用户定的技术决策，开工前一次进池；答完接着原来的设计会话出批次。"""
@@ -1901,6 +1991,150 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual((one["state"], two["state"], "stacked" in two), ("held", "delivered", False))
         self.assertEqual(git(self.remote, "ls-tree", "-r", "--name-only", "main", "app/src").split(), ["app/src/b.txt", "app/src/list.txt", "app/src/theirs.txt"])
 
+    def rollup(self, files: dict[str, dict[str, str]], during=lambda n: None, wreck: str = "") -> tuple[dict, list]:
+        """几批都评审过、在等合入，主分支又新进来了别人的提交；放开合入通道。有 bad.txt 的内容测试不过。during(第几次) 在合着验的时候调用，
+        wreck 是带头验到一半出错的那批。返回每批合入的结果，和每次合着验的记录。"""
+        self.configure('main = "main"\npush = true\n[modules.app]\npath = "app"\ntest = \'echo $(ls src) >> "$BOX/runs"; ! test -e src/bad.txt\'\n')
+        engine_git.hide_state(self.repo)
+        jobs, out, n = {}, {}, []
+        for b, texts in files.items():
+            wt = self.repo / f".factory/worktrees/{b}"
+            git(self.repo, "worktree", "add", "-q", "-b", f"factory/{b}", str(wt), "main")
+            for f, text in texts.items():
+                (wt / f).write_text(text)
+            git(wt, "add", "-A")
+            git(wt, "commit", "-qm", b)
+            store.save(self.repo, "batches", b, {"id": b, "state": "running", "tickets": [],
+                                                 "review": {"passed": True, "passed_head": git(wt, "rev-parse", "HEAD").strip(), "patches": engine_git.patches(wt, "main")}})
+            j = jobs[b] = job.Job(self.repo, job.new(self.repo, "batch", b))
+            j.wt, j.cfg = wt, config.load(wt)
+            store.change(self.repo, "jobs", j.id, {"state": "running"})
+        (self.repo / "app/src/theirs.txt").write_text("别人的\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "别人的")
+        check = gate.check
+
+        def checked(project, wt, changed, **how):
+            if how.get("group"):
+                n.append(1)
+                during(len(n))
+                if jobs[wreck].wt == wt if wreck else False:
+                    raise RuntimeError("断了")
+            return check(project, wt, changed, **how)
+        gate.check = checked
+        self.addCleanup(setattr, gate, "check", check)
+
+        def body(b: str) -> None:
+            j = jobs[b]
+            try:
+                out[b] = deliver.land(j, lambda base, built: gate.check(self.repo, j.wt, engine_git.batch_files(j.wt, "main"), whole=True, job=j.id)[0])[0]
+            except Exception as e:      # noqa: BLE001
+                out[b] = str(e)
+        lock = channels._grab(store.HOME / f"channels/merge-{channels._key(self.repo)}.lock")
+        threads = []
+        for i, b in enumerate(files, 1):
+            threads.append(threading.Thread(target=body, args=(b,), daemon=True))
+            threads[-1].start()
+            until(lambda: len(channels.enlisted(self.repo)) == i)
+        time.sleep(2 * channels.POLL)
+        lock.close()
+        for t in threads:
+            t.join(90)
+            self.assertFalse(t.is_alive())
+        self.assertEqual((channels.enlisted(self.repo), [b["id"] for b in store.every(self.repo, "batches") if "stacked" in b]), ([], []))
+        self.assertEqual(git(self.repo, "rev-parse", "main"), git(self.remote, "rev-parse", "main"))
+        self.jobs = jobs
+        return out, [(r["batches"], r["ok"]) for r in records.rows(self.repo) if r["step"] == "group"]
+
+    def merged(self) -> list[str]:
+        """主分支上“初始”和配置以后的提交，先进的在前。"""
+        return git(self.repo, "log", "--reverse", "--format=%s", "main").splitlines()[2:]
+
+    ONE_EACH = {b: {f"app/src/{b.lower()}.txt": f"{b}\n"} for b in ("B1", "B2", "B3")}
+
+    def test_waiting_batches_land_together(self):
+        """排着的几批叠在一起只验一次，过了按顺序一起进主分支；每批记的是自己改的文件，工作间停在自己那一笔上。"""
+        out, groups = self.rollup(self.ONE_EACH)
+        self.assertEqual((out, groups), ({"B1": True, "B2": True, "B3": True}, [(["B1", "B2", "B3"], True)]))
+        self.assertEqual(self.merged(), ["别人的", "B1", "B2", "B3"])
+        self.assertEqual(self.lines("runs"), ["b1.txt b2.txt b3.txt list.txt theirs.txt"])        # 验的就是合进去的那份，只验了这一次
+        for b, j in self.jobs.items():
+            self.assertEqual(store.load(self.repo, "jobs", j.id)["merged_files"], [f"app/src/{b.lower()}.txt"])
+            self.assertEqual(git(j.wt, "log", "-1", "--format=%s").strip(), b)
+
+    def test_bad_batch_does_not_hold_the_rest(self):
+        """合着验没过：退回逐批合，好的照常合，坏的那批留在外面，它的代码不进主分支；没过过的不再凑在一起重来。"""
+        out, groups = self.rollup({**self.ONE_EACH, "B2": {"app/src/bad.txt": "坏\n"}})
+        self.assertEqual((out, groups), ({"B1": True, "B2": False, "B3": True}, [(["B1", "B2", "B3"], False)]))
+        self.assertEqual(sorted(self.merged()), ["B1", "B3", "别人的"])
+        self.assertEqual(git(self.jobs["B2"].wt, "log", "--format=%s", "main..HEAD").split(), ["B2"])
+
+    def test_leader_breaks_midway(self):
+        """带头的验到一半出了错：它退回只有自己的样子，它的代码不进主分支；别的几批另有人带，照常合。"""
+        out, groups = self.rollup(self.ONE_EACH, wreck="B1")
+        self.assertEqual(out, {"B1": "断了", "B2": True, "B3": True})
+        self.assertEqual(sorted(self.merged()), ["B2", "B3", "别人的"])
+        self.assertEqual(git(self.jobs["B1"].wt, "log", "-1", "--format=%s").strip(), "B1")
+        self.assertEqual(git(self.jobs["B1"].wt, "diff", "--name-only", "main...HEAD").split(), ["app/src/b1.txt"])
+
+    def test_conflicting_batch_left_out(self):
+        """叠上去有冲突的不带，别的照样一起合；它轮到自己时照老办法变基、合冲突。"""
+        resolve, design.resolve = design.resolve, lambda job, files: "合不了"
+        self.addCleanup(setattr, design, "resolve", resolve)
+        out, groups = self.rollup({**self.ONE_EACH, "B1": {"app/src/list.txt": "一改的\n"}, "B2": {"app/src/list.txt": "二改的\n"}})
+        self.assertEqual((out["B1"], out["B3"], "合不了" in out["B2"], groups), (True, True, True, [(["B1", "B3"], True)]))
+        self.assertEqual(self.merged(), ["别人的", "B1", "B3"])
+
+    def test_main_moves_while_verifying_together(self):
+        """合着验的那几分钟里有人往主分支提交了：不合没验过的，全组重新变基再验一次，一起合。"""
+        def during(n: int) -> None:
+            if n == 1:
+                (self.repo / "app/src/user.txt").write_text("用户的\n")
+                git(self.repo, "add", "-A")
+                git(self.repo, "commit", "-qm", "用户的提交")
+        out, groups = self.rollup(self.ONE_EACH, during)
+        self.assertEqual((set(out.values()), len(groups)), ({True}, 2))
+        self.assertEqual(self.merged(), ["别人的", "用户的提交", "B1", "B2", "B3"])
+        self.assertEqual(self.lines("runs")[-1], "b1.txt b2.txt b3.txt list.txt theirs.txt user.txt")
+
+    def test_withdrawn_while_verifying_together(self):
+        """合着验的时候有一批撤回了：不带它，剩下的重新验过再合。"""
+        out, groups = self.rollup(self.ONE_EACH, lambda n: store.change(self.repo, "batches", "B2", {"state": "withdrawn"}) if n == 1 else None)
+        self.assertEqual([g for g, _ in groups], [["B1", "B2", "B3"], ["B1", "B3"]])
+        self.assertEqual(self.merged()[:3], ["别人的", "B1", "B3"])
+
+    def test_carried_batch_recognised_after_break(self):
+        """被别的批次带着合进去、没来得及收尾就断了的：接着做时认得出已经合入，不再验，也不再合一遍。"""
+        self.rollup(self.ONE_EACH)
+        j = self.jobs["B2"]
+        tip, start = git(j.wt, "rev-parse", "HEAD").strip(), git(j.wt, "rev-parse", "HEAD~1").strip()
+        head = store.load(self.repo, "batches", "B2")["review"]["passed_head"]
+        git(j.wt, "reset", "-q", "--hard", head)
+        store.change(self.repo, "batches", "B2", {"grouped": {"head": head, "from": start, "tip": tip}})
+        self.assertTrue(deliver.land(j, lambda base, built: self.fail("不该再验"))[0])
+        self.assertEqual((len(self.merged()), git(j.wt, "rev-parse", "HEAD").strip()), (4, tip))
+
+    def test_together_verifies_only_shared_reach(self):
+        """几批合着验：只验一批以上、或主分支新进来的改动也影响得到的模块；一批自己验过、别人碰不到的不重验。说不清的全验。"""
+        mods = {"one": [], "two": [], "both": ["one", "two"], "mine": ["one"]}
+        self.configure('main = "main"\n' + "".join(f'[modules.{n}]\npath = "{n}"\ndeps = {d}\ntest = \'echo {n} >> "$BOX/runs"\'\n' for n, d in mods.items()),
+                       **{"one/rates.txt": "1\n", "two/taxes.txt": "1\n", "both/use.sh": "cat ../one/rates.txt ../two/taxes.txt\n", "mine/use.sh": "cat ../one/rates.txt\n", "root.cfg": "1\n"})
+        engine_git.hide_state(self.repo)
+        wt, base = self.repo / ".factory/worktrees/W1", git(self.repo, "rev-parse", "main").strip()
+        git(self.repo, "worktree", "add", "-q", "-b", "factory/B1", str(wt), "main")
+        for f in ("one/rates.txt", "two/taxes.txt"):
+            (wt / f).write_text("2\n")
+            git(wt, "commit", "-qam", f)
+        group = [({"one/rates.txt"}, base), ({"two/taxes.txt"}, base)]
+        verify = lambda: gate.check(self.repo, wt, {"one/rates.txt", "two/taxes.txt"}, whole=True, wide=True, group=group)[0]
+        self.assertTrue(verify())
+        self.assertEqual(self.lines("runs"), ["both"])
+        (self.repo / "root.cfg").write_text("2\n")
+        git(self.repo, "commit", "-qam", "公共的")
+        git(wt, "rebase", "-q", "main")
+        self.assertTrue(verify())
+        self.assertEqual(sorted(self.lines("runs")[1:]), ["both", "mine", "one", "two"])
+
     def test_stacked_undone_on_resume(self):
         """叠着先验时断了：接着做之前退回叠之前的样子，前一批的提交不留在本批里。"""
         key = self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"]))
@@ -2371,6 +2605,33 @@ class FactoryTest(unittest.TestCase):
         heavy.join(5)
         tight.join(5)
         self.assertEqual(sorted(entered), ["内存紧", "工单", "整批"])
+
+    def test_merging_uses_the_last_lane(self):
+        """工单占着别的通道，留给工单的那条空着：正在合入的整批构建可以用，普通的整批构建照旧等。"""
+        free, resources.free_percent = resources.free_percent, lambda: 50
+        self.addCleanup(lambda: setattr(resources, "free_percent", free))
+        lanes, channels.BUILD_LANES = channels.BUILD_LANES, 2
+        self.addCleanup(lambda: setattr(channels, "BUILD_LANES", lanes))
+        for key, merging in (("J-1", False), ("J-2", True)):
+            store.save(self.repo, "jobs", key, {"id": key, "kind": "batch", "state": "running", "merging": merging})
+        entered, waiting = threading.Event(), threading.Event()
+
+        def enter(key: str, inside: threading.Event) -> threading.Thread:
+            def body() -> None:
+                with channels.build(self.repo, key, heavy=True):
+                    inside.set()
+            t = threading.Thread(target=body, daemon=True)
+            t.start()
+            return t
+        with channels.build(self.repo):         # 工单占着第一条
+            plain = enter("J-1", waiting)
+            self.assertFalse(waiting.wait(3 * channels.POLL))
+            merging = enter("J-2", entered)
+            self.assertTrue(entered.wait(10))
+            merging.join(5)
+            self.assertFalse(waiting.is_set())
+        plain.join(10)
+        self.assertTrue(waiting.is_set())
 
     def test_busy_processor_runs_one_build(self):
         """处理器没空时一次只跑一个构建，有空了再放第二个；内存够也一样。"""
@@ -3886,7 +4147,7 @@ class FactoryTest(unittest.TestCase):
         with mock.patch.dict(os.environ, HOME=str(home)):
             self.configure(TOML, **{"CLAUDE.md": "不许用某某工具。\n先拆一张测试工单，再拆实现工单。"})
             theirs, ours = "~/.claude/CLAUDE.md", "工厂：skills/architect/SKILL.md"
-            same = "**同一个模块里的代码，一张工单做完**"
+            same = "一张做一件完整的事，连同它的测试和要改的文档"
             two = json.loads(self.clash((theirs, "先用某某工具查代码。"), ("CLAUDE.md", "不许用某某工具。"), "b"))
             two["conflicts"] += json.loads(self.clash((ours, same), ("CLAUDE.md", "先拆一张测试工单，再拆实现工单。")))["conflicts"]
             bad = self.clash((ours, same), ("CLAUDE.md", "先拆一张测试工单，再拆实现工单。"), "b")
@@ -4991,12 +5252,8 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(flaws(self.TICKET), "")
         self.assertIn("没有工单做这几条：D1", flaws({**self.TICKET, "covers": ["C1"]}))
         self.assertEqual(flaws({**self.TICKET, "covers": ["C1"]}, uncovered={"D1": "现在就是这样排的"}), "")
-        batch = lambda *tickets: {"batches": [{"title": f"第 {n}", "tickets": [t]} for n, t in enumerate(tickets)]}      # 同一个模块拆几张、文档测试单独一张：说明理由才行
-        docs, test = {**self.TICKET, "allowed_paths": ["docs/a.md"]}, {**self.TICKET, "allowed_paths": ["app/tests/test_a.py"]}
-        self.assertIn("第 0 批第 0 张、第 1 批第 0 张工单都写模块 app", flaws(None, **batch(self.TICKET, self.TICKET)))
-        self.assertEqual(flaws(None, split="权限那块单独验", **batch(self.TICKET, self.TICKET)), "")
-        self.assertIn("第 1 批第 0 张、第 2 批第 0 张工单不写任何模块的代码", flaws(None, **batch(self.TICKET, docs, test)))
-        self.assertEqual(flaws(None, **batch(docs)), "")
+        self.assertEqual(flaws(None, batches=[{"title": "做", "tickets": [self.TICKET] * 5}]), "")        # 拆得细不退回
+        self.assertIn("第 0、1 批会改到同一处代码", flaws(None, batches=[{"title": "做", "tickets": [self.TICKET]}] * 2))
         self.assertIn("covers", flaws({**self.TICKET, "covers": []}))
         self.assertIn("covers", flaws({**self.TICKET, "covers": ["C1", "D1", "C9"]}))
         store.write_text(self.repo / "factory/design/x.md", "契约")

@@ -327,6 +327,48 @@ def efficiency(project: Path, after: str = "", until: str = "9") -> dict[str, fl
             "每批花费": share(sum(spent[b["id"]] for b in delivered), len(delivered))}
 
 
+PHASES = ("等合入", "等构建", "构建和测试", "AI 会话")
+
+
+def paces(project: Path, records: list[dict]) -> list[dict]:
+    """合入了的每批，从第一次派出到合入多少秒（total），花在哪：排队等合入、排队等构建、真在构建和测试、AI 会话。
+    评审和门禁会同时跑，几项加起来不等于总数；剩下没归类的多半是停着等人、等派出。"""
+    jobs = {j["id"]: j["target"] for j in store.every(project, "jobs")}
+    began, spent, out = {}, {}, []
+    for r in records:
+        key, step = r.get("batch") or jobs.get(r.get("job", ""), "") or r.get("target") or "", r.get("step")
+        if step == "dispatch":
+            began.setdefault(key, _seconds(r["at"]))
+        if key not in began:
+            continue
+        s = spent.setdefault(key, Counter())
+        if step == "landing":
+            s["等合入"] += r["wait_seconds"]
+        elif step in (*BUILDS, "one", "again"):
+            s["等构建"] += r.get("wait_seconds", 0)
+            s["构建和测试"] += r.get("seconds", 0)
+        elif r.get("model"):
+            s["AI 会话"] += r.get("seconds", 0)
+        elif step == "finish" and r["ok"]:
+            out.append({"batch": key, "at": r["at"], "total": _seconds(r["at"]) - began.pop(key), **{p: s[p] for p in PHASES}})
+    return out
+
+
+def work(batch: dict) -> int:
+    """一批有多少活：各张工单验收标准的总字数。写代码之前就知道，又和张数无关：同样的活拆成几张都一样大。"""
+    return sum(len(a) for t in batch.get("tickets") or [] if isinstance(t, dict) and isinstance(t.get("acceptance"), list) for a in t["acceptance"] if isinstance(a, str))
+
+
+def sizes(project: Path) -> list[tuple[int, int, int]]:
+    """合入了的每批：(多少活, 从派出到合入多少秒, 写代码多少秒，返工和架构接手都算)，从小到大。"""
+    mine, spent = rows(project), Counter()
+    for r in mine:
+        if r.get("ticket") and r.get("step") in ("ticket", "rescue"):
+            spent[r["ticket"]] += r.get("seconds", 0)
+    batches = {b["id"]: b for b in store.every(project, "batches")}
+    return sorted((work(b), d["total"], sum(spent[t["id"]] for t in b["tickets"])) for d in paces(project, mine) if (b := batches.get(d["batch"])) and work(b))
+
+
 GOALS = {"每个需求花费": "比起点低", "每个需求确认到交付（小时）": "比起点低", "每改一个文件花费": "比起点低", "需求和设计占花费": "≤0.2", "返工占花费": "≤0.1",
          "工单一次通过": "≥0.8", "写完第一次自测就过": "≥0.6", "交给架构接手的工单": "≤0.05", "评审一轮就过": "≥0.6", "没过的检查占检查用时": "≤0.2", "排队占检查用时": "≤0.15"}
 
@@ -404,6 +446,8 @@ def report(project: Path) -> str:
     waits = [r["wait_seconds"] for r in rows(project) if r.get("step") == "dispatch"]
     if waits:
         lines += [f"批次就绪到派出：平均 {minutes(sum(waits) / len(waits))}，最长 {minutes(max(waits))}"]
+    if done := paces(project, rows(project))[-WINDOW:]:
+        lines += [f"最近 {len(done)} 批从派出到合入平均 {minutes(sum(d['total'] for d in done) / len(done))}，其中" + "，".join(f"{p} {minutes(sum(d[p] for d in done) / len(done))}" for p in PHASES)]
     answers = [(_seconds(q["answered"]) - _seconds(q["asked"])) for q in store.every(project, "questions") if q.get("by") == "user"]
     if answers:
         lines += [f"等你回答：{len(answers)} 次，平均 {minutes(sum(answers) / len(answers))}，最长 {minutes(max(answers))}"]

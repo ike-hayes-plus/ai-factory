@@ -3,7 +3,9 @@
 import copy
 import posixpath
 import re
+import statistics
 import time
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 import config
@@ -21,6 +23,8 @@ NOTES_LONG = 60         # 一份笔记最多几行
 TOOLS = session.READ_ONLY + session.EDIT
 MISSED = 20     # 漏列的旧测试一次最多列几个
 CODING, WHOLE = 3 * 3600, 4 * 3600      # 一批的上限：预计写代码多久、整批多久，秒
+ALIKE = 10      # 拿大小相近的几批看多半要多久：再少说明不了问题
+USUAL = 4500    # 记录还说明不了时，一批的验收标准最多多少字：两个真实项目三百多批里，过了这个大小，用时和返工都翻倍
 
 
 def _session(job, prompt: str, step: str, resume: str = "", near=()) -> tuple[int, str, dict]:
@@ -225,10 +229,13 @@ def amended(tickets_of):
     return merge
 
 
-def _room(project: Path) -> tuple[int, int]:
-    """(一张工单预计几秒, 一批最多放几张)：写代码和整批（写完到合入的也算）都不超过上限。"""
-    ticket = max(1, records.expected(project, "ticket"))
-    return ticket, max(1, min(CODING, WHOLE - records.expected(project, "finish")) // ticket)
+def _room(project: Path) -> int:
+    """一批最多多少活（records.work）：照项目自己的记录，再大就多半做不进 WHOLE、或写代码超过 CODING。记录说明不了的用 USUAL。"""
+    done = records.sizes(project)
+    if len(done) < ALIKE:
+        return USUAL
+    late = next((done[i][0] for i in range(len(done) - ALIKE + 1) if statistics.median(d[1] for d in done[i:i + ALIKE]) > WHOLE), USUAL)
+    return min(late, round(CODING * sum(d[0] for d in done) / max(1, sum(d[2] for d in done))))
 
 
 THIN = 80       # 设计文档去掉空白后至少几个字：再短的等于没写
@@ -250,21 +257,53 @@ def _uncovered(job, plan: dict, batches: list) -> list[str]:
     return out + ([f"没有工单做这几条：{'、'.join(left)}。补上工单；确实不用写代码的，写进 uncovered 并说明为什么"] if left else [])
 
 
-def _split(job, plan: dict, batches: list) -> list[str]:
-    """拆开了、多半不该拆的：代码落在同一个模块里的几张工单，和只写文档、测试的单独一张。每多一张都要从头读一遍代码、再过一遍门禁，
-    同一个模块里的又互相等。确实要拆的写明理由（split）。"""
-    if str(plan.get("split") or "").strip():
-        return []
-    where: dict[str, list[str]] = {}
-    for i, b in enumerate(batches):
-        for n, t in enumerate(b.get("tickets") or [] if isinstance(b, dict) else []):
-            paths = [p for p in t.get("allowed_paths") or [] if isinstance(p, str)] if isinstance(t, dict) and isinstance(t.get("allowed_paths"), list) else []
-            coded = {config.owner(job.cfg, p.rstrip("/")) for p in paths if not config.TEST_FILE.search(p) and not p.lower().endswith(config.DOCS)}
-            for m in coded or {""}:
-                where.setdefault(m or "", []).append(f"第 {i} 批第 {n} 张")
-    again = "合成一张；有必须拆开的理由（规则见“拆成工单”），写进 split"
-    out = [f"{'、'.join(at)}工单都写模块 {m} 的代码：{again}" for m, at in where.items() if m and len(at) > 1]
-    return out + ([f"{'、'.join(where[''])}工单不写任何模块的代码：并进写代码的那张；有必须单独做的理由，写进 split"] if where.get("") and len(where) > 1 else [])
+def _places(cfg: dict, b) -> set[str]:
+    """这一批的工单写着要改哪些代码（文件或目录）。文档、数据和配置、程序发编号的、整理命令写的不算：那些谁都会去补一行，撞上了程序合得了。"""
+    paths = {p.rstrip("/") for t in (b.get("tickets") or [] if isinstance(b, dict) else []) if isinstance(t, dict) and isinstance(t.get("allowed_paths"), list)
+             for p in t["allowed_paths"] if isinstance(p, str) and p.strip()}
+    written = [f for m in cfg["modules"].values() for f in m["sync_files"]]
+    return {p for p in paths if not p.lower().endswith(config.DOCS) and not config.DATA.search(p) and not git.within(p, list(cfg["numbers"])) and not config.matches(p, written)}
+
+
+def _together(cfg: dict, batches: list, most: int) -> tuple[list[list[int]], list[tuple[int, int]], dict]:
+    """会改到同一处代码的几批该怎么合：(该合成一批的几组, 合不了又没写先后的（后一批, 前一批）, 每两批撞在哪)。
+    合起来的活超过 most、或合了会和中间的批次互相等的，不合，但要一个等一个。"""
+    places, size = [_places(cfg, b) for b in batches], [records.work(b) if isinstance(b, dict) else 0 for b in batches]
+    needs = [{d for d in (b.get("depends") or [] if isinstance(b, dict) else []) if isinstance(d, int) and 0 <= d < i} for i, b in enumerate(batches)]
+    met = {(i, j): same for i in range(len(batches)) for j in range(i)
+           if (same := sorted({min(x, y, key=len) for x in places[i] for y in places[j] if git.within(x, [y]) or git.within(y, [x])}))}
+    at = list(range(len(batches)))      # 每批归哪一组，用组里最前那批的序号
+
+    def circular(at: list[int]) -> bool:
+        waits: dict[int, set[int]] = {}
+        for i, before in enumerate(needs):
+            waits.setdefault(at[i], set()).update(at[d] for d in before if at[d] != at[i])
+        try:
+            TopologicalSorter(waits).prepare()
+        except CycleError:
+            return True
+        return False
+    for i, j in met:
+        merged = [at[j] if g == at[i] else g for g in at]
+        if at[i] != at[j] and sum(n for n, g in zip(size, merged) if g == at[j]) <= most and not circular(merged):
+            at = merged
+    groups = [[i for i, g in enumerate(at) if g == n] for n in sorted(set(at))]
+
+    def after(i: int, j: int) -> bool:
+        return j in needs[i] or any(after(d, j) for d in needs[i])
+    return [g for g in groups if len(g) > 1], [(i, j) for i, j in met if at[i] != at[j] and not after(i, j)], met
+
+
+def _apart(job, batches: list, most: int) -> list[str]:
+    """会改到同一处代码的工单放同一批，太大了才拆成几批、一个等一个：分开做的要各自评审、检查、合入一遍，还会在合入时撞上。
+    太大看有多少活，不看几张工单：拆得再细也不会因为张数被退回。两种退回用同一个上限，照着改不会来回：该合的合完不超，超了的拆开后不再要求合。"""
+    groups, loose, met = _together(job.cfg, batches, most)
+    said = lambda pairs: "、".join(list(dict.fromkeys(p for k in pairs for p in met.get(k, [])))[:3])
+    own = "；其实改的不是同一处的，把 allowed_paths 写到具体文件"
+    out = [f"第 {'、'.join(map(str, g))} 批会改到同一处代码（{said([(i, j) for i in g for j in g])}），合起来也不大：合成一批，工单照样分几张{own}" for g in groups]
+    out += [f"第 {i} 批太大：验收标准合计 {n} 字，最多 {most} 字，再大多半做不进 {WHOLE // 3600} 小时。按自然的边界拆成几批，会改到同一处代码的写先后"
+            for i, b in enumerate(batches) if isinstance(b, dict) and len(b.get("tickets") or []) > 1 and (n := records.work(b)) > most]
+    return out + [f"第 {i} 批和第 {j} 批会改到同一处代码（{said([(i, j)])}），合起来又太大：第 {i} 批的 depends 写上 {j}，不同时做{own}" for i, j in loose]
 
 
 def _interface(text: str) -> str:
@@ -320,7 +359,6 @@ def _plan_flaws(job, plan: dict) -> list[str]:
     batches = plan.get("batches") if isinstance(plan.get("batches"), list) else []
     if not batches and not plan.get("revise"):
         out.append("batches 至少一个")
-    ticket, most = _room(job.project)
     for i, b in enumerate(batches):
         tickets = b.get("tickets") if isinstance(b, dict) and isinstance(b.get("tickets"), list) else []
         if not tickets or not b.get("title"):
@@ -331,8 +369,6 @@ def _plan_flaws(job, plan: dict) -> list[str]:
             out += ticket_flaws(job, t, f"第 {i} 批第 {n} 张工单", job.target)
             if isinstance(t, dict) and not all(isinstance(d, int) and 0 <= d < n for d in t.get("depends_on") or []):
                 out.append(f"第 {i} 批第 {n} 张工单的 depends_on 只能是本批前面工单的序号")
-        if len(tickets) > most:
-            out.append(f"第 {i} 批有 {len(tickets)} 张工单，按以往每张 {ticket // 60} 分钟，一批最多 {most} 张：拆成几批，互不依赖的不写先后")
     for a in plan.get("assumptions") if isinstance(plan.get("assumptions"), list) else [None]:
         if not (isinstance(a, dict) and str(a.get("what") or "").strip() and _assumed(plan, a)):
             out.append("assumptions 是列表，每项写 what（没验证过的假设）和 batch、ticket（本次第几批，或 revise 里的批次号；第几张工单先验证它）；没有就给空列表")
@@ -359,7 +395,7 @@ def _plan_flaws(job, plan: dict) -> list[str]:
                 and b["id"] not in [rv.get("batch") for rv in plan.get("revise") or [] if isinstance(rv, dict)]]
     out += _uncovered(job, plan, batches)
     out += _duplicated(job, plan, batches)
-    out += _split(job, plan, batches)
+    out += _apart(job, batches, _room(job.project))
     out += [f"只许改 factory/design/ 下的文件，{f} 不行" for f in git.changed(job.wt) if not f.startswith("factory/design/")]
     return out
 
@@ -402,7 +438,6 @@ def plan(job, document: str) -> bool:
     rules = session.rules(project, job.cfg, "design", [job.cfg["modules"][m]["path"] for m in touched], job.wt)
     notes = [f for f in (f"{NOTES}{m}.md" for m in touched) if (job.wt / f).is_file()]
     was = store.load(project, "requirements", r.get("redo") or "") or {}
-    ticket, most = _room(project)
     fresh = "\n\n".join(p for p in [
         f"给需求 {rid} 做设计、拆任务、分批。需求文档（{doc}）的内容：\n{document}",
         config.overview(job.cfg, roles=True, focus=[m for m in r.get("modules", []) if m in job.cfg["modules"]]),
@@ -412,7 +447,7 @@ def plan(job, document: str) -> bool:
         f"这是回头改已交付的 {was['id']}：原需求 {papers(was)}" + (f"，原设计 {was['design_doc']}" if was.get("design_doc") in docs else "") + "。先弄清上次为什么没做对。" if was else "",
         "以前分析这些模块留下的笔记，先读它，和代码对不上的以代码为准：" + "、".join(notes) if notes else "",
         f"这个需求新加的模块（用户已同意；目录由工单建出来，建全后引擎写进 factory.toml，工单不用改它）：\n{r['new_modules']}" if r.get("new_modules") else "",
-        f"按以往用时，一张工单约 {ticket // 60} 分钟，一批最多 {most} 张。",
+        f"一批的验收标准合计最多约 {_room(project)} 字，再大多半做不进 {WHOLE // 3600} 小时；几张工单不限。",
         f"开发跑得了的检查只有工厂的自测（静态检查、构建、快测）{'，和单跑一个测试' if session.single(job.cfg) else '，不能单跑某一个测试'}；起服务、连外部环境、跑没列的命令都做不了，验收标准不要求这些。",
         f"开发职责（工单的 role 从这里选）：{'、'.join(sorted(session.roles(job.project)))}", news] if p)
     data, drafts = None, lambda d: [t for b in [*(d.get("batches") or []), *(d.get("revise") or [])] for t in b["tickets"]]

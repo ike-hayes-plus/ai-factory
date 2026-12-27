@@ -1,4 +1,5 @@
 """体检（规格 5.8）：定时看有没有空等、没进展、反复没过、白跑；说不清原因的派一次会话去查，能自己处理的处理掉，处理不了的把原因写清楚再问用户。"""
+import statistics
 import time
 from collections import Counter
 from pathlib import Path
@@ -19,6 +20,10 @@ QUIET = 45 * 60         # 一张工单这么久没有一步做成（排队不算
 IDLE = 10 * 60          # 后面没有排着的需求、互相等住了、或等着没人动的需求，持续这么久才提醒，秒
 AHEAD = 6               # 剩下的活粗估不到这么多小时、后面又没有需求，就提前提醒
 WASTED = 10 * 60        # 一天里同样的内容重跑，合起来超过这么久才提醒，秒
+LATELY = 6 * 3600       # 每批的用时，拿最近这么久合入的和再往前的比，秒
+ENOUGH = 5              # 两边都至少合入这么多批才比：再少说明不了问题
+SLOWER = 1.5            # 中位数到以前的几倍算明显变慢
+QUEUED = 0.4            # 排队（等合入加等构建）占从派出到合入的几成就提醒
 MOST = 8                # 一个项目 24 小时里最多派几次会话：防的是体检自己一直花钱
 TWICE = 2               # 同一批最多替用户处理几次；同一个原因出现几次就提醒从根上改
 HOLD = 30 * 60          # 正在查原因的问题，先不通知用户的最长时间，秒
@@ -82,6 +87,22 @@ def _repeated(rows: list[dict]) -> dict[str, str]:
     return {"waste": f"这一天里有 {seconds // 60} 分钟花在重跑内容没变的检查上，明细看 factory report"} if seconds > WASTED else {}
 
 
+def _pace(project: Path, rows: list[dict]) -> dict[str, str]:
+    """每批从派出到合入明显比以前慢了、或时间多半花在排队上的：写明花在哪，不等用户觉得慢了来问。"""
+    done = records.paces(project, rows)
+    now = [d for d in done if _ago(d) < LATELY]
+    before = [d for d in done if _ago(d) >= LATELY]
+    if len(now) < ENOUGH:
+        return {}
+    mean = lambda p: sum(d[p] for d in now) / len(now)
+    where = "、".join(f"{p} {mean(p) / 60:.0f} 分" for p in sorted(records.PHASES, key=mean, reverse=True))
+    said = f"最近 {LATELY // 3600} 小时合入 {len(now)} 批，每批从派出到合入平均 {mean('total') / 60:.0f} 分钟，其中 {where}"
+    middle, usual = statistics.median(d["total"] for d in now), statistics.median(d["total"] for d in before) if len(before) >= ENOUGH else 0
+    share = (mean("等合入") + mean("等构建")) / max(1, mean("total"))
+    out = {"pace slower": f"批次变慢了：中位数从 {usual / 60:.0f} 分钟变成 {middle / 60:.0f} 分钟。{said}"} if usual and middle > SLOWER * usual else {}
+    return out | ({"pace queue": f"排队占了 {share:.0%}，机器和 AI 都在等。{said}。先查为什么排队，不是多开几批"} if share > QUEUED else {})
+
+
 def _roots(project: Path) -> dict[str, str]:
     """同一个原因出现了几次的：光处理眼前这一次不够，提醒从根上改。"""
     found = [c for c in store.every(project, "checkups") if c.get("cause")]
@@ -98,7 +119,7 @@ def look(project: Path) -> None:
         return
     jobs = [j for j in store.every(project, "jobs") if j["state"] in ("queued", "running")]
     lately = [r for r in records.rows(project)[-20000:] if r.get("at") and _ago(r) < 2 * 86400]
-    seen = {**_supply(project, jobs), **_held(project), **_slow(lately), **_repeated(lately), **_roots(project)}
+    seen = {**_supply(project, jobs), **_held(project), **_slow(lately), **_repeated(lately), **_pace(project, lately), **_roots(project)}
     since = {k: last.get("since", {}).get(k, time.time()) for k in seen}
     notes = {k: text for k, text in seen.items() if k.split()[0] not in ("idle", "dead", "empty", "held") or time.time() - since[k] >= IDLE}
     for k in notes.keys() - (last.get("notes") or {}).keys():

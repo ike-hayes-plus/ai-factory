@@ -184,7 +184,7 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda lane: "", 
 
 @contextmanager
 def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False, seconds: float = 0, memory: float = 0):
-    """heavy 是整批的构建和测试，又长又重：留一条通道不给它用，工单的不用排在它后面。
+    """heavy 是整批的构建和测试，又长又重：留一条通道不给它用，工单的不用排在它后面。正在合入的例外，全队都在等它，哪条空着都能用。
     alone 是没过以后原样再跑的：等别的构建都跑完，占住全部通道独自跑，机器忙造成的超时和偶发失败不会再撞上一次。最多等 ALONE_SECONDS。
     每日检查不独自跑：它一跑几十分钟，占住全部通道别的批次就都停下了。
     seconds 是预计要跑多久，排队用。
@@ -194,6 +194,7 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
     lanes = [store.HOME / f"channels/build-{i}.lock" for i in range(BUILD_LANES)]
     shared: list = []
     since, alone = time.time(), alone and not _backstop(project, job)
+    merging = bool(job and (store.load(project, "jobs", job) or {}).get("merging"))
     # 独自跑的等太久就不再等全部跑完（别人可能正跑几十分钟的全量检查，而它可能占着合入通道）：电脑有空、内存放得下就跑
     single = lambda: alone and time.time() - since < ALONE_SECONDS
 
@@ -279,7 +280,7 @@ def build(project: Path, job: str = "", heavy: bool = False, alone: bool = False
         store.write_json(_memory(lane), memory)      # 离开队伍之前记好，后来的才算得到
         return ""
     try:
-        with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy else lanes, project, job, ready, "build", seconds, spare, memory, room, due) as lane:
+        with _channel(lanes[:max(1, BUILD_LANES - 1)] if heavy and not merging else lanes, project, job, ready, "build", seconds, spare, memory, room, due) as lane:
             yield lane
     finally:
         release(shared)
@@ -353,24 +354,54 @@ def number():
     raise RuntimeError("同时运行的项目超过 64 个")
 
 
+class _Taken(Exception):
+    """正在合入的那批把我带上了。"""
+
+
 BOARD_SECONDS = 60      # 排第二的最多等前一批多久变完基，等不到就按老办法排队
 
 
 @contextmanager
+def enlist(project: Path, entry: dict):
+    """登记“我评审过、验过了，在等合入”：正在合入的那批可以把我叠上去一起验（deliver._gather）。只在等着、工作间没人动的时候登记着；
+    进程没了，登记跟着作废（见 waiting）。返回登记的文件。"""
+    line = store.HOME / "channels" / f"ready-{_key(project)}"
+    line.mkdir(parents=True, exist_ok=True)
+    me = line / f"{time.time():017.6f}-{os.getpid()}.json"
+    store.write_json(me, entry)
+    try:
+        yield me
+    finally:
+        me.unlink(missing_ok=True)
+
+
+def enlisted(project: Path) -> list[tuple[Path, dict]]:
+    """现在有哪些批次在等合入，先到的在前。"""
+    return [(f, e) for f in waiting(store.HOME / "channels" / f"ready-{_key(project)}") if (e := store.read_json(f))]
+
+
+@contextmanager
 def merge(project: Path, job: str = "", ahead=None, landed=lambda tip: False):
-    """同一个项目一次只让一批合入。排第二的不干等：前一批变完基，就叠在它上面先验（ahead(前一批的提交, 登记自己提交的函数)），
-    前一批合进去了（landed）接着验完，它没合进去的马上停掉（照 GitLab 的合并列车，同时最多两批在验）。
-    先占“下一个”的位置，轮到自己合入时才让出来，后面的再叠上来。给出登记自己变基后提交的函数，后面的照它叠。"""
+    """同一个项目一次只让一批合入，它可以带上几批一起验、一起合（publish 的 mates 是带上了哪几个作业）。没被带上的，排第二的不干等：前面的变完基，就叠在它们上面先验（ahead(前面的提交, 登记自己提交的函数)），
+    前面的合进去了（landed）接着验完，没合进去的马上停掉（照 GitLab 的合并列车，同时最多两拨在验）。
+    先占“下一个”的位置，轮到自己合入、或被带上了才让出来，后面的再叠上来。给出登记自己变基后提交的函数，后面的照它叠。"""
     head = store.HOME / f"channels/merge-{_key(project)}.lock"
     note, guard = head.with_suffix(".json"), threading.Lock()
     mine, held = "", []
 
-    def publish(tip: str) -> None:
+    def publish(tip: str, mates=()) -> None:
         nonlocal mine
         with guard:
             mine = tip
             if held:
-                store.write_json(note, {"tip": tip})
+                store.write_json(note, {"tip": tip, "mates": list(mates)})
+
+    def told() -> str:
+        """前面的变完基的提交；已经把我带上了的，不用我再叠上去验，让出位置等它合。"""
+        said = store.read_json(note) or {}
+        if job and job in (said.get("mates") or ()):
+            raise _Taken
+        return said.get("tip", "")
 
     def take() -> bool:
         with guard:
@@ -382,8 +413,11 @@ def merge(project: Path, job: str = "", ahead=None, landed=lambda tip: False):
     with ExitStack() as seat:
         seat.enter_context(_channel([head.with_name(f"next-{_key(project)}.lock")], project, job))
         tip, since = "", time.time()
-        while ahead and not take() and time.time() - since < BOARD_SECONDS and not (tip := (store.read_json(note) or {}).get("tip", "")):
-            time.sleep(POLL)
+        try:
+            while ahead and not take() and time.time() - since < BOARD_SECONDS and not (tip := told()):
+                time.sleep(POLL)
+        except _Taken:
+            seat.close()
         if job and (tip or held):
             store.change(project, "jobs", job, {"merging": True})       # 它排构建通道时排最前
         if tip and not held:
