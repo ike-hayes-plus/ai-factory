@@ -312,6 +312,7 @@ def _land(job, main: str, branch: str, verified, publish) -> tuple[bool, str, st
         why = git.rebase(job.wt, onto, lambda files: design.resolve(job, files), fold=True)
         if why:
             raise questions.Stuck(f"变基到 {main} 没成：{why}")
+        job.cfg = config.load(job.wt)       # 主分支上可能改过配置：照旧的去登记依赖，会把已经登记的再登记一遍
         publish(git.sh(job.wt, "rev-parse", "HEAD")[1])
         if not verified(base, built):
             return False, "", ""

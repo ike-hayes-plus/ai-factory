@@ -981,6 +981,23 @@ class FactoryTest(unittest.TestCase):
         self.assertFalse(deliver._rebased(j, "main", set(), broken))
         self.assertEqual((broken, store.load(self.repo, "batches", "B1")["review"]), ([], {"passed_head": "x"}))
 
+    def test_config_reloaded_after_landing_rebase(self):
+        """排队合入时别的批次在主分支上登记过依赖：变基后照新配置来，不把已经登记的再登记一遍（空改动提交不了，整批卡住）。"""
+        toml = 'main = "main"\ndiscover = "cat found.json"\n[modules.app]\npath = "app"\ntest = "x"\n[modules.lib]\npath = "lib"\ntest = "x"\n'
+        found = {"a": {"path": "app", "deps": ["l"]}, "l": {"path": "lib", "deps": []}}
+        self.configure(toml, **{"found.json": json.dumps(found), "lib/pom.xml": "old"})
+        engine_git.hide_state(self.repo)
+        wt = self.repo / ".factory/worktrees/W1"
+        git(self.repo, "worktree", "add", "-q", "-b", "factory/B1", str(wt), "main")
+        (wt / "lib/pom.xml").write_text("new")
+        git(wt, "commit", "-qam", "本批")
+        store.save(self.repo, "batches", "B1", {"id": "B1", "state": "running", "tickets": []})
+        j = SimpleNamespace(project=self.repo, wt=wt, cfg=config.load(wt), id="", target="B1", kind="batch", beat=lambda *a, **k: None)
+        self.configure(config.with_deps(toml, {"app": ["lib"]}))
+        self.assertFalse(deliver.land(j, lambda base, built: False)[0])
+        deliver.add_deps(j)
+        self.assertEqual((j.cfg["modules"]["app"]["deps"], git(wt, "rev-list", "--count", "main..HEAD").strip()), (["lib"], "1"))
+
     def test_same_conflict_resolved_once(self):
         """几笔提交反复改同一处的，只合一遍，看到的是最后的样子；前后不相干的提交照旧分开。"""
         listed, seen = "app/src/list.txt", []
