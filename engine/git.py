@@ -248,6 +248,12 @@ def rebase(wt: Path, main: str, resolve=None, fold: bool = False) -> str:
     return ""
 
 
+def landed(project: Path, main: str, tip: str) -> bool:
+    """tip 上的提交是不是都进了主分支；进去之前又变过一次基的，按改动内容认。"""
+    rc, out = sh(project, "cherry", main, tip)
+    return rc == 0 and not any(line.startswith("+") for line in out.splitlines())
+
+
 # ---------- 主分支和远程 ----------
 def _remote(project: Path) -> str:
     """推到哪个远程。项目没打开推送（默认不推）或没配远程的是空串：只合入本地。"""

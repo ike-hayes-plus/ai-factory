@@ -517,7 +517,7 @@ def _only_tests(wt: Path, cfg: dict, name: str, files: set[str]) -> bool:
 
 def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None = None, assertions: list[str] = (),
           whole: bool = False, full: bool = False, wide: bool | None = None, job: str = "", excused=frozenset(),
-          since: str = "", built=frozenset(), soon: bool = False, known=frozenset()) -> tuple[bool, str]:
+          since: str = "", built=frozenset(), soon: bool = False, known=frozenset(), main: str = "") -> tuple[bool, str]:
     """files 是要验的改动。allowed 给了就查白名单和已有断言（工单）；whole 是整批：依赖它们的模块也一起验。
     依赖它们的模块只管用到了改动的（_reached）：工单门禁只编译直接依赖的那些（接口、签名改坏了当场拦住），整批的完整构建、跑检查和测试。
     excused 是静态检查在主分支上本来就没过的模块（develop.gated）：不为它们停在静态检查这一步，整批的不再查它们的静态检查。
@@ -530,9 +530,12 @@ def check(project: Path, wt: Path, files: set[str], *, allowed: list[str] | None
     soon 是整批门禁马上接着跑（最后一张工单）：改动全是新增、没动已有代码的，不先单独编译一遍下游，它们紧接着就会完整构建，同样的内容不编两遍。
     full 是合入前那一次（整批门禁）：本批改到的模块配了完整检查（full：整套测试、覆盖率、变异测试这类，漏了代价大的）的，用它代替快测；
     只改了测试的照旧用快测。
-    known 是测试在主分支上本来就没过的模块：依赖它们的照验（develop.gated）。"""
+    known 是测试在主分支上本来就没过的模块：依赖它们的照验（develop.gated）。
+    main 是叠在还没合入的前一批上先验时，拿哪个提交当主分支。"""
     build.forget(wt)        # 会话、合冲突都可能改过文件
     cfg = _config(project, wt, job)
+    if main:
+        cfg = {**cfg, "main": main}
     claimed = [c["file"] for t in _batch(project, job).get("tickets") or [] for c in t.get("claimed") or [] if not c.get("folder")]
     bad = violations(wt, files, allowed, cfg["main"], assertions, claimed, cfg) if allowed is not None else []
     bad += _repeated(wt, cfg)

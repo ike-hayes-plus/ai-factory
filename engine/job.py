@@ -97,6 +97,7 @@ def _on_batch(job: Job, stage) -> tuple[bool, str]:
         job.wt = git.take(project, "batches", key, job.cfg["main"])
         job.cfg = config.load(job.wt)
         git.sh(job.wt, "rebase", "--abort")         # 上次变基到一半断的，退回去重来
+        deliver.unstack(job)
         return True, stage() or ""
     except Exception as error:      # noqa: BLE001
         stuck = _unexpected(job, error)

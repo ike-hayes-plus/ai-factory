@@ -106,7 +106,9 @@ class FactoryTest(unittest.TestCase):
 
     def start(self, key: str) -> subprocess.Popen:
         out = open(self.box / "console.log", "a")
-        p = subprocess.Popen([sys.executable, str(SRC / "engine/job.py"), str(self.repo), key], env=self.env, stdout=out, stderr=out, start_new_session=True)
+        run = ("import runpy, sys; sys.path.insert(0, sys.argv[1].rpartition('/')[0]); import resources; resources.idle_percent = lambda: 50; "
+               "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")      # 作业自己的进程里也不受机器真实的忙闲影响
+        p = subprocess.Popen([sys.executable, "-c", run, str(SRC / "engine/job.py"), str(self.repo), key], env=self.env, stdout=out, stderr=out, start_new_session=True)
         out.close()
         self.addCleanup(lambda: p.poll() is None and os.killpg(p.pid, signal.SIGKILL))
         return p
@@ -1843,6 +1845,47 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(self.lines("calls"), ["T1 new", "review new", "architect new", "review resume"])
         self.assertEqual(git(self.remote, "show", "main:app/src/glue.txt"), "接上\n")
 
+    def stacked(self, after: str) -> tuple[dict, dict]:
+        """B1 变基后再验到一半（等 go）时 B2 也做完了：B2 叠在 B1 上先验。after 是放行后 B1 那种内容的测试结果。返回两批最后的样子。"""
+        self.configure('main = "main"\npush = true\n\n[modules.app]\npath = "app"\ntest = \'echo $(ls src) >> "$BOX/runs"; '
+                       'if test -e src/a.txt && test -e src/theirs.txt; then until test -e "$BOX/go"; do sleep 0.1; done; ' + after + '; fi\'\n')
+        git(self.other, "pull", "-q")
+        first = self.start(self.batch(ticket("T1", ["put app/src/a.txt 一", "selftest", "remote app/src/theirs.txt 别人的"]),
+                                      architect_script=[["put app/src/other.txt 没用"]]))
+        until(lambda: "a.txt list.txt theirs.txt" in self.lines("runs"), 60)
+        store.save(self.repo, "batches", "B2", {"id": "B2", "state": "ready", "tickets": [ticket("T2", ["put app/src/b.txt 二", "selftest"])]})
+        second = self.start(job.new(self.repo, "batch", "B2"))
+        until(lambda: "a.txt b.txt list.txt theirs.txt" in self.lines("runs"), 60)       # B1 还没验完，B2 已经叠着在验
+        (self.box / "go").touch()
+        first.wait(120), second.wait(120)
+        return store.load(self.repo, "batches", "B1"), store.load(self.repo, "batches", "B2")
+
+    def test_next_batch_verified_ahead(self):
+        """排第二的叠在前一批上同时验：前一批合进去了，它验过的直接算数，不再跑一遍。"""
+        one, two = self.stacked("true")
+        self.assertEqual((one["state"], two["state"], "stacked" in two), ("delivered", "delivered", False))
+        self.assertEqual(self.lines("runs").count("a.txt b.txt list.txt theirs.txt"), 1)
+        self.assertEqual(git(self.remote, "log", "--format=%s", "main").splitlines()[:2], ["T2: 工单 T2", "T1: 工单 T1"])
+
+    def test_ahead_falls_back(self):
+        """叠着的前一批没过：排第二的退回去照常变基、再验、合入，前一批的代码不跟着进主分支。"""
+        one, two = self.stacked("test -e src/b.txt")
+        self.assertEqual((one["state"], two["state"], "stacked" in two), ("held", "delivered", False))
+        self.assertEqual(git(self.remote, "ls-tree", "-r", "--name-only", "main", "app/src").split(), ["app/src/b.txt", "app/src/list.txt", "app/src/theirs.txt"])
+
+    def test_stacked_undone_on_resume(self):
+        """叠着先验时断了：接着做之前退回叠之前的样子，前一批的提交不留在本批里。"""
+        key = self.batch(ticket("T1", ["put app/src/a.txt 好", "selftest"]))
+        engine_git.hide_state(self.repo)
+        wt = engine_git.take(self.repo, "batches", "B1", "main")
+        head = git(wt, "rev-parse", "HEAD").strip()
+        (wt / "app/src/other.txt").write_text("前一批的\n")
+        git(wt, "add", "-A")
+        git(wt, "commit", "-qm", "前一批的")
+        store.change(self.repo, "batches", "B1", {"stacked": {"head": head, "onto": git(wt, "rev-parse", "HEAD").strip()}})
+        self.assertEqual(self.run_job(key)["state"], "delivered")
+        self.assertNotIn("other.txt", git(self.remote, "ls-tree", "-r", "--name-only", "main"))
+
     def test_rebase_without_changes_not_reviewed_again(self):
         """主分支上别人的改动和本批不冲突：变基只是换了位置，不再评一遍。"""
         git(self.other, "pull", "-q")
@@ -2337,6 +2380,34 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(later(60, 5000, 6000), 0)      # 隔了一分钟：重新看起
         ticks[0] = None
         self.assertEqual(self.real_idle(), 0)
+
+    def test_merging_builds_first(self):
+        """占着合入位置的那批排构建通道时排最前，后面的都在等它；放开合入位置就不再优先。"""
+        free, resources.free_percent = resources.free_percent, lambda: 50
+        self.addCleanup(lambda: setattr(resources, "free_percent", free))
+        lanes, channels.BUILD_LANES = channels.BUILD_LANES, 1
+        self.addCleanup(lambda: setattr(channels, "BUILD_LANES", lanes))
+        entered, queue = [], store.HOME / "channels/queue/build"
+
+        def enter(tag: str, key: str) -> threading.Thread:
+            def body() -> None:
+                with channels.build(self.repo, key, heavy=False):
+                    entered.append(tag)
+            t = threading.Thread(target=body, daemon=True)
+            t.start()
+            return t
+        for key in ("J-1", "J-2"):
+            store.save(self.repo, "jobs", key, {"id": key, "kind": "batch", "state": "running"})
+        with channels.merge(self.repo, "J-2"):
+            self.assertTrue(store.load(self.repo, "jobs", "J-2")["merging"])
+            with channels.build(self.repo, heavy=False):
+                first = enter("普通的", "J-1")
+                until(lambda: len(list(queue.glob("*.json"))) == 1)
+                second = enter("在合入的", "J-2")
+                until(lambda: len(list(queue.glob("*.json"))) == 2)
+            first.join(20), second.join(20)
+        self.assertEqual(entered, ["在合入的", "普通的"])
+        self.assertFalse(store.load(self.repo, "jobs", "J-2")["merging"])
 
     def test_build_queue_first_come(self):
         """构建通道先来先跑：整批的先排上，通道一空就归它，后来的工单不抢；整批用不了的那条通道工单照用。"""

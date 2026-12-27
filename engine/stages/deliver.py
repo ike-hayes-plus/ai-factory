@@ -242,18 +242,55 @@ def run(job, early: Early | None = None) -> tuple[bool, str, str]:
     return done, pushing, notice
 
 
-def land(job, verified=lambda base, built: True) -> tuple[bool, str, str]:
+def unstack(job) -> None:
+    """叠在前一批上先验的，退回叠之前的样子：前一批的提交不能跟着本批进主分支。没叠着的不动。"""
+    if on := (store.load(job.project, "batches", job.target) or {}).get("stacked"):
+        git.sh(job.wt, "reset", "-q", "--hard", on["head"])
+        build.forget(job.wt)
+        store.change(job.project, "batches", job.target, lambda b: b.pop("stacked", None))
+
+
+def _ahead(job, tip: str, publish) -> None:
+    """前一批还在再验：先叠在它的提交 tip 上验本批。全过了就停在叠好的样子，前一批合进去后不用再验；
+    有冲突的、没过的都退回去，轮到自己时照常变基、再验、修：没过的可能是前一批的错，不在这里判断。"""
+    main, ok = job.cfg["main"], False
+    job.beat("叠在前一批上先验")
+    git.clean(job.wt)
+    base = git.sh(job.wt, "merge-base", "HEAD", main)[1].strip()
+    built = build.standing(job.wt, job.cfg)
+    store.change(job.project, "batches", job.target, {"stacked": {"head": git.sh(job.wt, "rev-parse", "HEAD")[1], "onto": tip}})
+    try:
+        if not git.rebase(job.wt, tip) and review.unchanged(job, tip):
+            publish(git.sh(job.wt, "rev-parse", "HEAD")[1])
+            batch = store.load(job.project, "batches", job.target)
+            ok = gate.check(job.project, job.wt, git.batch_files(job.wt, tip), whole=True, wide=wide(job), job=job.id,
+                            assertions=gate.allowed(batch, key="assertions"), since=base, built=built, main=tip)[0]
+    finally:
+        if not ok:
+            publish("")
+            unstack(job)
+
+
+def land(job, verified=None) -> tuple[bool, str, str]:
     """把作业的分支推送并合进主分支。verified(变基前主分支的位置, 变基前现成的产物) 在变基之后调用，返回 False 就先不合。
     返回 (合入了没有, 推送的问题, 合入后命令的问题)：推送没成算全局问题（结构 7.5），合入后命令没成只提醒。
-    只改工厂文档的不用排在别的批次的再验后面，随时能合；正在再验的那批验完发现主分支动了，再变基一次，只补验新进来的影响得到的。"""
+    只改工厂文档的不用排在别的批次的再验后面，随时能合；正在再验的那批验完发现主分支动了，再变基一次，只补验新进来的影响得到的。
+    要再验的批次排第二时，先叠在前一批上验（_ahead）。"""
     main = job.cfg["main"]
     job.beat("等合入")
     files = git.batch_files(job.wt, main)
-    with nullcontext() if files and all(map(config.paper, files)) else channels.merge(job.project, job.id):
-        return _land(job, main, f"factory/{job.target}", verified)
+    ahead = (lambda tip, publish: _ahead(job, tip, publish)) if verified and review.unchanged(job) else None
+    with nullcontext(lambda tip: None) if files and all(map(config.paper, files)) else channels.merge(
+            job.project, job.id, ahead, lambda tip: git.landed(job.project, main, tip)) as publish:
+        on = store.load(job.project, "batches", job.target).get("stacked") if ahead else None
+        if on and git.landed(job.project, main, on["onto"]):
+            store.change(job.project, "batches", job.target, lambda b: b.pop("stacked", None))
+        elif on:
+            unstack(job)
+        return _land(job, main, f"factory/{job.target}", verified or (lambda base, built: True), publish)
 
 
-def _land(job, main: str, branch: str, verified) -> tuple[bool, str, str]:
+def _land(job, main: str, branch: str, verified, publish) -> tuple[bool, str, str]:
     problem, tries = f"推送被拒了 {PUSHES} 次：远程一直有新提交", 0
     while tries < PUSHES:
         tries += 1
@@ -274,6 +311,7 @@ def _land(job, main: str, branch: str, verified) -> tuple[bool, str, str]:
         why = git.rebase(job.wt, onto, lambda files: design.resolve(job, files), fold=True)
         if why:
             raise questions.Stuck(f"变基到 {main} 没成：{why}")
+        publish(git.sh(job.wt, "rev-parse", "HEAD")[1])
         if not verified(base, built):
             return False, "", ""
         with channels.landing(job.project, job.id):

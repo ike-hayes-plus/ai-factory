@@ -396,11 +396,11 @@ def _held(job, rv: dict, items: dict[str, str], later: dict[str, set[str]], base
     return {k: ps for k, ps in (rv.get("checked") or {}).items() if k in items and all(stands(k, p) for p in ps)}
 
 
-def unchanged(job) -> bool:
-    """本批的改动和评审通过的那份是不是一样：内容没变（最多随着变基换了位置），之后也没人动过。"""
-    batch = store.load(job.project, "batches", job.target)
+def unchanged(job, main: str = "") -> bool:
+    """本批的改动和评审通过的那份是不是一样：内容没变（最多随着变基换了位置），之后也没人动过。main 是本批从哪个提交算起，不给就是主分支。"""
+    batch = store.load(job.project, "batches", job.target) or {}
     rv = batch.get("review") or {}
-    return bool(rv.get("passed_head")) and not rv.get("blocking") and not batch.get("touched") and rv.get("patches") == git.patches(job.wt, job.cfg["main"])
+    return bool(rv.get("passed_head")) and not rv.get("blocking") and not batch.get("touched") and rv.get("patches") == git.patches(job.wt, main or job.cfg["main"])
 
 
 def _moved(job, rv: dict) -> str:

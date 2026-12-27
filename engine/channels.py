@@ -3,9 +3,10 @@ import fcntl
 import hashlib
 import os
 import subprocess
+import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 import config
@@ -75,13 +76,13 @@ def _grab(path: Path, mode: int = fcntl.LOCK_EX):
 
 def waiting(queue: Path | None = None, low: bool = True) -> list[Path]:
     """还活着的排队记录（不给目录是等构建通道的），先到的在前。进程没了的顺手清掉。low 是算不算兜底的（每日检查）。
-    记录的名字是“优先级 名次-进程号”：交付路径上的（工单、整批门禁）是 1，排在兜底的 2 前面，同一级按名次（见 _channel）。"""
+    记录的名字是“优先级 名次-进程号”：正在合入的 0 最先（全队都在等它），交付路径上的（工单、整批门禁）是 1，兜底的 2 最后，同一级按名次（见 _channel）。"""
     out = []
     for f in sorted((queue or store.HOME / "channels" / "queue" / "build").glob("*.json")):
         # 开机以前排上的：进程号可能已经是别人的了，不能拿来判断
         if _written(f) < watchdog.booted() or not watchdog.alive(int(f.stem.rsplit("-", 1)[1])):
             f.unlink(missing_ok=True)
-        elif low or f.name.startswith("1"):
+        elif low or not f.name.startswith("2"):
             out.append(f)
     return out
 
@@ -146,8 +147,8 @@ def _channel(paths: list[Path], project: Path, job: str, ready=lambda lane: "", 
     ready 在占到通道后问现在能不能开始：能就返回空，不能就返回在等什么的记号；spare 说预计什么时候等得到；room、due 见 _ahead。"""
     line = store.HOME / "channels" / "queue" / (queue or paths[0].stem)
     line.mkdir(parents=True, exist_ok=True)
-    low = _backstop(project, job)
-    me = line / f"{2 if low else 1}{time.time() + seconds:017.6f}-{os.getpid()}.json"
+    level = 2 if _backstop(project, job) else 0 if job and (store.load(project, "jobs", job) or {}).get("merging") else 1
+    me = line / f"{level}{time.time() + seconds:017.6f}-{os.getpid()}.json"
     wants = [p.name for p in paths] + ([f"{NEEDS}{memory}"] if memory else [])
     store.write_json(me, wants)
     held, since = None, 0.0
@@ -352,9 +353,74 @@ def number():
     raise RuntimeError("同时运行的项目超过 64 个")
 
 
-def merge(project: Path, job: str = ""):
-    """同一个项目一次只让一批变基、再验、合入。"""
-    return _channel([store.HOME / f"channels/merge-{_key(project)}.lock"], project, job)
+BOARD_SECONDS = 60      # 排第二的最多等前一批多久变完基，等不到就按老办法排队
+
+
+@contextmanager
+def merge(project: Path, job: str = "", ahead=None, landed=lambda tip: False):
+    """同一个项目一次只让一批合入。排第二的不干等：前一批变完基，就叠在它上面先验（ahead(前一批的提交, 登记自己提交的函数)），
+    前一批合进去了（landed）接着验完，它没合进去的马上停掉（照 GitLab 的合并列车，同时最多两批在验）。
+    先占“下一个”的位置，轮到自己合入时才让出来，后面的再叠上来。给出登记自己变基后提交的函数，后面的照它叠。"""
+    head = store.HOME / f"channels/merge-{_key(project)}.lock"
+    note, guard = head.with_suffix(".json"), threading.Lock()
+    mine, held = "", []
+
+    def publish(tip: str) -> None:
+        nonlocal mine
+        with guard:
+            mine = tip
+            if held:
+                store.write_json(note, {"tip": tip})
+
+    def take() -> bool:
+        with guard:
+            if not held and (f := _grab(head)):
+                held.append(f)
+                store.write_json(note, {"tip": mine})       # 上一批登记的作废
+        return bool(held)
+
+    with ExitStack() as seat:
+        seat.enter_context(_channel([head.with_name(f"next-{_key(project)}.lock")], project, job))
+        tip, since = "", time.time()
+        while ahead and not take() and time.time() - since < BOARD_SECONDS and not (tip := (store.read_json(note) or {}).get("tip", "")):
+            time.sleep(POLL)
+        if job and (tip or held):
+            store.change(project, "jobs", job, {"merging": True})       # 它排构建通道时排最前
+        if tip and not held:
+            stop, done = threading.Event(), threading.Event()
+
+            def watch() -> None:
+                while not done.wait(POLL):
+                    if take():
+                        seat.close() if landed(tip) else stop.set()
+                        return
+            watcher = threading.Thread(target=watch, daemon=True)
+            watcher.start()
+            try:
+                with cancellable(stop):
+                    ahead(tip, publish)
+            except Cancelled:
+                pass
+            finally:
+                done.set()
+                watcher.join()
+                if sys.exc_info()[0] and held:
+                    held[0].close()
+        with nullcontext() if held else _channel([head], project, job):
+            try:
+                if not held:
+                    store.write_json(note, {"tip": mine})
+                    held.append(None)
+                    if job:
+                        store.change(project, "jobs", job, {"merging": True})
+                seat.close()
+                yield publish
+            finally:
+                if job:
+                    store.change(project, "jobs", job, {"merging": False})
+                store.write_json(note, {"tip": ""})
+                if held[0]:
+                    held[0].close()
 
 
 def landing(project: Path, job: str = ""):
