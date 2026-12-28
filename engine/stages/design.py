@@ -59,13 +59,14 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
     patch 是开发留下的半截改动，先打回来给它看，没解决再存回去。unfinished 是开发没做完就停下的：只解决卡点，剩下的还给开发。返回它最后说的话。"""
     batch = store.load(job.project, "batches", job.target)
     paths = gate.allowed(batch)
-    if patch and (lost := git.restore_patch(job.wt, patch)):
+    lost = git.restore_patch(job.wt, patch) if patch else ""
+    if lost:
         problem += f"\n\n开发留下的半截改动打不回去，内容是：\n{lost[-3000:]}"
     rules = session.rules(job.project, job.cfg, "code", paths, job.wt)
     rc, out, use = _session(job, "\n\n".join([
         f"批次 {batch['id']} 里开发解决不了下面的问题，交给你接手一次。",
         f"```\n{gate.clip(problem)}\n```",
-        "开发没做完就停下了。你只解决卡住它的这件事，解决后工单还给它，对照验收标准把剩下的做完；最后说清你定了什么、改了什么、它接下来该怎么做。这张工单的验收标准：\n"
+        "开发没做完就停下了。你只解决卡住它的这件事，解决后工单还给它，对照验收标准把剩下的做完；最后说清你定了什么、改了什么、它接下来该怎么做；查清或实测过、不用改代码的，直接写结论和依据。这张工单的验收标准：\n"
         + "\n".join(f"- {a}" for t in batch["tickets"] if t["id"] == ticket for a in t["acceptance"]) if unfinished else "",
         f"契约：{batch['contract']}。里面的笔误、自相矛盾、和项目检查规则对不上的，不改变业务规则、对外接口和数据含义的可以直接改正。" if batch.get("contract") else "", questions.decided(batch),
         f"写代码的规则，照着写：\n\n{rules}" if rules else "",
@@ -87,6 +88,20 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
         # 白名单外新建、架构也没补进白名单的文件：由引擎撤掉
         git.discard(job.wt, {f for f, new in git.changed(job.wt).items() if new and not git.within(f, paths)})
         files = set(git.changed(job.wt))
+        def edit(b: dict) -> None:
+            t = next((t for t in b["tickets"] if t["id"] == ticket), b["tickets"][-1])
+            t["allowed_paths"].extend(more)
+            t["claimed"] = [*(t.get("claimed") or []), *({**a, "folder": True} for a in allow)]
+            t["assertions"] = [*(t.get("assertions") or []), *(a["file"] for a in tests)]
+            if batch.get("contract") in files:
+                b["contract_changed"] = "；".join(p for p in (b.get("contract_changed"), str(reply.get("contract") or "没说改了什么")) if p)
+            b["changed_tests"] = [*(b.get("changed_tests") or []), *({"file": a["file"], "why": a["why"]} for a in tests)]
+        if unfinished and not files and not draft and not refused and not lost and rc == 0 and out.strip():      # 解决不了的要提问题；没提也没改代码，是查清或实测过了，还给开发接着做
+            if patch:
+                patch.unlink(missing_ok=True)
+            if more or tests:
+                store.change(job.project, "batches", job.target, edit)
+            return "\n\n".join([*words, out.strip()])
         if files and not draft:
             ok, files, made, text = gate.sync(job.project, job.wt, files, job.id)
             if ok:
@@ -98,14 +113,6 @@ def rescue(job, problem: str, message: str, patch: Path | None = None, ticket: s
                 if done:
                     if patch:
                         patch.unlink(missing_ok=True)
-                    def edit(b: dict) -> None:
-                        t = next((t for t in b["tickets"] if t["id"] == ticket), b["tickets"][-1])
-                        t["allowed_paths"].extend(more)
-                        t["claimed"] = [*(t.get("claimed") or []), *({**a, "folder": True} for a in allow)]
-                        t["assertions"] = [*(t.get("assertions") or []), *(a["file"] for a in tests)]
-                        if batch.get("contract") in files:
-                            b["contract_changed"] = "；".join(p for p in (b.get("contract_changed"), str(reply.get("contract") or "没说改了什么")) if p)
-                        b["changed_tests"] = [*(b.get("changed_tests") or []), *({"file": a["file"], "why": a["why"]} for a in tests)]
                     if more or tests or batch.get("contract") in files:
                         store.change(job.project, "batches", job.target, edit)
                     return "\n\n".join([*words, out.strip()])

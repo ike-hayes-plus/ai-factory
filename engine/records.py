@@ -82,11 +82,25 @@ def over_budget() -> str:
     return f"这一周花了折合 {spent:.0f} 美元，到了设的上限 {b['limit']:.0f}，停下了。{b['resets'][:16]} 重置后自动接着做" if spent >= b["limit"] else ""
 
 
+def plan_seen(info: dict) -> None:
+    """记下会话报来的套餐真实余量：本周用了几成、什么时候重置。按量付费的没有这一项，不记。"""
+    week = (info.get("unifiedWindows") or {}).get("seven_day") or {}
+    if isinstance(week.get("utilization"), (int, float)) and week.get("resetsAt"):
+        store.write_json(store.HOME / "plan.json", {"used": week["utilization"], "resets": week["resetsAt"], "at": store.now()})
+
+
+def plan() -> dict | None:
+    """套餐这一周的余量。没报过、或上次报的那一周已经过去，返回 None。"""
+    p = store.read_json(store.HOME / "plan.json")
+    return p if p and p["resets"] > time.time() else None
+
+
 def tight() -> bool:
-    """这一周的额度可能不够用：设了上限，照这周到现在的花钱速度推到重置时会超。没设上限的当作够用。"""
+    """这一周的额度可能不够用：照这周到现在的速度推到重置时会超。设了花费上限的按上限算，没设的按套餐真实余量算，两样都没有的当作够用。"""
     b = budget()
     if not b:
-        return False
+        p = plan()
+        return bool(p) and p["used"] / max(3600.0, time.time() - (p["resets"] - WEEK)) * WEEK >= 1
     start = time.mktime(time.strptime(b["since"], "%Y-%m-%d %H:%M:%S"))
     spent = _spent(b["since"])
     elapsed = max(3600.0, time.time() - start)      # 刚重置的头一个小时不推算，免得一次花费就判成不够

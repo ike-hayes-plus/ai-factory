@@ -104,6 +104,14 @@ def _again(job, field: str, text: str, doing: str) -> int:
     return count + 1
 
 
+def follow(job) -> None:
+    """整批门禁开跑前先跟上主分支：在旧的主分支上验，验完变基又要重验一遍。只多了工厂文档的不用动；没提交的半截改动由 catch_up 收好、放回。"""
+    main = job.cfg["main"]
+    if not all(map(config.paper, git.sh(job.wt, "diff", "--name-only", "--no-renames", f"HEAD...{main}")[1].splitlines())):
+        store.change(job.project, "batches", job.target, {"behind": True})
+        develop.catch_up(job)
+
+
 def verified(job, doing: str, early: Early | None = None) -> bool:
     """整批门禁：本批改到的模块和用到了改动的下游，指纹没变的都会跳过。
     没过的交给架构修，它改过代码就返回 False：要重新评审。和开发修错一样（结构 7.10）最多 develop.FIXES 次，
@@ -112,6 +120,11 @@ def verified(job, doing: str, early: Early | None = None) -> bool:
     done = early.take() if early else None      # 先等同时跑的门禁跑完，再动工作间
     if done is None:
         git.clean(job.wt)       # 工单都提交了，还有没提交的只能是上次接手到一半断了的：重来
+        reviewed = review.unchanged(job)
+        follow(job)
+        if reviewed and not review.unchanged(job):      # 合冲突动过评审过的：先复审动过的，再验
+            store.change(job.project, "batches", job.target, lambda b: b.get("review", {}).pop("passed", None))
+            return False
         done = _gate(job, full=True)
     ok, text = done
     if ok:

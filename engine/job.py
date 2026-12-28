@@ -122,6 +122,7 @@ def _batch(job: Job) -> tuple[bool, str]:
             written = time.time()
             deliver.add_modules(job)
             deliver.add_deps(job)
+            deliver.follow(job)
             laps += 1
             if laps > LAPS:
                 raise questions.Stuck(f"评审、整批门禁、合入来回了 {LAPS} 遍还没交付：看一下 .factory/logs/{job.id}.log 里每一遍为什么退回，处理好再重试")

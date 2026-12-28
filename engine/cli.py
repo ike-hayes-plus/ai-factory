@@ -319,6 +319,8 @@ def _verified(project: Path) -> str:
 
 def status() -> str:
     lines = ["打开页面：factory open", records.over_budget() or ("已暂停" if job.paused() else "运行中（服务没装或没启动时什么都不会做）")]
+    if plan := records.plan():
+        lines.append(f"套餐本周用了 {plan['used']:.0%}，{time.strftime('%m-%d %H:%M', time.localtime(plan['resets']))} 重置（{plan['at']} 会话报的）")
     for p in scheduler.projects():
         working = [j for j in store.every(p, "jobs") if j["state"] == "running"]
         done = records.progress(p, resources.capacity())["requirements"]

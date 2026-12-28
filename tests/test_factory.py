@@ -160,9 +160,9 @@ class FactoryTest(unittest.TestCase):
         self.assertEqual(git(self.remote, "log", "--format=%s", "main").splitlines(), ["初始"])
 
     def test_stop_goes_up(self):
-        """开发说做不了的，不重试。"""
+        """开发一直说做不了的：架构也没解决，来回满了就停下，不接着重试。"""
         b = self.run_job(self.batch(ticket("T1", ["stop 契约自相矛盾"])))
-        self.assertEqual((b["state"], self.lines("calls")), ("held", ["T1 new", "architect new"]))
+        self.assertEqual((b["state"], self.lines("calls")), ("held", ["T1 new"] + ["architect new", "T1 resume"] * develop.HANDBACKS))
         self.assertIn("契约自相矛盾", b["note"])
 
     def test_killed_then_continues(self):
@@ -213,6 +213,11 @@ class FactoryTest(unittest.TestCase):
         b = self.run_job(self.batch(ticket("T2", ["stop 还是不行"]), architect_script=[[f"put app/src/{n}.txt 好", "selftest"] for n in range(5)]))
         self.assertEqual((b["state"], b["tickets"][0]["status"]), ("held", "doing"))
         self.assertEqual([c.split()[0] for c in self.lines("calls")], ["T2", "architect"] * develop.HANDBACKS + ["T2"])
+
+    def test_stop_settled_without_changes(self):
+        """架构查清、实测过了，不用改代码：也算解决，结论还给开发接着做，不停下来问用户。"""
+        b = self.run_job(self.batch(ticket("T1", ["stop 看不到工作间外的文件"], ["put app/src/a.txt 好", "selftest"]), architect_script=[["say 用测试进程看过了，文件在"]]))
+        self.assertEqual((b["state"], self.lines("calls")), ("delivered", ["T1 new", "architect new", "T1 resume", "review new"]))
 
     def test_review_sends_back(self):
         """评审的阻断项交回开发、接着原会话修；复审接着评审的会话；指不出违反哪一处的不交回修。"""
@@ -3676,6 +3681,19 @@ class FactoryTest(unittest.TestCase):
         after = [x for x in steps[steps.index("ticket", 2) + 1:] if x in ("review", "test")]
         self.assertEqual(after[0], "test")                                          # 额度紧：先整批门禁，过了再评审
 
+    def test_plan_headroom_decides_without_budget(self):
+        """没设花费上限的看套餐真实余量：余量多不算紧、也不停；照现在的速度会用超才算紧；过了重置时刻的旧数不作数。"""
+        seen = lambda used, left: records.plan_seen({"unifiedWindows": {"seven_day": {"utilization": used, "resetsAt": time.time() + left}}})
+        seen(0.75, 8 * 3600)
+        self.assertEqual((records.tight(), job.paused()), (False, False))
+        self.assertIn("套餐本周用了 75%", cli.status())
+        seen(0.75, 4 * 86400)
+        self.assertEqual((records.tight(), job.paused()), (True, False))
+        seen(0.99, -60)
+        self.assertEqual((records.plan(), records.tight()), (None, False))
+        records.plan_seen({"status": "allowed"})                                    # 没有周余量的不记
+        self.assertIsNone(records.plan())
+
     # ---------- 不白花额度、不卡住、判定可信 ----------
     def test_synced_files_survive_second_gate(self):
         """锁文件已经在版本库里、自测时整理命令改过它：工单门禁再跑一遍照样算整理命令写的；开发自己动过的不算。"""
@@ -4303,6 +4321,8 @@ class FactoryTest(unittest.TestCase):
         self.assertFalse(build._busy("缺一个 Bean" + frames))
         self.assertTrue(build._busy("Read timed out" + frames))
         self.assertTrue(build._busy("looks at a timeout"))
+        self.assertFalse(build._busy("       \x1b[33m\x1b[2m✓\x1b[22m\x1b[39m 网关超时按结果未知处理\nok 3 - handles timeout\n断言不对"))      # 过了的用例名字里有，不算
+        self.assertTrue(build._busy("✓ 一\n × 二\nError: Test timed out in 5000ms"))
         cfg = config.parse(TOML)
         self.assertTrue(build._same(cfg, {"a#b": "缺一个 Bean" + frames}, {"a#b": "缺一个 Bean" + frames}))
 
@@ -5034,6 +5054,30 @@ class FactoryTest(unittest.TestCase):
         with mock.patch.object(review, "_review", side_effect=lambda job, batch, rv: {**rv, "head": "x", "blocking": []}) as again:
             review.run(fake)
         self.assertEqual((again.call_count, store.load(self.repo, "batches", "B1")["touched"]), (1, []))
+
+    def test_gate_follows_main_first(self):
+        """整批门禁验的是跟上主分支以后的样子，不在旧的主分支上先白验一遍；只多了工厂文档的不动。"""
+        (self.repo / ".git/info/exclude").write_text(".factory/\n")
+        self.batch(ticket("T1"))
+        git(self.repo, "checkout", "-qb", "work")
+        (self.repo / "app/src/mine.txt").write_text("本批的\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "本批")
+        fake = SimpleNamespace(project=self.repo, target="B1", id="J", wt=self.repo, cfg=config.load(self.repo), beat=lambda *a, **k: None)
+        seen = []
+
+        def verify(path: str) -> str:
+            git(self.repo, "checkout", "-q", "main")
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text("主分支的\n")
+            git(self.repo, "add", "-A")
+            git(self.repo, "commit", "-qm", path)
+            git(self.repo, "checkout", "-q", "work")
+            with mock.patch.object(deliver, "_gate", side_effect=lambda *a, **k: seen.append((self.repo / path).exists()) or (True, "")):
+                self.assertTrue(deliver.verified(fake, "整批门禁"))
+        verify("factory/design/x.md")
+        verify("app/src/theirs.txt")
+        self.assertEqual(seen, [False, True])
 
     def test_catch_up_keeps_open_findings(self):
         """答完问题先跟上主分支：评审指出的问题还没改的，不会被当成改过了。"""

@@ -737,14 +737,15 @@ def _halfway(project: Path, name: str, kind: str, job: str, fp: str) -> Path:
     return _before(project, name, kind, job, fp)[0].with_suffix(".cases.json")
 
 
-BRISK = 60      # 不到这么多秒就没过的，原样再跑一次不值得等独占
+BRISK = 300     # 不到这么多秒就没过的，原样再跑一次不值得等独占：等的时候全机都空着
 BUSY = re.compile(r"time[ds]?[ -]?out|超时|deadline", re.I)       # 机器忙也会这么报
+PASSED_LINE = re.compile(r"^(?:\x1b\[[\d;]*m|\s)*(?:[✓✔√]|ok \d|PASS(?:ED)?\b|--- PASS).*$", re.M)       # 过了的用例那一行：名字里常有“超时”
 FRAME = re.compile(r"^\s*(?:\[?\w*\]?\s*)?at \S.*(?::\d+\)?|\((?:Native Method|Unknown Source)\))\s*$|^\s*File \".+\", line \d+", re.M)      # 调用栈的一行（Java、JS、Python）
 
 
 def _busy(text: str) -> bool:
-    """报错像是机器忙造成的超时。不看调用栈：测试框架自己就有叫 Timeout 的类，几乎每条报错都带着。"""
-    return bool(BUSY.search(FRAME.sub("", text)))
+    """报错像是机器忙造成的超时。不看调用栈：测试框架自己就有叫 Timeout 的类，几乎每条报错都带着；不看过了的用例：测超时处理的，名字里就有。"""
+    return bool(BUSY.search(PASSED_LINE.sub("", FRAME.sub("", text))))
 
 
 def _same(cfg: dict, before: dict[str, str], now: dict[str, str]) -> bool:

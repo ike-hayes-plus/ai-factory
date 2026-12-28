@@ -351,7 +351,7 @@ def _work(job, t: dict, message: str, problem: str, resume: str, tried: int = 0,
             # 没做完就停下的，解决了卡点不等于做完了：还给开发对照验收标准做完。提交标题不能用工单的，断了重来时会当成做完了
             told = design.rescue(job, why, f"{tid} 接手：解决开发停下的原因", patch, tid, unfinished=True)
             t = next(x for x in store.load(job.project, "batches", batch["id"])["tickets"] if x["id"] == tid)
-            left = ("你上次没做完就停下了，架构已经解决了卡点并提交（用 `git log -p -1` 看改动，契约改过的重新读）。它说：\n" + told[-TOLD:]
+            left = ("你上次没做完就停下了，架构已经解决了卡点；改了东西的已经提交（用 `git log -p -1` 看，契约改过的重新读）。它说：\n" + told[-TOLD:]
                     + "\n\n接着把这张工单做完，逐条对照验收标准，还没写的都要写出来：\n" + "\n".join(f"- {a}" for a in t["acceptance"])
                     + f"\n\n现在允许改的路径：{' '.join(t['allowed_paths'])}" + (f"\n\n原来要解决的问题也要解决：\n{asked}" if asked else ""))
             return _work(job, t, message, left, use.get("session", "") if rc == 0 else "", attempt, handed + 1, asked)

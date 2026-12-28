@@ -81,7 +81,9 @@ class _Stream:
         if not isinstance(d, dict):
             return
         self.session = str(d.get("session_id") or self.session)
-        if d.get("type") == "result":
+        if d.get("type") == "rate_limit_event":
+            records.plan_seen(d.get("rate_limit_info") or {})
+        elif d.get("type") == "result":
             self.rc = 1 if d.get("is_error") else 0
             self.final, self.models, self.turns = str(d.get("result") or ""), d.get("modelUsage") or {}, int(d.get("num_turns") or 0)
         elif d.get("type") == "assistant":
